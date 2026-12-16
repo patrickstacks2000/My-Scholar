@@ -92,7 +92,7 @@ test('real email signup, username-or-email signin, and password reset validation
 
   assert.equal(validateSignInInput('mwamba.chanda', 'secret123'), null);
   assert.equal(validateSignInInput('mwamba@unza.zm', 'secret123'), null);
-  assert.equal(validateSignInInput('Admin', 'Axiom1234@'), null);
+  assert.equal(validateSignInInput('Admin', 'FixtureOnly2026!'), null);
 
   assert.equal(validateNewPassword('newpass123', 'newpass123'), null);
   assert.equal(validateNewPassword('newpass123', 'mismatch'), 'Passwords do not match.');
