@@ -4,8 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
-    "start": "node server.ts",
+    "dev": "tsx local-server.ts",
+    "start": "node local-server.ts",
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0 --port ${PORT:-3000}",
     "clean": "rm -rf dist server.js",
@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "@netlify/server": "^0.2.1",
     "@supabase/supabase-js": "^2.119.2",
     "@tailwindcss/vite": "^4.3.3",
     "@types/ws": "^8.18.2",

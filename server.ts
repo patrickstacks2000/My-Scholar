@@ -1,8 +1,5 @@
-import 'dotenv/config';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
 import {
   GoogleGenAI,
@@ -62,9 +59,6 @@ const DEFAULT_ADMIN_SCRYPT_HEX =
   'f167d4a104f54ceb048c5cbe3a8e95d6e0b41cc5f362d6d7181f3a104691d83e4aa90782c4c3d6e19aed30da576646c549a57820bb4f85da9b45553fbe599083';
 const ADMIN_SESSION_SECRET =
   process.env.ADMIN_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 type KuzipaMode = 'study_router' | 'assignment_assistant';
 
@@ -301,8 +295,7 @@ function classifyGeminiError(err: unknown) {
   return classifyGeminiServerError(err);
 }
 
-async function startServer() {
-  const app = express();
+export function createMyScholarServer(app = express()) {
   app.use(express.json({ limit: '16mb' }));
 
   app.post('/api/admin/login', (req: Request, res: Response) => {
@@ -2453,42 +2446,9 @@ async function startServer() {
     res.json({ status: 'ok', port: PORT });
   });
 
-  let initViteDev: (() => Promise<void>) | null = null;
-  if (process.env.NODE_ENV !== 'production') {
-    let viteMiddleware: express.RequestHandler | null = null;
-    const viteReadyPromise = (async () => {
-      const { createServer } = await import('vite');
-      const vite = await createServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
-      });
-      viteMiddleware = vite.middlewares;
-    })();
-    initViteDev = () => viteReadyPromise;
-
-    app.use(async (req, res, next) => {
-      try {
-        await viteReadyPromise;
-        if (viteMiddleware) {
-          viteMiddleware(req, res, next);
-          return;
-        }
-        next();
-      } catch (err) {
-        next(err);
-      }
-    });
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'), (err) => {
-        if (err && !res.headersSent) {
-          res.status(404).send('Application bundle not found.');
-        }
-      });
-    });
-  }
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
 
   const server = http.createServer(app);
 
@@ -2660,18 +2620,5 @@ async function startServer() {
     }
   });
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`MyScholar server listening on http://0.0.0.0:${PORT}`);
-  });
-
-  if (initViteDev) {
-    initViteDev().catch((err) => {
-      console.error('Failed to initialize Vite dev middleware:', err);
-    });
-  }
+  return server;
 }
-
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
