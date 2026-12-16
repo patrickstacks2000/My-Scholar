@@ -1,8 +1,5 @@
-import 'dotenv/config';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
 import {
   GoogleGenAI,
@@ -50,21 +47,36 @@ import {
   markShortAnswersFast,
 } from './src/utils/examGeneration.ts';
 
-const SUPABASE_URL = 'https://vppnkktmckbnjehzpnbq.supabase.co';
-const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_H6276gzvVlT9h9usoyk4sA_iv4weIPd';
+const supabaseConfig = readPublicSupabaseConfig();
+const SUPABASE_URL = supabaseConfig?.url ?? '';
+const SUPABASE_PUBLISHABLE_KEY = supabaseConfig?.publishableKey ?? '';
 const PORT = Number(process.env.PORT) || 3000;
 const KUZIPA_MODEL = PRIMARY_SHORT_COURSE_MODEL;
 
-// Salted scrypt verification material for default Admin portal credential
-const DEFAULT_ADMIN_USERNAME = 'Admin';
-const DEFAULT_ADMIN_SALT = '64f46b26eb95f3729226c72aae160865';
-const DEFAULT_ADMIN_SCRYPT_HEX =
-  'f167d4a104f54ceb048c5cbe3a8e95d6e0b41cc5f362d6d7181f3a104691d83e4aa90782c4c3d6e19aed30da576646c549a57820bb4f85da9b45553fbe599083';
-const ADMIN_SESSION_SECRET =
-  process.env.ADMIN_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const ADMIN_SESSION_SECRET = process.env.ADMIN_SESSION_SECRET?.trim();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+function readPublicSupabaseConfig() {
+  const rawUrl = process.env.VITE_SUPABASE_URL?.trim();
+  const publishableKey = process.env.VITE_SUPABASE_ANON_KEY?.trim();
+  if (!rawUrl || !publishableKey) return null;
+
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== 'https:' || url.username || url.password ||
+        url.pathname !== '/' || url.search || url.hash) return null;
+
+    if (!/^sb_publishable_[A-Za-z0-9_-]+$/.test(publishableKey)) {
+      const parts = publishableKey.split('.');
+      if (parts.length !== 3 || !parts.every((part) => /^[A-Za-z0-9_-]+$/.test(part))) return null;
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+      if (payload?.role !== 'anon') return null;
+    }
+
+    return { url: url.origin, publishableKey };
+  } catch {
+    return null;
+  }
+}
 
 type KuzipaMode = 'study_router' | 'assignment_assistant';
 
@@ -148,27 +160,7 @@ async function verifySupabaseUser(authHeader: string | undefined): Promise<{ val
   }
 }
 
-function verifyAdminCredentials(username: string, password: string): boolean {
-  const expectedUsername = (process.env.ADMIN_USERNAME?.trim() || DEFAULT_ADMIN_USERNAME).toLowerCase();
-  const cleanUser = username.trim().toLowerCase();
-  if (!cleanUser || cleanUser !== expectedUsername || !password) {
-    return false;
-  }
-
-  const envPassword = process.env.ADMIN_PASSWORD;
-  if (envPassword && envPassword.length > 0) {
-    const a = Buffer.from(password, 'utf8');
-    const b = Buffer.from(envPassword, 'utf8');
-    if (a.length !== b.length) return false;
-    return crypto.timingSafeEqual(a, b);
-  }
-
-  const derived = crypto.scryptSync(password, DEFAULT_ADMIN_SALT, 64);
-  const expected = Buffer.from(DEFAULT_ADMIN_SCRYPT_HEX, 'hex');
-  return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
-}
-
-function issueAdminToken(username: string): string {
+function issueAdminToken(username: string, sessionSecret: string): string {
   const payload = Buffer.from(
     JSON.stringify({
       sub: username,
@@ -179,14 +171,14 @@ function issueAdminToken(username: string): string {
   ).toString('base64url');
 
   const sig = crypto
-    .createHmac('sha256', ADMIN_SESSION_SECRET)
+    .createHmac('sha256', sessionSecret)
     .update(payload)
     .digest('base64url');
   return `${payload}.${sig}`;
 }
 
 function verifyAdminToken(authHeader: string | undefined): { valid: boolean; username?: string } {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  if (!ADMIN_SESSION_SECRET || !authHeader || !authHeader.startsWith('Bearer ')) {
     return { valid: false };
   }
   const token = authHeader.slice('Bearer '.length).trim();
@@ -301,22 +293,40 @@ function classifyGeminiError(err: unknown) {
   return classifyGeminiServerError(err);
 }
 
-async function startServer() {
+export function createMyScholarServer(configureFrontend?: (app: express.Express) => void) {
   const app = express();
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '16mb' }));
 
+  app.get('/api/config', (_req: Request, res: Response) => {
+    if (!supabaseConfig) {
+      res.status(503).json({ error: 'Public Supabase configuration is unavailable.' });
+      return;
+    }
+    res.json(supabaseConfig);
+  });
+
   app.post('/api/admin/login', (req: Request, res: Response) => {
+    const displayUser = process.env.ADMIN_USERNAME?.trim();
+    const configuredPassword = process.env.ADMIN_PASSWORD;
+    if (!displayUser || !configuredPassword?.trim() || !ADMIN_SESSION_SECRET) {
+      res.status(503).json({ error: 'Admin login is not configured.' });
+      return;
+    }
+
     const body = (req.body ?? {}) as { username?: string; password?: string };
     const username = typeof body.username === 'string' ? body.username : '';
     const password = typeof body.password === 'string' ? body.password : '';
+    const provided = Buffer.from(password, 'utf8');
+    const expected = Buffer.from(configuredPassword, 'utf8');
 
-    if (!verifyAdminCredentials(username, password)) {
+    if (username.trim().toLowerCase() !== displayUser.toLowerCase() ||
+        provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
       res.status(401).json({ error: 'Invalid Admin username or password.' });
       return;
     }
 
-    const displayUser = process.env.ADMIN_USERNAME?.trim() || DEFAULT_ADMIN_USERNAME;
-    const token = issueAdminToken(displayUser);
+    const token = issueAdminToken(displayUser, ADMIN_SESSION_SECRET);
     res.json({ token, admin: { username: displayUser } });
   });
 
@@ -2453,42 +2463,8 @@ async function startServer() {
     res.json({ status: 'ok', port: PORT });
   });
 
-  let initViteDev: (() => Promise<void>) | null = null;
-  if (process.env.NODE_ENV !== 'production') {
-    let viteMiddleware: express.RequestHandler | null = null;
-    const viteReadyPromise = (async () => {
-      const { createServer } = await import('vite');
-      const vite = await createServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
-      });
-      viteMiddleware = vite.middlewares;
-    })();
-    initViteDev = () => viteReadyPromise;
-
-    app.use(async (req, res, next) => {
-      try {
-        await viteReadyPromise;
-        if (viteMiddleware) {
-          viteMiddleware(req, res, next);
-          return;
-        }
-        next();
-      } catch (err) {
-        next(err);
-      }
-    });
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'), (err) => {
-        if (err && !res.headersSent) {
-          res.status(404).send('Application bundle not found.');
-        }
-      });
-    });
-  }
+  app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
+  configureFrontend?.(app);
 
   const server = http.createServer(app);
 
@@ -2660,18 +2636,5 @@ async function startServer() {
     }
   });
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`MyScholar server listening on http://0.0.0.0:${PORT}`);
-  });
-
-  if (initViteDev) {
-    initViteDev().catch((err) => {
-      console.error('Failed to initialize Vite dev middleware:', err);
-    });
-  }
+  return server;
 }
-
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
