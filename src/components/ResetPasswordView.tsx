@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { updateUserPassword } from '../lib/supabase';
 import { validateNewPassword } from '../utils/academic';
+import { BrandMark } from './BrandMark';
 
 interface ResetPasswordViewProps {
   userEmail?: string | null;
@@ -59,6 +60,7 @@ export function ResetPasswordView({
     <div className="min-h-screen bg-[#F8F9FB] flex flex-col justify-center px-6 py-12">
       <div className="mx-auto w-full max-w-md">
         <div className="mb-6 text-center">
+          <BrandMark className="mx-auto mb-2 size-12" />
           <span className="font-display text-2xl font-bold tracking-tight text-slate-900">
             MyScholar
           </span>

@@ -4,8 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
-    "start": "node server.ts",
+    "dev": "tsx local-server.ts",
+    "start": "node local-server.ts",
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0 --port ${PORT:-3000}",
     "clean": "rm -rf dist server.js",
@@ -29,6 +29,8 @@
     "ws": "^8.23.0"
   },
   "devDependencies": {
+    "@netlify/server": "^0.2.1",
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -36,7 +38,6 @@
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

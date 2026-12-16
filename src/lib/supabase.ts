@@ -63,16 +63,25 @@ import {
 } from '../utils/geminiRetry';
 import type { GoogleSearchHubContext, GroundingSource } from '../utils/grounding';
 
-const SUPABASE_URL = 'https://vppnkktmckbnjehzpnbq.supabase.co';
-const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_H6276gzvVlT9h9usoyk4sA_iv4weIPd';
+function createBrowserClient(url: string, publishableKey: string) {
+  return createClient(url, publishableKey, {
+    auth: {
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: true,
+    },
+  });
+}
 
-export const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
-  auth: {
-    persistSession: true,
-    autoRefreshToken: true,
-    detectSessionInUrl: true,
-  },
-});
+export let supabase: ReturnType<typeof createBrowserClient>;
+
+export async function initializeSupabase(): Promise<void> {
+  const response = await fetch('/api/config');
+  if (!response.ok) throw new Error('Application configuration is unavailable.');
+
+  const { supabaseUrl, supabasePublishableKey } = await response.json();
+  supabase = createBrowserClient(supabaseUrl, supabasePublishableKey);
+}
 
 export async function lookupEmailByUsername(username: string): Promise<string | null> {
   const cleanUsername = normalizeUsername(username);
