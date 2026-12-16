@@ -29,6 +29,7 @@ import {
   computeSubscriptionState,
   type SubscriptionPlanId,
 } from '../utils/subscription';
+import { BrandMark } from './BrandMark';
 
 export type WorkspaceSection =
   | 'dashboard'
@@ -140,7 +141,8 @@ export function AppShell({
     <div className="min-h-screen bg-[#F8F9FB] flex">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200">
-        <div className="px-6 py-5 border-b border-slate-200">
+        <div className="flex items-center gap-2.5 px-6 py-5 border-b border-slate-200">
+          <BrandMark className="size-8 shrink-0" />
           <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
             MyScholar
           </span>
@@ -199,9 +201,10 @@ export function AppShell({
           />
           <aside className="relative z-10 flex h-full w-72 max-w-[85vw] flex-col bg-white border-r border-slate-200">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
-              <span className="font-display text-lg font-bold tracking-tight text-slate-900">
-                MyScholar
-              </span>
+              <div className="flex items-center gap-2.5 font-display text-lg font-bold tracking-tight text-slate-900">
+                <BrandMark className="size-8 shrink-0" />
+                <span>MyScholar</span>
+              </div>
               <button
                 type="button"
                 aria-label="Close navigation menu"
@@ -261,6 +264,7 @@ export function AppShell({
                 <Menu className="h-5 w-5" />
               </button>
               <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm min-w-0">
+                <BrandMark alt="MyScholar" className="hidden size-6 shrink-0 min-[380px]:block sm:hidden" />
                 <span className="text-slate-500 whitespace-nowrap hidden sm:inline">
                   MyScholar
                 </span>

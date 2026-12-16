@@ -225,7 +225,7 @@ export function AuthView({
   return (
     <div className="min-h-screen bg-[#F8F9FB] lg:grid lg:grid-cols-12">
       {/* Editorial Showcase Column */}
-      <aside className="relative hidden lg:col-span-6 lg:flex lg:flex-col lg:justify-between overflow-hidden bg-slate-900">
+      <aside className="relative hidden lg:col-span-6 lg:flex lg:flex-col lg:justify-end overflow-hidden bg-slate-900">
         {!imageFailed ? (
           <img
             src={LIBRARY_IMAGE}
@@ -241,12 +241,6 @@ export function AuthView({
           aria-hidden="true"
           className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/45 to-slate-950/20"
         />
-
-        <div className="relative z-10 p-10">
-          <span className="font-display text-xl font-bold tracking-tight text-white">
-            MyScholar
-          </span>
-        </div>
 
         <div className="relative z-10 p-10 max-w-xl">
           <p className="text-xs font-medium tracking-wide text-slate-300 mb-3">
@@ -276,11 +270,15 @@ export function AuthView({
       {/* Authentication Form Column */}
       <main className="flex min-h-screen flex-col justify-center px-6 py-10 sm:px-12 lg:col-span-6 lg:px-16">
         <div className="mx-auto w-full max-w-md">
-          <div className="mb-8 lg:hidden">
-            <span className="font-display text-2xl font-bold tracking-tight text-slate-900">
-              MyScholar
-            </span>
-            <p className="mt-1 text-sm text-slate-600">
+          <div className="mb-6 text-center">
+            <img
+              src="/myscholar-logo.png"
+              width={256}
+              height={304}
+              alt="MyScholar"
+              className="mx-auto h-auto w-24 sm:w-28"
+            />
+            <p className="mt-3 text-sm text-slate-600 lg:hidden">
               University academic portal for students and lecturers
             </p>
           </div>

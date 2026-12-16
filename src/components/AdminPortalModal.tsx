@@ -4,10 +4,10 @@ import {
   Eye,
   EyeOff,
   Loader2,
-  ShieldCheck,
   X,
 } from 'lucide-react';
 import { adminLoginRequest } from '../lib/supabase';
+import { BrandMark } from './BrandMark';
 
 interface AdminPortalModalProps {
   open: boolean;
@@ -65,7 +65,7 @@ export function AdminPortalModal({
       <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xl">
         <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <ShieldCheck className="h-5 w-5 text-[#1E3A5F] shrink-0" aria-hidden="true" />
+            <BrandMark className="size-6 shrink-0" />
             <h2
               id="admin-portal-title"
               className="font-display text-base font-semibold text-slate-900 truncate"

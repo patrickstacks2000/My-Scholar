@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { BrandMark } from './BrandMark';
 import {
   AlertCircle,
   ArrowLeft,
@@ -240,9 +241,10 @@ export function OnboardingWizard({
     <div className="min-h-screen bg-[#F8F9FB] flex flex-col">
       <header className="bg-white border-b border-slate-200 px-6 py-4">
         <div className="mx-auto max-w-4xl flex items-center justify-between gap-8">
-          <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-            MyScholar
-          </span>
+          <div className="flex shrink-0 items-center gap-2.5 font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
+            <BrandMark className="size-8" />
+            <span>MyScholar</span>
+          </div>
           <div className="flex items-center gap-4 text-sm text-slate-600">
             <span className="hidden sm:inline whitespace-nowrap">
               {profile.username} · {profile.role === 'lecturer' ? 'Lecturer' : 'Student'}
