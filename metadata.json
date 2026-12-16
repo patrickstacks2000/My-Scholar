@@ -1,0 +1,6 @@
+{
+  "name": "MyScholar",
+  "description": "University academic portal for students and lecturers with program-scoped study materials and video lectures.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

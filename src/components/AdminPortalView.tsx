@@ -1,0 +1,2081 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  Award,
+  Ban,
+  BookOpen,
+  CheckCircle2,
+  Clock,
+  Edit3,
+  ExternalLink,
+  FileText,
+  Film,
+  Flag,
+  Globe,
+  GraduationCap,
+  Loader2,
+  MapPin,
+  MessageSquare,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Star,
+  Trash2,
+  UserCheck,
+  X,
+} from 'lucide-react';
+import {
+  adminLoginRequest,
+  clearFlaggedSocialPost,
+  clearFlaggedVideoReport,
+  decideLecturerStatus,
+  decideResourceContribution,
+  deleteResourceByAdmin,
+  deleteShortCourseByAdmin,
+  deleteSocialPostByAdmin,
+  fetchAdminOverview,
+  fetchSignedCredentialUrl,
+  getFeaturedContentIds,
+  getFlaggedSocialPosts,
+  getFlaggedVideoReports,
+  getSupabaseAccessToken,
+  markCommissionPaidOut,
+  removeUserByAdmin,
+  toggleFeaturedContentId,
+  toggleUserSuspended,
+  updateResourceByAdmin,
+  updateShortCourseByAdmin,
+  updateUserAccessByAdmin,
+  type AdminOverviewPayload,
+  type AdminResourceRow,
+  type FlaggedSocialPostReport,
+  type FlaggedVideoReport,
+} from '../lib/supabase';
+import {
+  FILE_HUB_CATEGORIES,
+  VIDEO_HUB_CATEGORIES,
+  formatCategoryLabel,
+  getContributionStatusBadge,
+  normalizeResourceAttachments,
+  normalizeResourceVideos,
+  type ApprovalStatus,
+  type OriginScope,
+  type Profile,
+  type Resource,
+  type UserRole,
+} from '../utils/academic';
+import type { ShortCourse } from '../utils/shortCourses';
+import { formatZmw } from '../utils/tuition';
+import { AdminFinanceTab } from './AdminFinanceTab';
+
+interface AdminPortalViewProps {
+  profile: Profile;
+  adminToken: string | null;
+  onAdminAuthenticated?: (token: string) => void;
+  onProfileMutated?: (updated: Profile) => void;
+}
+
+type AdminTab = 'members' | 'verification' | 'content' | 'finance';
+type ContentFilter = 'all' | 'files' | 'videos' | 'courses' | 'social';
+
+function normalizeTierKey(rawTier: string | null | undefined): 'trial' | 'tier_1' | 'tier_2' {
+  const clean = (rawTier ?? '').trim().toLowerCase();
+  if (clean === 'tier_2' || clean === 'tier_2_pro') return 'tier_2';
+  if (clean === 'tier_1') return 'tier_1';
+  return 'trial';
+}
+
+export function AdminPortalView({
+  profile,
+  adminToken,
+  onAdminAuthenticated,
+  onProfileMutated,
+}: AdminPortalViewProps) {
+  const [tab, setTab] = useState<AdminTab>('members');
+  const [resolvedToken, setResolvedToken] = useState<string | null>(adminToken);
+  const [overview, setOverview] = useState<AdminOverviewPayload | null>(null);
+  const [flaggedVideos, setFlaggedVideos] = useState<FlaggedVideoReport[]>([]);
+  const [flaggedPosts, setFlaggedPosts] = useState<FlaggedSocialPostReport[]>([]);
+  const [featuredIds, setFeaturedIds] = useState<string[]>(() => getFeaturedContentIds());
+
+  const [loading, setLoading] = useState(true);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
+
+  // Unlock fallback if needed
+  const [unlockUsername, setUnlockUsername] = useState('Admin');
+  const [unlockPassword, setUnlockPassword] = useState('');
+  const [unlocking, setUnlocking] = useState(false);
+
+  // Tab 1: Members filters & state
+  const [userSearch, setUserSearch] = useState('');
+  const [userRoleFilter, setUserRoleFilter] = useState<'all' | UserRole>('all');
+  const [userTierFilter, setUserTierFilter] = useState<'all' | 'trial' | 'tier_1' | 'tier_2'>('all');
+  const [actingId, setActingId] = useState<string | null>(null);
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+
+  // Tab 2: Credential doc modal
+  const [docPreviewUrl, setDocPreviewUrl] = useState<string | null>(null);
+  const [docPreviewTitle, setDocPreviewTitle] = useState<string>('');
+
+  // Tab 3: Content & Hub Management
+  const [contentFilter, setContentFilter] = useState<ContentFilter>('all');
+  const [contentSearch, setContentSearch] = useState('');
+  const [confirmDeleteContentId, setConfirmDeleteContentId] = useState<string | null>(null);
+
+  const [editingResource, setEditingResource] = useState<AdminResourceRow | null>(null);
+  const [editResTitle, setEditResTitle] = useState('');
+  const [editResCourse, setEditResCourse] = useState('');
+  const [editResCategory, setEditResCategory] = useState('');
+  const [editResYear, setEditResYear] = useState('');
+  const [editResOriginScope, setEditResOriginScope] = useState<OriginScope>('local');
+  const [editResApprovalStatus, setEditResApprovalStatus] = useState<ApprovalStatus>('approved');
+
+  const [editingCourse, setEditingCourse] = useState<ShortCourse | null>(null);
+  const [editCourseTitle, setEditCourseTitle] = useState('');
+  const [editCourseSummary, setEditCourseSummary] = useState('');
+  const [editCourseCategory, setEditCourseCategory] = useState('');
+  const [editCoursePrice, setEditCoursePrice] = useState('');
+  const [editCourseInstructor, setEditCourseInstructor] = useState('');
+
+  // Tab 4: Finance payout busy ID
+  const [actingPayoutId, setActingPayoutId] = useState<string | null>(null);
+
+  const getTokenForRequest = useCallback(async (): Promise<string | null> => {
+    if (adminToken) return adminToken;
+    if (resolvedToken) return resolvedToken;
+    const tok = await getSupabaseAccessToken();
+    if (tok) setResolvedToken(tok);
+    return tok;
+  }, [adminToken, resolvedToken]);
+
+  const loadOverview = useCallback(async () => {
+    setLoading(true);
+    setErrorMessage(null);
+    try {
+      const tok = await getTokenForRequest();
+      if (!tok) {
+        setResolvedToken(null);
+        setLoading(false);
+        return;
+      }
+      setResolvedToken(tok);
+      const data = await fetchAdminOverview(tok);
+      setOverview(data);
+      setFlaggedVideos(getFlaggedVideoReports());
+      setFlaggedPosts(getFlaggedSocialPosts());
+      setFeaturedIds(getFeaturedContentIds());
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to load Admin Portal data.');
+    } finally {
+      setLoading(false);
+    }
+  }, [getTokenForRequest]);
+
+  useEffect(() => {
+    setResolvedToken(adminToken);
+  }, [adminToken]);
+
+  useEffect(() => {
+    loadOverview();
+  }, [loadOverview]);
+
+  const handleUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setUnlocking(true);
+    setErrorMessage(null);
+    try {
+      const res = await adminLoginRequest(unlockUsername, unlockPassword);
+      setUnlockPassword('');
+      setResolvedToken(res.token);
+      onAdminAuthenticated?.(res.token);
+      await loadOverview();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Admin authentication failed.');
+    } finally {
+      setUnlocking(false);
+    }
+  };
+
+  // Filtered Members
+  const filteredMembers = useMemo(() => {
+    const list = overview?.profiles ?? [];
+    const q = userSearch.trim().toLowerCase();
+    return list.filter((u) => {
+      if (userRoleFilter !== 'all' && u.role !== userRoleFilter) return false;
+      const tierKey = u.role === 'admin' ? 'tier_2' : normalizeTierKey(u.subscription_tier);
+      if (userTierFilter !== 'all' && tierKey !== userTierFilter) return false;
+      if (!q) return true;
+      const hay = [
+        u.full_name ?? '',
+        u.username,
+        u.email ?? '',
+        u.correspondence_email ?? '',
+        u.institution_name ?? '',
+        u.is_self_employed ? 'self-employed' : '',
+        u.role,
+        tierKey,
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [overview, userSearch, userRoleFilter, userTierFilter]);
+
+  // Content lists
+  const allResources: AdminResourceRow[] = overview?.resources ?? [];
+  const allShortCourses = overview?.finance?.shortCourses ?? [];
+  const allSocialPosts = overview?.socialPosts ?? [];
+
+  const pendingContributions = useMemo(
+    () => allResources.filter((r) => r.approval_status === 'pending'),
+    [allResources]
+  );
+
+  const filteredResources = useMemo(() => {
+    const q = contentSearch.trim().toLowerCase();
+    return allResources.filter((r) => {
+      if (contentFilter === 'files' && r.hub_type !== 'file') return false;
+      if (contentFilter === 'videos' && r.hub_type !== 'video') return false;
+      if (contentFilter === 'courses' || contentFilter === 'social') return false;
+      if (!q) return true;
+      return [
+        r.title,
+        r.course_code ?? '',
+        r.category ?? '',
+        r.institution_tag ?? '',
+        r.origin_scope ?? '',
+        r.contributor?.username ?? '',
+        r.contributor?.full_name ?? '',
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [allResources, contentFilter, contentSearch]);
+
+  const filteredShortCourses = useMemo(() => {
+    if (contentFilter === 'files' || contentFilter === 'videos' || contentFilter === 'social') {
+      return [];
+    }
+    const q = contentSearch.trim().toLowerCase();
+    return allShortCourses.filter((c) => {
+      if (!q) return true;
+      return [c.title, c.category, c.instructor_display_name, c.summary]
+        .join(' ')
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [allShortCourses, contentFilter, contentSearch]);
+
+  const filteredSocialPosts = useMemo(() => {
+    if (contentFilter === 'files' || contentFilter === 'videos' || contentFilter === 'courses') {
+      return [];
+    }
+    const q = contentSearch.trim().toLowerCase();
+    return allSocialPosts.filter((p) => {
+      if (!q) return true;
+      return [p.body, p.course_code ?? '', p.author?.full_name ?? '', p.author?.username ?? '']
+        .join(' ')
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [allSocialPosts, contentFilter, contentSearch]);
+
+  const tier2Count = useMemo(() => {
+    return (overview?.profiles ?? []).filter(
+      (p) => p.role === 'admin' || normalizeTierKey(p.subscription_tier) === 'tier_2'
+    ).length;
+  }, [overview]);
+
+  const totalFlaggedCount = flaggedPosts.length + flaggedVideos.length;
+
+  // Actions: Tab 1
+  const handleUpdateUserTier = async (
+    target: Profile,
+    nextTier: 'trial' | 'tier_1' | 'tier_2'
+  ) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(target.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const updated = await updateUserAccessByAdmin(tok, target.id, {
+        subscription_tier: nextTier,
+      });
+      onProfileMutated?.(updated);
+      await loadOverview();
+      const label =
+        nextTier === 'tier_2'
+          ? 'Tier 2 Pro (Unlimited)'
+          : nextTier === 'tier_1'
+            ? 'Tier 1 (ZMW 25)'
+            : '7-Day Trial';
+      setNoticeMessage(`Updated @${target.username} to ${label}.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to update subscription tier.');
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  const handleUpdateUserRole = async (target: Profile, nextRole: UserRole) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(target.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const updated = await updateUserAccessByAdmin(tok, target.id, { role: nextRole });
+      onProfileMutated?.(updated);
+      await loadOverview();
+      setNoticeMessage(`Changed @${target.username}'s role to ${nextRole}.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to update user role.');
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  const handleSuspendToggle = async (target: Profile) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    const nextSuspend = !target.is_suspended;
+    setActingId(target.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const updated = await toggleUserSuspended(tok, target.id, nextSuspend);
+      onProfileMutated?.(updated);
+      await loadOverview();
+      setNoticeMessage(
+        nextSuspend ? `Suspended @${target.username}.` : `Reinstated @${target.username}.`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to update suspension status.');
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  const handleDeleteUser = async (target: Profile) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(target.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      await removeUserByAdmin(tok, target.id);
+      setConfirmDeleteUserId(null);
+      await loadOverview();
+      setNoticeMessage(`Deleted user @${target.username}.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to delete user.');
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  // Actions: Tab 2
+  const handleOpenCredentialDoc = async (applicant: Profile) => {
+    const tok = await getTokenForRequest();
+    if (!tok || !applicant.qualification_doc_url) return;
+    setErrorMessage(null);
+    try {
+      const url = await fetchSignedCredentialUrl(tok, applicant.qualification_doc_url);
+      setDocPreviewTitle(
+        `${applicant.full_name || applicant.username} — ${
+          applicant.qualification_doc_name || 'Qualification Document'
+        }`
+      );
+      setDocPreviewUrl(url);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to open qualification document.'
+      );
+    }
+  };
+
+  const handleLecturerDecision = async (applicant: Profile, decision: 'approve' | 'reject') => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(applicant.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const updated = await decideLecturerStatus(tok, applicant.id, decision);
+      onProfileMutated?.(updated);
+      await loadOverview();
+      setNoticeMessage(
+        decision === 'approve'
+          ? `Approved ${applicant.full_name || applicant.username} as a verified lecturer.`
+          : `Rejected lecturer application for ${applicant.full_name || applicant.username}.`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to update lecturer decision.');
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  // Actions: Tab 3
+  const handleContributionDecision = async (
+    resource: AdminResourceRow,
+    decision: 'approve' | 'reject'
+  ) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(resource.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const result = await decideResourceContribution(tok, resource.id, decision);
+      if (result.rewardedProfile) {
+        onProfileMutated?.(result.rewardedProfile);
+      }
+      await loadOverview();
+      const contributorHandle = resource.contributor?.username
+        ? `@${resource.contributor.username}`
+        : 'contributor';
+      if (decision === 'approve') {
+        setNoticeMessage(
+          result.daysAwarded > 0
+            ? `Approved "${resource.title}" — +${result.daysAwarded} days rewarded to ${contributorHandle}.`
+            : `Approved "${resource.title}" and published it to the hub.`
+        );
+      } else {
+        setNoticeMessage(`Rejected contribution "${resource.title}".`);
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to process contribution decision.'
+      );
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  const handleToggleFeatured = (id: string, title: string) => {
+    const next = toggleFeaturedContentId(id);
+    setFeaturedIds(next);
+    setNoticeMessage(
+      next.includes(id)
+        ? `Featured "${title}" on hub listings.`
+        : `Removed featured status from "${title}".`
+    );
+  };
+
+  const openEditResource = (resource: AdminResourceRow) => {
+    setEditingResource(resource);
+    setEditResTitle(resource.title);
+    setEditResCourse(resource.course_code ?? '');
+    setEditResCategory(
+      resource.category ?? (resource.hub_type === 'video' ? 'lecture_recording' : 'past_paper')
+    );
+    setEditResYear(resource.academic_year ? String(resource.academic_year) : '');
+    setEditResOriginScope(resource.origin_scope === 'international' ? 'international' : 'local');
+    setEditResApprovalStatus(
+      resource.approval_status === 'pending' || resource.approval_status === 'rejected'
+        ? resource.approval_status
+        : 'approved'
+    );
+  };
+
+  const handleSaveResourceEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingResource) return;
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(editingResource.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const parsedYear = editResYear.trim() ? Number(editResYear.trim()) : null;
+      await updateResourceByAdmin(tok, editingResource.id, {
+        title: editResTitle.trim(),
+        course_code: editResCourse.trim().toUpperCase(),
+        category: editResCategory.trim(),
+        academic_year: parsedYear && Number.isFinite(parsedYear) ? parsedYear : null,
+        origin_scope: editResOriginScope,
+        approval_status: editResApprovalStatus,
+      });
+      setEditingResource(null);
+      await loadOverview();
+      setNoticeMessage(`Updated "${editResTitle.trim()}".`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to save resource changes.');
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  const handleDeleteResource = async (resource: Resource) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(resource.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      await deleteResourceByAdmin(tok, resource.id);
+      setConfirmDeleteContentId(null);
+      await loadOverview();
+      setNoticeMessage(`Removed "${resource.title}".`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to remove study resource.');
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  const openEditCourse = (course: ShortCourse) => {
+    setEditingCourse(course);
+    setEditCourseTitle(course.title ?? '');
+    setEditCourseSummary(course.summary ?? '');
+    setEditCourseCategory(course.category ?? '');
+    setEditCoursePrice(String(course.price_zmw ?? 25));
+    setEditCourseInstructor(course.instructor_display_name ?? '');
+  };
+
+  const handleSaveCourseEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingCourse) return;
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(editingCourse.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      await updateShortCourseByAdmin(tok, editingCourse.id, {
+        title: editCourseTitle.trim(),
+        summary: editCourseSummary.trim(),
+        category: editCourseCategory.trim(),
+        price_zmw: Number(editCoursePrice),
+        instructor_display_name: editCourseInstructor.trim(),
+      });
+      setEditingCourse(null);
+      await loadOverview();
+      setNoticeMessage(`Updated short course "${editCourseTitle.trim()}".`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to update short course.');
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  const handleDeleteCourse = async (course: ShortCourse) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(course.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      await deleteShortCourseByAdmin(tok, course.id);
+      setConfirmDeleteContentId(null);
+      await loadOverview();
+      setNoticeMessage(`Removed short course "${course.title}".`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to remove short course.');
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  const handleDeleteSocialPost = async (postId: string, label: string) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(postId);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      await deleteSocialPostByAdmin(tok, postId);
+      setFlaggedPosts(clearFlaggedSocialPost(postId));
+      setConfirmDeleteContentId(null);
+      await loadOverview();
+      setNoticeMessage(`Removed Social Hub post (${label}).`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to remove social post.');
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  // Actions: Tab 4
+  const handleTogglePayoutStatus = async (
+    ledgerId: string,
+    nextStatus: 'paid_out' | 'ready_for_payout'
+  ) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingPayoutId(ledgerId);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      await markCommissionPaidOut(tok, ledgerId, nextStatus);
+      await loadOverview();
+      setNoticeMessage(
+        nextStatus === 'paid_out'
+          ? 'Marked commission payout as paid out.'
+          : 'Reverted commission payout status to ready for payout.'
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to update commission payout status.'
+      );
+    } finally {
+      setActingPayoutId(null);
+    }
+  };
+
+  if (profile.role !== 'admin') {
+    return (
+      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
+        <p className="text-sm font-medium text-slate-900">Administrator access required.</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6" data-testid="admin-portal-view">
+      {/* Header */}
+      <section className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 border-b border-slate-200 pb-5">
+        <div>
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-5 w-5 text-[#1E3A5F]" aria-hidden="true" />
+            <span className="text-xs font-semibold uppercase tracking-wider text-[#1E3A5F]">
+              Administrator Console · Tier 2 Pro Active
+            </span>
+          </div>
+          <h1 className="mt-1 font-display text-2xl font-semibold tracking-tight text-slate-900">
+            Admin Portal
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            Manage member access tiers &amp; roles, verify lecturer credentials, moderate hubs, and reconcile revenue.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={loadOverview}
+          disabled={loading}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 self-start sm:self-auto"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+          <span>Refresh Data</span>
+        </button>
+      </section>
+
+      {errorMessage && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs sm:text-sm text-red-800"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+            <span>{errorMessage}</span>
+          </div>
+          <button type="button" onClick={() => setErrorMessage(null)} className="text-red-700">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {noticeMessage && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs sm:text-sm text-emerald-950"
+        >
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+            <span>{noticeMessage}</span>
+          </div>
+          <button type="button" onClick={() => setNoticeMessage(null)} className="text-emerald-700">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {!resolvedToken && !loading ? (
+        <div className="mx-auto max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+          <h2 className="font-display text-base font-semibold text-slate-900">
+            Confirm Administrator Credentials
+          </h2>
+          <p className="text-xs text-slate-600">
+            Your administrator session token expired. Enter your admin credentials to unlock management controls.
+          </p>
+          <form onSubmit={handleUnlockSubmit} className="space-y-3">
+            <input
+              type="text"
+              value={unlockUsername}
+              onChange={(e) => setUnlockUsername(e.target.value)}
+              placeholder="Admin"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+            />
+            <input
+              type="password"
+              value={unlockPassword}
+              onChange={(e) => setUnlockPassword(e.target.value)}
+              placeholder="Administrator password"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+            />
+            <button
+              type="submit"
+              disabled={unlocking}
+              className="w-full rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49] disabled:opacity-60"
+            >
+              {unlocking ? 'Verifying…' : 'Unlock Admin Portal'}
+            </button>
+          </form>
+        </div>
+      ) : (
+        <>
+          {overview && !overview.usingServiceRole && (
+            <div
+              role="note"
+              className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+            >
+              Note: <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code> is not configured in server secrets. Some cross-user updates may require the service role key.
+            </div>
+          )}
+
+          {/* KPI Summary Strip */}
+          <section
+            aria-label="Platform oversight summary"
+            className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3"
+          >
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-xs text-slate-500">Total Members</p>
+              <p className="mt-1 font-display text-2xl font-semibold text-slate-900 tabular-nums">
+                {overview?.profiles.length ?? 0}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-xs text-slate-500">Tier 2 Pro Users</p>
+              <p className="mt-1 font-display text-2xl font-semibold text-[#1E3A5F] tabular-nums">
+                {tier2Count}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-xs text-slate-500">Pending Lecturers</p>
+              <p className="mt-1 font-display text-2xl font-semibold text-amber-700 tabular-nums">
+                {overview?.counts.pendingLecturersCount ?? 0}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-xs text-slate-500">Hub Resources</p>
+              <p className="mt-1 font-display text-2xl font-semibold text-slate-900 tabular-nums">
+                {overview?.counts.totalResources ?? allResources.length}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-xs text-slate-500">Short Courses</p>
+              <p className="mt-1 font-display text-2xl font-semibold text-slate-900 tabular-nums">
+                {overview?.counts.totalShortCourses ?? allShortCourses.length}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-xs text-slate-500">Flagged Items</p>
+              <p className="mt-1 font-display text-2xl font-semibold text-red-700 tabular-nums">
+                {totalFlaggedCount}
+              </p>
+            </div>
+          </section>
+
+          {/* 4 Main Admin Management Tabs */}
+          <div
+            role="tablist"
+            aria-label="Admin management tabs"
+            className="flex flex-wrap gap-1.5 p-1 bg-slate-200/75 rounded-xl w-fit"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'members'}
+              onClick={() => setTab('members')}
+              className={`px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                tab === 'members'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900'
+              }`}
+            >
+              Members &amp; Access Control ({overview?.profiles.length ?? 0})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'verification'}
+              onClick={() => setTab('verification')}
+              className={`px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                tab === 'verification'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900'
+              }`}
+            >
+              Lecturer Verification Queue ({overview?.pendingLecturers.length ?? 0})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'content'}
+              onClick={() => setTab('content')}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                tab === 'content'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900'
+              }`}
+            >
+              <span>
+                Content &amp; Hub Management ({allResources.length + allShortCourses.length + allSocialPosts.length})
+              </span>
+              {pendingContributions.length > 0 && (
+                <span className="inline-flex items-center rounded-md bg-amber-100 border border-amber-300 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900 tabular-nums">
+                  {pendingContributions.length} pending
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'finance'}
+              onClick={() => setTab('finance')}
+              className={`px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                tab === 'finance'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900'
+              }`}
+            >
+              Finance &amp; Revenue Ledger
+            </button>
+          </div>
+
+          {loading && !overview ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
+              <Loader2 className="h-6 w-6 animate-spin text-[#1E3A5F] mx-auto" aria-hidden="true" />
+              <p className="mt-2 text-sm text-slate-600">Loading Admin Portal workspace…</p>
+            </div>
+          ) : (
+            <>
+              {/* TAB 1: MEMBERS & ACCESS CONTROL */}
+              {tab === 'members' && (
+                <section className="space-y-4" data-testid="admin-members-tab">
+                  <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row gap-3">
+                    <div className="flex-1 relative">
+                      <Search
+                        className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="search"
+                        value={userSearch}
+                        onChange={(e) => setUserSearch(e.target.value)}
+                        placeholder="Search by full name, @username, email, or institution…"
+                        aria-label="Search registered members"
+                        className="w-full rounded-lg border border-slate-300 bg-white pl-10 pr-3.5 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+                      />
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <select
+                        aria-label="Filter members by role"
+                        value={userRoleFilter}
+                        onChange={(e) => setUserRoleFilter(e.target.value as 'all' | UserRole)}
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-[#1E3A5F] focus:outline-none"
+                      >
+                        <option value="all">All Roles</option>
+                        <option value="student">Students</option>
+                        <option value="lecturer">Lecturers</option>
+                        <option value="admin">Admins</option>
+                      </select>
+
+                      <select
+                        aria-label="Filter members by subscription tier"
+                        value={userTierFilter}
+                        onChange={(e) =>
+                          setUserTierFilter(
+                            e.target.value as 'all' | 'trial' | 'tier_1' | 'tier_2'
+                          )
+                        }
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-[#1E3A5F] focus:outline-none"
+                      >
+                        <option value="all">All Tiers</option>
+                        <option value="trial">Trial</option>
+                        <option value="tier_1">Tier 1 — ZMW 25</option>
+                        <option value="tier_2">Tier 2 Pro — ZMW 50</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs sm:text-sm">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-600">
+                          <tr>
+                            <th className="px-4 py-3 whitespace-nowrap">Member</th>
+                            <th className="px-4 py-3 whitespace-nowrap">Email</th>
+                            <th className="px-4 py-3 whitespace-nowrap">Institution</th>
+                            <th className="px-4 py-3 whitespace-nowrap">Role</th>
+                            <th className="px-4 py-3 whitespace-nowrap">Subscription Tier</th>
+                            <th className="px-4 py-3 whitespace-nowrap">Status</th>
+                            <th className="px-4 py-3 text-right whitespace-nowrap">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {filteredMembers.length === 0 ? (
+                            <tr>
+                              <td colSpan={7} className="px-4 py-10 text-center text-sm text-slate-500">
+                                No registered members match the current filter.
+                              </td>
+                            </tr>
+                          ) : (
+                            filteredMembers.map((u) => {
+                              const busy = actingId === u.id;
+                              const isConfirming = confirmDeleteUserId === u.id;
+                              const currentTier =
+                                u.role === 'admin' ? 'tier_2' : normalizeTierKey(u.subscription_tier);
+                              const memberEmail = u.email || u.correspondence_email || '—';
+                              const institution = u.is_self_employed
+                                ? 'Self-Employed'
+                                : u.institution_name || '—';
+
+                              return (
+                                <tr key={u.id} className="hover:bg-slate-50/70">
+                                  <td className="px-4 py-3 whitespace-nowrap">
+                                    <p className="font-medium text-slate-900">
+                                      {u.full_name || u.username}
+                                    </p>
+                                    <p className="text-xs font-mono text-slate-500">
+                                      @{u.username}
+                                    </p>
+                                  </td>
+                                  <td className="px-4 py-3 text-xs text-slate-700 max-w-[200px] truncate" title={memberEmail}>
+                                    {memberEmail}
+                                  </td>
+                                  <td className="px-4 py-3 text-xs text-slate-700 whitespace-nowrap">
+                                    {institution}
+                                  </td>
+                                  <td className="px-4 py-3 whitespace-nowrap">
+                                    <select
+                                      aria-label={`Change role for ${u.username}`}
+                                      disabled={busy}
+                                      value={u.role}
+                                      onChange={(e) =>
+                                        handleUpdateUserRole(u, e.target.value as UserRole)
+                                      }
+                                      className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-[#1E3A5F] focus:outline-none disabled:opacity-60"
+                                    >
+                                      <option value="student">Student</option>
+                                      <option value="lecturer">Lecturer</option>
+                                      <option value="admin">Admin</option>
+                                    </select>
+                                  </td>
+                                  <td className="px-4 py-3 whitespace-nowrap">
+                                    <div className="flex items-center gap-2">
+                                      <select
+                                        aria-label={`Change subscription tier for ${u.username}`}
+                                        disabled={busy || u.role === 'admin'}
+                                        value={currentTier}
+                                        onChange={(e) =>
+                                          handleUpdateUserTier(
+                                            u,
+                                            e.target.value as 'trial' | 'tier_1' | 'tier_2'
+                                          )
+                                        }
+                                        className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-[#1E3A5F] focus:outline-none disabled:opacity-60"
+                                      >
+                                        <option value="trial">Trial</option>
+                                        <option value="tier_1">Tier 1 — ZMW 25</option>
+                                        <option value="tier_2">Tier 2 Pro — ZMW 50</option>
+                                      </select>
+
+                                      {currentTier !== 'tier_2' && u.role !== 'admin' && (
+                                        <button
+                                          type="button"
+                                          disabled={busy}
+                                          onClick={() => handleUpdateUserTier(u, 'tier_2')}
+                                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
+                                        >
+                                          <Sparkles className="h-3 w-3" aria-hidden="true" />
+                                          <span>Raise to Tier 2 Pro</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="px-4 py-3 whitespace-nowrap">
+                                    <span
+                                      className={`inline-block rounded-md px-2 py-0.5 text-xs font-medium ${
+                                        u.is_suspended
+                                          ? 'bg-red-50 text-red-700 border border-red-200'
+                                          : u.role === 'lecturer' && !u.lecturer_verified
+                                            ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                            : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                      }`}
+                                    >
+                                      {u.is_suspended
+                                        ? 'Suspended'
+                                        : u.role === 'lecturer' && !u.lecturer_verified
+                                          ? 'Pending Lecturer'
+                                          : 'Active'}
+                                    </span>
+                                  </td>
+                                  <td className="px-4 py-3 text-right whitespace-nowrap">
+                                    <div className="inline-flex items-center justify-end gap-1.5">
+                                      <button
+                                        type="button"
+                                        disabled={busy || u.id === profile.id}
+                                        onClick={() => handleSuspendToggle(u)}
+                                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                                      >
+                                        <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+                                        <span>{u.is_suspended ? 'Reinstate' : 'Suspend'}</span>
+                                      </button>
+
+                                      {isConfirming ? (
+                                        <div className="inline-flex items-center gap-1">
+                                          <button
+                                            type="button"
+                                            disabled={busy}
+                                            onClick={() => handleDeleteUser(u)}
+                                            className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700 whitespace-nowrap"
+                                          >
+                                            Confirm
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmDeleteUserId(null)}
+                                            className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-600"
+                                          >
+                                            Cancel
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={busy || u.id === profile.id}
+                                          onClick={() => setConfirmDeleteUserId(u.id)}
+                                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 whitespace-nowrap"
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                          <span>Delete</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {/* TAB 2: LECTURER VERIFICATION QUEUE */}
+              {tab === 'verification' && (
+                <section className="space-y-4" data-testid="admin-verification-tab">
+                  {(overview?.pendingLecturers.length ?? 0) === 0 ? (
+                    <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
+                      <UserCheck className="h-8 w-8 text-slate-300 mx-auto mb-2" aria-hidden="true" />
+                      <p className="text-sm font-medium text-slate-900">
+                        No pending lecturer applications
+                      </p>
+                      <p className="mt-1 text-xs text-slate-600">
+                        New lecturer registrations and uploaded qualification documents appear here for review.
+                      </p>
+                    </div>
+                  ) : (
+                    overview?.pendingLecturers.map((applicant) => {
+                      const busy = actingId === applicant.id;
+                      const instLabel = applicant.is_self_employed
+                        ? 'Self-Employed'
+                        : applicant.institution_name || 'Institution on file';
+
+                      return (
+                        <article
+                          key={applicant.id}
+                          className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4"
+                        >
+                          <div className="space-y-1.5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h3 className="font-display text-base font-semibold text-slate-900">
+                                {applicant.full_name || applicant.username}
+                              </h3>
+                              <span className="font-mono text-xs text-slate-500">
+                                @{applicant.username}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-600">
+                              <span className="font-medium text-slate-800">{instLabel}</span>
+                              {' · '}
+                              <span className="tabular-nums">
+                                {applicant.years_of_experience ?? 0} yrs experience
+                              </span>
+                              {applicant.email || applicant.correspondence_email
+                                ? ` · ${applicant.email || applicant.correspondence_email}`
+                                : ''}
+                            </p>
+                            <p className="text-sm text-slate-700">
+                              {applicant.qualifications || 'No qualifications text submitted.'}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {applicant.qualification_doc_url && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenCredentialDoc(applicant)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+                              >
+                                <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>
+                                  {applicant.qualification_doc_name || 'Inspect Credential'}
+                                </span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleLecturerDecision(applicant, 'reject')}
+                              className="rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                            >
+                              Reject
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleLecturerDecision(applicant, 'approve')}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
+                            >
+                              {busy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <UserCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                              <span>Approve Lecturer</span>
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })
+                  )}
+                </section>
+              )}
+
+              {/* TAB 3: CONTENT & HUB MANAGEMENT */}
+              {tab === 'content' && (
+                <section className="space-y-6" data-testid="admin-content-tab">
+                  <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'all', label: 'All Hubs' },
+                          { id: 'files', label: 'File Hub' },
+                          { id: 'videos', label: 'Video Hub' },
+                          { id: 'courses', label: 'Short Courses' },
+                          { id: 'social', label: `Social Hub & Flagged (${totalFlaggedCount})` },
+                        ] as Array<{ id: ContentFilter; label: string }>
+                      ).map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => setContentFilter(item.id)}
+                          className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                            contentFilter === item.id
+                              ? 'bg-[#1E3A5F] text-white'
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="relative w-full lg:w-72">
+                      <Search
+                        className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="search"
+                        value={contentSearch}
+                        onChange={(e) => setContentSearch(e.target.value)}
+                        placeholder="Search materials, courses, or posts…"
+                        aria-label="Search platform content"
+                        className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-1.5 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Flagged Social Posts & Flagged Videos Queue */}
+                  {(contentFilter === 'all' || contentFilter === 'social') &&
+                    totalFlaggedCount > 0 && (
+                      <div className="bg-white border border-red-200 rounded-xl p-5 space-y-3">
+                        <div className="flex items-center gap-2">
+                          <Flag className="h-4 w-4 text-red-600" aria-hidden="true" />
+                          <h2 className="font-display text-base font-semibold text-slate-900">
+                            Flagged Content Queue ({totalFlaggedCount})
+                          </h2>
+                        </div>
+
+                        {flaggedPosts.map((report) => (
+                          <div
+                            key={`post-${report.postId}`}
+                            className="rounded-lg border border-slate-200 bg-red-50/40 p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-red-800 uppercase tracking-wide">
+                                Flagged Social Post · {report.authorName}
+                                {report.courseCode ? ` · ${report.courseCode}` : ''}
+                              </p>
+                              <p className="mt-1 text-sm text-slate-900 line-clamp-2">
+                                {report.excerpt}
+                              </p>
+                              <p className="mt-0.5 text-xs text-slate-600">
+                                {report.reason} · Reported by {report.reportedBy}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setFlaggedPosts(clearFlaggedSocialPost(report.postId))
+                                }
+                                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                              >
+                                Dismiss Flag
+                              </button>
+                              <button
+                                type="button"
+                                disabled={actingId === report.postId}
+                                onClick={() =>
+                                  handleDeleteSocialPost(report.postId, report.authorName)
+                                }
+                                className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-60"
+                              >
+                                Delete Post
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+
+                        {flaggedVideos.map((report) => (
+                          <div
+                            key={`video-${report.resourceId}`}
+                            className="rounded-lg border border-slate-200 bg-red-50/40 p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-red-800 uppercase tracking-wide">
+                                Flagged Video Lesson
+                              </p>
+                              <p className="mt-0.5 font-medium text-sm text-slate-900 truncate">
+                                {report.courseCode ? `${report.courseCode} · ` : ''}
+                                {report.title}
+                              </p>
+                              <p className="mt-0.5 text-xs text-slate-600">
+                                {report.reason} · Reported by {report.reportedBy}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {report.mediaUrl && (
+                                <a
+                                  href={report.mediaUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                >
+                                  <span>Inspect</span>
+                                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                                </a>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setFlaggedVideos(clearFlaggedVideoReport(report.resourceId))
+                                }
+                                className="rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49]"
+                              >
+                                Resolve
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                  {/* Pending Student Contributions Moderation Queue (+2 Days Reward) */}
+                  {(contentFilter === 'all' || contentFilter === 'files' || contentFilter === 'videos') && (
+                    <div
+                      className="bg-white border border-amber-200 rounded-xl p-5 space-y-3"
+                      data-testid="admin-pending-contributions-queue"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Award className="h-4 w-4 text-amber-700" aria-hidden="true" />
+                          <h2 className="font-display text-base font-semibold text-slate-900">
+                            Pending Student Contributions ({pendingContributions.length})
+                          </h2>
+                        </div>
+                        <p className="text-xs text-slate-600">
+                          Approving a File Hub or Video Hub submission automatically adds +2 free days to the contributor&apos;s account.
+                        </p>
+                      </div>
+
+                      {pendingContributions.length === 0 ? (
+                        <p className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-4 text-xs text-slate-600">
+                          No pending student contributions waiting for approval right now.
+                        </p>
+                      ) : (
+                        <div className="space-y-3">
+                          {pendingContributions.map((item) => {
+                            const busy = actingId === item.id;
+                            const isInternational = item.origin_scope === 'international';
+                            const previewItems =
+                              item.hub_type === 'video'
+                                ? normalizeResourceVideos(item).map((v) => ({
+                                    label: v.label,
+                                    href: v.externalUrl || v.playUrl,
+                                  }))
+                                : normalizeResourceAttachments(item).map((a) => ({
+                                    label: a.name,
+                                    href: a.url,
+                                  }));
+                            const safePreviewItems = previewItems.filter((p) =>
+                              /^https?:\/\//i.test(p.href)
+                            );
+                            const contributorDisplay = item.contributor
+                              ? `${item.contributor.full_name || item.contributor.username} (@${item.contributor.username})`
+                              : 'Student contributor';
+
+                            return (
+                              <article
+                                key={`pending-${item.id}`}
+                                className="rounded-xl border border-amber-200 bg-amber-50/40 p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4"
+                              >
+                                <div className="min-w-0 space-y-1.5">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-white border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-800">
+                                      {item.hub_type === 'video' ? (
+                                        <Film className="h-3 w-3 text-[#1E3A5F]" aria-hidden="true" />
+                                      ) : (
+                                        <FileText className="h-3 w-3 text-[#1E3A5F]" aria-hidden="true" />
+                                      )}
+                                      <span>{item.hub_type === 'video' ? 'Video Hub' : 'File Hub'}</span>
+                                    </span>
+
+                                    <span
+                                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                        isInternational
+                                          ? 'bg-sky-50 border border-sky-200 text-sky-900'
+                                          : 'bg-emerald-50 border border-emerald-200 text-emerald-900'
+                                      }`}
+                                    >
+                                      {isInternational ? (
+                                        <Globe className="h-3 w-3" aria-hidden="true" />
+                                      ) : (
+                                        <MapPin className="h-3 w-3" aria-hidden="true" />
+                                      )}
+                                      <span>{isInternational ? 'International' : 'Local (Zambian)'}</span>
+                                    </span>
+
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 border border-amber-300 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                                      <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                      <span>Pending Admin Approval — +2 Days Reward on Approval</span>
+                                    </span>
+
+                                    {item.course_code && (
+                                      <span className="font-mono text-xs font-semibold text-[#1E3A5F]">
+                                        {item.course_code}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <h3 className="font-medium text-sm text-slate-900">
+                                    {item.title}
+                                  </h3>
+
+                                  <p className="text-xs text-slate-600">
+                                    Submitted by <span className="font-medium text-slate-800">{contributorDisplay}</span>
+                                    {' · '}
+                                    {formatCategoryLabel(item.category)}
+                                    {item.academic_year ? ` · ${item.academic_year}` : ''}
+                                    {item.institution_tag ? ` · ${item.institution_tag}` : ''}
+                                  </p>
+
+                                  {safePreviewItems.length > 0 && (
+                                    <div className="flex flex-wrap gap-2 pt-1">
+                                      {safePreviewItems.map((link, idx) => (
+                                        <a
+                                          key={`${item.id}-link-${idx}`}
+                                          href={link.href}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50"
+                                        >
+                                          <span className="max-w-[200px] truncate">{link.label}</span>
+                                          <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                        </a>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => handleContributionDecision(item, 'reject')}
+                                    className="rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                                  >
+                                    Reject
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => handleContributionDecision(item, 'approve')}
+                                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
+                                  >
+                                    {busy ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                    ) : (
+                                      <Award className="h-3.5 w-3.5" aria-hidden="true" />
+                                    )}
+                                    <span>Approve (+2 Days Reward)</span>
+                                  </button>
+                                </div>
+                              </article>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* File Hub & Video Hub Resources */}
+                  {contentFilter !== 'courses' && contentFilter !== 'social' && (
+                    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <BookOpen className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+                          <h2 className="font-display text-sm font-semibold text-slate-900">
+                            File Hub &amp; Video Hub Materials ({filteredResources.length})
+                          </h2>
+                        </div>
+                      </div>
+
+                      <div className="divide-y divide-slate-100">
+                        {filteredResources.length === 0 ? (
+                          <p className="px-5 py-8 text-center text-sm text-slate-500">
+                            No study materials or video lessons match your filter.
+                          </p>
+                        ) : (
+                          filteredResources.map((res) => {
+                            const isFeatured = featuredIds.includes(res.id);
+                            const busy = actingId === res.id;
+                            const isConfirming = confirmDeleteContentId === res.id;
+                            const isInternational = res.origin_scope === 'international';
+                            const status = res.approval_status ?? 'approved';
+                            return (
+                              <div
+                                key={res.id}
+                                className="px-5 py-3.5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 hover:bg-slate-50/70"
+                              >
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    {res.hub_type === 'video' ? (
+                                      <Film className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />
+                                    ) : (
+                                      <FileText className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />
+                                    )}
+                                    <span className="font-medium text-sm text-slate-900 truncate">
+                                      {res.title}
+                                    </span>
+                                    <span
+                                      className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                        isInternational
+                                          ? 'bg-sky-50 border border-sky-200 text-sky-900'
+                                          : 'bg-slate-100 text-slate-700'
+                                      }`}
+                                    >
+                                      {isInternational ? 'International' : 'Local'}
+                                    </span>
+                                    {(status !== 'approved' ||
+                                      res.reward_granted === true ||
+                                      res.submitted_by_role === 'student') && (
+                                      <span
+                                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                          status === 'pending'
+                                            ? 'bg-amber-50 border border-amber-200 text-amber-800'
+                                            : status === 'rejected'
+                                              ? 'bg-red-50 border border-red-200 text-red-700'
+                                              : 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                                        }`}
+                                      >
+                                        {status === 'pending' ? (
+                                          <Clock className="h-3 w-3" aria-hidden="true" />
+                                        ) : status === 'approved' ? (
+                                          <Award className="h-3 w-3" aria-hidden="true" />
+                                        ) : null}
+                                        <span>{getContributionStatusBadge(res).label}</span>
+                                      </span>
+                                    )}
+                                    {isFeatured && (
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                                        <Star className="h-3 w-3 fill-amber-500 text-amber-500" aria-hidden="true" />
+                                        <span>Featured</span>
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-xs text-slate-600">
+                                    <span className="font-mono font-medium text-slate-800">
+                                      {res.course_code || 'NO CODE'}
+                                    </span>
+                                    {' · '}
+                                    {res.hub_type === 'video' ? 'Video Hub' : 'File Hub'}
+                                    {' · '}
+                                    {formatCategoryLabel(res.category)}
+                                    {res.academic_year ? ` · ${res.academic_year}` : ''}
+                                    {res.institution_tag ? ` · ${res.institution_tag}` : ''}
+                                    {res.contributor ? ` · @${res.contributor.username}` : ''}
+                                  </p>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleFeatured(res.id, res.title)}
+                                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+                                      isFeatured
+                                        ? 'border-amber-300 bg-amber-50 text-amber-900'
+                                        : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <Star className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>{isFeatured ? 'Featured' : 'Feature'}</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => openEditResource(res)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                  >
+                                    <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Edit</span>
+                                  </button>
+
+                                  {isConfirming ? (
+                                    <div className="inline-flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => handleDeleteResource(res)}
+                                        className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700"
+                                      >
+                                        Confirm Delete
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteContentId(null)}
+                                        className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-600"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => setConfirmDeleteContentId(res.id)}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>Remove</span>
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Short Courses */}
+                  {(contentFilter === 'all' || contentFilter === 'courses') && (
+                    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="px-5 py-3.5 border-b border-slate-200 flex items-center gap-2">
+                        <GraduationCap className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+                        <h2 className="font-display text-sm font-semibold text-slate-900">
+                          Short Courses ({filteredShortCourses.length})
+                        </h2>
+                      </div>
+
+                      <div className="divide-y divide-slate-100">
+                        {filteredShortCourses.length === 0 ? (
+                          <p className="px-5 py-8 text-center text-sm text-slate-500">
+                            No short courses match your filter.
+                          </p>
+                        ) : (
+                          filteredShortCourses.map((course) => {
+                            const isFeatured = featuredIds.includes(course.id);
+                            const busy = actingId === course.id;
+                            const isConfirming = confirmDeleteContentId === course.id;
+
+                            return (
+                              <div
+                                key={course.id}
+                                className="px-5 py-3.5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 hover:bg-slate-50/70"
+                              >
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-medium text-sm text-slate-900 truncate">
+                                      {course.title}
+                                    </span>
+                                    <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-mono text-slate-800">
+                                      {formatZmw(course.price_zmw)}
+                                    </span>
+                                    {isFeatured && (
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                                        <Star className="h-3 w-3 fill-amber-500 text-amber-500" aria-hidden="true" />
+                                        <span>Featured</span>
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-xs text-slate-600">
+                                    {course.instructor_display_name} · {course.category}
+                                  </p>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleFeatured(course.id, course.title)}
+                                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+                                      isFeatured
+                                        ? 'border-amber-300 bg-amber-50 text-amber-900'
+                                        : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <Star className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>{isFeatured ? 'Featured' : 'Feature'}</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => openEditCourse(course)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                  >
+                                    <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Edit</span>
+                                  </button>
+
+                                  {isConfirming ? (
+                                    <div className="inline-flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => handleDeleteCourse(course)}
+                                        className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700"
+                                      >
+                                        Confirm Delete
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteContentId(null)}
+                                        className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-600"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => setConfirmDeleteContentId(course.id)}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>Remove</span>
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Social Hub Posts */}
+                  {(contentFilter === 'all' || contentFilter === 'social') && (
+                    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="px-5 py-3.5 border-b border-slate-200 flex items-center gap-2">
+                        <MessageSquare className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+                        <h2 className="font-display text-sm font-semibold text-slate-900">
+                          Social Hub Posts ({filteredSocialPosts.length})
+                        </h2>
+                      </div>
+
+                      <div className="divide-y divide-slate-100">
+                        {filteredSocialPosts.length === 0 ? (
+                          <p className="px-5 py-8 text-center text-sm text-slate-500">
+                            No Social Hub posts match your filter.
+                          </p>
+                        ) : (
+                          filteredSocialPosts.map((post) => {
+                            const authorName =
+                              post.author?.full_name || post.author?.username || 'Scholar';
+                            const isFlagged = flaggedPosts.some((f) => f.postId === post.id);
+                            const busy = actingId === post.id;
+                            const isConfirming = confirmDeleteContentId === post.id;
+
+                            return (
+                              <div
+                                key={post.id}
+                                className="px-5 py-3.5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 hover:bg-slate-50/70"
+                              >
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-medium text-sm text-slate-900">
+                                      {authorName}
+                                    </span>
+                                    {post.course_code && (
+                                      <span className="font-mono text-xs text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-2 py-0.5">
+                                        {post.course_code}
+                                      </span>
+                                    )}
+                                    {isFlagged && (
+                                      <span className="rounded-md bg-red-50 border border-red-200 px-2 py-0.5 text-[11px] font-medium text-red-700">
+                                        Flagged
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-xs text-slate-700 line-clamp-2">{post.body}</p>
+                                </div>
+
+                                <div className="flex items-center gap-2 shrink-0">
+                                  {isConfirming ? (
+                                    <div className="inline-flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => handleDeleteSocialPost(post.id, authorName)}
+                                        className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700"
+                                      >
+                                        Confirm Remove
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteContentId(null)}
+                                        className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-600"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => setConfirmDeleteContentId(post.id)}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>Remove Post</span>
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* TAB 4: FINANCE & REVENUE LEDGER */}
+              {tab === 'finance' && overview && (
+                <AdminFinanceTab
+                  overview={overview}
+                  actingPayoutId={actingPayoutId}
+                  onMarkPaidOut={handleTogglePayoutStatus}
+                />
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {/* Credential Document Preview Modal */}
+      {docPreviewUrl && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Lecturer Qualification Document"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75"
+        >
+          <div className="w-full max-w-3xl bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col max-h-[88vh]">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-4">
+              <h3 className="font-display text-sm font-semibold text-slate-900 truncate">
+                {docPreviewTitle}
+              </h3>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={docPreviewUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49]"
+                >
+                  <span>Download / Open Tab</span>
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setDocPreviewUrl(null)}
+                  aria-label="Close credential preview"
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 bg-slate-100 min-h-[420px]">
+              <iframe
+                title={docPreviewTitle}
+                src={docPreviewUrl}
+                className="w-full h-full min-h-[420px] border-0"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Resource Modal */}
+      {editingResource && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit Study Resource"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75"
+        >
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="font-display text-base font-semibold text-slate-900">
+                Edit {editingResource.hub_type === 'video' ? 'Video Lesson' : 'Study Material'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingResource(null)}
+                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveResourceEdit} className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Title</label>
+                <input
+                  type="text"
+                  required
+                  value={editResTitle}
+                  onChange={(e) => setEditResTitle(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Course Code</label>
+                  <input
+                    type="text"
+                    required
+                    value={editResCourse}
+                    onChange={(e) => setEditResCourse(e.target.value.toUpperCase())}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Academic Year</label>
+                  <input
+                    type="number"
+                    min={1990}
+                    max={2035}
+                    value={editResYear}
+                    onChange={(e) => setEditResYear(e.target.value)}
+                    placeholder="2025"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
+                  <select
+                    value={editResCategory}
+                    onChange={(e) => setEditResCategory(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                  >
+                    {(editingResource.hub_type === 'video'
+                      ? VIDEO_HUB_CATEGORIES
+                      : FILE_HUB_CATEGORIES
+                    ).map((cat) => (
+                      <option key={cat.value} value={cat.value}>
+                        {cat.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Origin Scope
+                  </label>
+                  <select
+                    value={editResOriginScope}
+                    onChange={(e) => setEditResOriginScope(e.target.value as OriginScope)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                  >
+                    <option value="local">Local (Zambian)</option>
+                    <option value="international">International</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Approval Status
+                  </label>
+                  <select
+                    value={editResApprovalStatus}
+                    onChange={(e) => setEditResApprovalStatus(e.target.value as ApprovalStatus)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                  >
+                    <option value="approved">Approved</option>
+                    <option value="pending">Pending Review</option>
+                    <option value="rejected">Rejected</option>
+                  </select>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingResource(null)}
+                  className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={actingId === editingResource.id}
+                  className="rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-medium text-white hover:bg-[#162C49] disabled:opacity-60"
+                >
+                  {actingId === editingResource.id ? 'Saving…' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Short Course Modal */}
+      {editingCourse && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit Short Course"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75"
+        >
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="font-display text-base font-semibold text-slate-900">
+                Edit Short Course
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingCourse(null)}
+                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveCourseEdit} className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Course Title</label>
+                <input
+                  type="text"
+                  required
+                  value={editCourseTitle}
+                  onChange={(e) => setEditCourseTitle(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
+                  <input
+                    type="text"
+                    required
+                    value={editCourseCategory}
+                    onChange={(e) => setEditCourseCategory(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Price (ZMW)</label>
+                  <input
+                    type="number"
+                    required
+                    min={25}
+                    max={100}
+                    value={editCoursePrice}
+                    onChange={(e) => setEditCoursePrice(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Instructor Display Name</label>
+                <input
+                  type="text"
+                  required
+                  value={editCourseInstructor}
+                  onChange={(e) => setEditCourseInstructor(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Summary</label>
+                <textarea
+                  rows={3}
+                  required
+                  value={editCourseSummary}
+                  onChange={(e) => setEditCourseSummary(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingCourse(null)}
+                  className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={actingId === editingCourse.id}
+                  className="rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-medium text-white hover:bg-[#162C49] disabled:opacity-60"
+                >
+                  {actingId === editingCourse.id ? 'Saving…' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

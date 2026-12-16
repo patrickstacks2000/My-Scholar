@@ -1,0 +1,503 @@
+import type { Profile } from './academic';
+import type { ShortCourse, ShortCourseEnrollment } from './shortCourses';
+import type { CommissionLedgerEntry, TuitionBooking } from './tuition';
+
+export type FinanceStreamKey =
+  | 'tuition_session'
+  | 'kuzipa_short_course'
+  | 'lecturer_short_course'
+  | 'subscription';
+
+export type FinanceSourceFilter = 'all' | 'tuition' | 'short_courses' | 'subscriptions';
+
+export interface RawAdminFinancialTransaction {
+  transaction_id: string;
+  source_type?: string | null;
+  item_label?: string | null;
+  payer_name?: string | null;
+  lecturer_name?: string | null;
+  instructor_name?: string | null;
+  gross_amount_zmw?: number | null;
+  tax_deducted_zmw?: number | null;
+  app_commission_zmw?: number | null;
+  app_net_earnings_zmw?: number | null;
+  creator_payout_zmw?: number | null;
+  commission_rate?: number | null;
+  status?: string | null;
+  created_at?: string | null;
+}
+
+export interface AdminCommissionLedgerRow extends CommissionLedgerEntry {
+  paid_out_at?: string | null;
+}
+
+export interface FinanceTransactionRow {
+  id: string;
+  stream: FinanceStreamKey;
+  sourceGroup: 'tuition' | 'short_courses' | 'subscriptions';
+  typeLabel: string;
+  itemTitle: string;
+  payerName: string;
+  creatorName: string;
+  grossAmountZmw: number;
+  commissionRateLabel: string;
+  appCommissionZmw: number;
+  appNetEarningsZmw: number;
+  creatorPayoutZmw: number;
+  status: string;
+  createdAt: string | null;
+  commissionLedgerId: string | null;
+  canMarkPaidOut: boolean;
+  paidOutAt: string | null;
+}
+
+export interface AdminFinanceSummary {
+  totalAppNetRevenueZmw: number;
+  totalGrossVolumeZmw: number;
+  totalCommissionsEarnedZmw: number;
+  totalCreatorPayoutsZmw: number;
+  tuitionSessions: {
+    grossZmw: number;
+    appEarningsZmw: number;
+    commissionZmw: number;
+    creatorPayoutZmw: number;
+    count: number;
+  };
+  kuzipaShortCourses: {
+    grossZmw: number;
+    appEarningsZmw: number;
+    count: number;
+  };
+  lecturerShortCourses: {
+    grossZmw: number;
+    appEarningsZmw: number;
+    commissionZmw: number;
+    creatorPayoutZmw: number;
+    count: number;
+  };
+  subscriptions: {
+    grossZmw: number;
+    appEarningsZmw: number;
+    tier1Count: number;
+    tier2Count: number;
+    count: number;
+  };
+}
+
+function roundMoney(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 100) / 100;
+}
+
+function toNumber(value: unknown): number {
+  const num = Number(value ?? 0);
+  return Number.isFinite(num) ? num : 0;
+}
+
+function profileDisplayName(profile: Profile | undefined, fallback: string): string {
+  if (!profile) return fallback;
+  return profile.full_name?.trim() || `@${profile.username}`;
+}
+
+export function buildAdminFinanceReport(params: {
+  adminTransactions: RawAdminFinancialTransaction[];
+  commissionLedger: AdminCommissionLedgerRow[];
+  bookings: TuitionBooking[];
+  enrollments: ShortCourseEnrollment[];
+  shortCourses: ShortCourse[];
+  profiles: Profile[];
+  nowMs?: number;
+}): {
+  rows: FinanceTransactionRow[];
+  summary: AdminFinanceSummary;
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  const profileMap = new Map(params.profiles.map((p) => [p.id, p]));
+  const bookingMap = new Map(params.bookings.map((b) => [b.id, b]));
+  const courseMap = new Map(params.shortCourses.map((c) => [c.id, c]));
+  const enrollmentMap = new Map(params.enrollments.map((e) => [e.id, e]));
+
+  const ledgerById = new Map(params.commissionLedger.map((c) => [c.id, c]));
+  const ledgerByBookingId = new Map<string, AdminCommissionLedgerRow>();
+  for (const cl of params.commissionLedger) {
+    if (cl.booking_id) {
+      ledgerByBookingId.set(cl.booking_id, cl);
+    }
+  }
+
+  const coveredLedgerIds = new Set<string>();
+  const coveredEnrollmentIds = new Set<string>();
+  let hasSubscriptionTransactions = false;
+
+  const rows: FinanceTransactionRow[] = [];
+
+  for (const raw of params.adminTransactions) {
+    const srcLower = (raw.source_type ?? '').trim().toLowerCase();
+    const gross = roundMoney(toNumber(raw.gross_amount_zmw));
+    const appCommission = roundMoney(toNumber(raw.app_commission_zmw));
+    const appNet = roundMoney(toNumber(raw.app_net_earnings_zmw));
+    const creatorPayout = roundMoney(toNumber(raw.creator_payout_zmw));
+
+    if (srcLower.includes('sub')) {
+      hasSubscriptionTransactions = true;
+      rows.push({
+        id: raw.transaction_id || `sub-${rows.length + 1}`,
+        stream: 'subscription',
+        sourceGroup: 'subscriptions',
+        typeLabel: 'Subscription',
+        itemTitle: raw.item_label || 'MyScholar Plan Subscription',
+        payerName: raw.payer_name || 'Subscriber',
+        creatorName: 'MyScholar Platform',
+        grossAmountZmw: gross,
+        commissionRateLabel: '100% Platform',
+        appCommissionZmw: appCommission,
+        appNetEarningsZmw: appNet || gross,
+        creatorPayoutZmw: creatorPayout,
+        status: raw.status || 'active',
+        createdAt: raw.created_at ?? null,
+        commissionLedgerId: null,
+        canMarkPaidOut: false,
+        paidOutAt: null,
+      });
+      continue;
+    }
+
+    if (srcLower.includes('tuition') || srcLower.includes('booking') || srcLower.includes('commission')) {
+      const matchedLedger =
+        ledgerById.get(raw.transaction_id) ?? ledgerByBookingId.get(raw.transaction_id);
+      if (matchedLedger) {
+        coveredLedgerIds.add(matchedLedger.id);
+      }
+      const matchedBooking = matchedLedger?.booking_id
+        ? bookingMap.get(matchedLedger.booking_id)
+        : bookingMap.get(raw.transaction_id);
+
+      const lecturerProfile = matchedLedger
+        ? profileMap.get(matchedLedger.lecturer_id)
+        : matchedBooking
+        ? profileMap.get(matchedBooking.lecturer_id)
+        : undefined;
+      const studentProfile = matchedBooking ? profileMap.get(matchedBooking.student_id) : undefined;
+
+      const resolvedStatus = matchedLedger?.payout_status || raw.status || 'held_in_escrow';
+      const canMarkPaidOut = Boolean(matchedLedger && resolvedStatus !== 'paid_out');
+
+      rows.push({
+        id: raw.transaction_id || `tuition-${rows.length + 1}`,
+        stream: 'tuition_session',
+        sourceGroup: 'tuition',
+        typeLabel: 'Tuition Session',
+        itemTitle:
+          raw.item_label ||
+          (matchedBooking ? `${matchedBooking.course_code} Tuition Session` : 'Tuition Session'),
+        payerName: raw.payer_name || profileDisplayName(studentProfile, 'Student'),
+        creatorName:
+          raw.lecturer_name ||
+          raw.instructor_name ||
+          profileDisplayName(lecturerProfile, 'Verified Lecturer'),
+        grossAmountZmw: gross,
+        commissionRateLabel: '30% Commission',
+        appCommissionZmw: appCommission,
+        appNetEarningsZmw: appNet,
+        creatorPayoutZmw: creatorPayout,
+        status: resolvedStatus,
+        createdAt: raw.created_at ?? matchedLedger?.created_at ?? null,
+        commissionLedgerId: matchedLedger?.id ?? null,
+        canMarkPaidOut,
+        paidOutAt: matchedLedger?.paid_out_at ?? null,
+      });
+      continue;
+    }
+
+    // Short course or generic enrollment transaction
+    const enrollment = enrollmentMap.get(raw.transaction_id);
+    if (enrollment) {
+      coveredEnrollmentIds.add(enrollment.id);
+    }
+    const course = enrollment ? courseMap.get(enrollment.course_id) : undefined;
+    const isLecturerLed =
+      srcLower.includes('lecturer') ||
+      course?.instructor_type === 'lecturer' ||
+      creatorPayout > 0;
+
+    const studentProfile = enrollment ? profileMap.get(enrollment.user_id) : undefined;
+    const creatorName = isLecturerLed
+      ? raw.lecturer_name ||
+        raw.instructor_name ||
+        course?.instructor_display_name ||
+        (course?.lecturer_id
+          ? profileDisplayName(profileMap.get(course.lecturer_id), 'Lecturer')
+          : 'Lecturer')
+      : 'Kuzipa AI';
+
+    rows.push({
+      id: raw.transaction_id || `course-${rows.length + 1}`,
+      stream: isLecturerLed ? 'lecturer_short_course' : 'kuzipa_short_course',
+      sourceGroup: 'short_courses',
+      typeLabel: isLecturerLed ? 'Lecturer Short Course' : 'Kuzipa Short Course',
+      itemTitle: raw.item_label || course?.title || 'Short Course Enrollment',
+      payerName: raw.payer_name || profileDisplayName(studentProfile, 'Student'),
+      creatorName,
+      grossAmountZmw: gross,
+      commissionRateLabel: isLecturerLed ? '30% Commission' : '100% Platform',
+      appCommissionZmw: appCommission,
+      appNetEarningsZmw: appNet,
+      creatorPayoutZmw: creatorPayout,
+      status: raw.status || 'completed',
+      createdAt: raw.created_at ?? enrollment?.enrolled_at ?? null,
+      commissionLedgerId: null,
+      canMarkPaidOut: false,
+      paidOutAt: null,
+    });
+  }
+
+  // Fallback for commission_ledger rows not already present in admin_financial_transactions
+  for (const cl of params.commissionLedger) {
+    if (coveredLedgerIds.has(cl.id)) continue;
+    const booking = cl.booking_id ? bookingMap.get(cl.booking_id) : undefined;
+    const studentProfile = booking ? profileMap.get(booking.student_id) : undefined;
+    const lecturerProfile = profileMap.get(cl.lecturer_id);
+    const gross = roundMoney(toNumber(cl.gross_amount_zmw));
+    const commission = roundMoney(toNumber(cl.platform_commission_zmw));
+    const lecturerNet = roundMoney(toNumber(cl.lecturer_net_zmw));
+
+    rows.push({
+      id: `cl-${cl.id}`,
+      stream: 'tuition_session',
+      sourceGroup: 'tuition',
+      typeLabel: 'Tuition Session',
+      itemTitle: booking ? `${booking.course_code} Tuition Session` : 'Tuition Session',
+      payerName: profileDisplayName(studentProfile, 'Student'),
+      creatorName: profileDisplayName(lecturerProfile, 'Verified Lecturer'),
+      grossAmountZmw: gross,
+      commissionRateLabel: '30% Commission',
+      appCommissionZmw: commission,
+      appNetEarningsZmw: commission,
+      creatorPayoutZmw: lecturerNet,
+      status: cl.payout_status,
+      createdAt: cl.created_at,
+      commissionLedgerId: cl.id,
+      canMarkPaidOut: cl.payout_status !== 'paid_out',
+      paidOutAt: cl.paid_out_at ?? null,
+    });
+  }
+
+  // Fallback for short_course_enrollments not already present in admin_financial_transactions
+  for (const enr of params.enrollments) {
+    if (coveredEnrollmentIds.has(enr.id)) continue;
+    const course = courseMap.get(enr.course_id);
+    const studentProfile = profileMap.get(enr.user_id);
+    const gross = roundMoney(toNumber(enr.amount_paid_zmw));
+    const isLecturerLed = course?.instructor_type === 'lecturer';
+    const commission = isLecturerLed ? roundMoney(gross * 0.3) : 0;
+    const appNet = isLecturerLed ? commission : gross;
+    const creatorPayout = isLecturerLed ? roundMoney(gross - commission) : 0;
+
+    rows.push({
+      id: `sc-${enr.id}`,
+      stream: isLecturerLed ? 'lecturer_short_course' : 'kuzipa_short_course',
+      sourceGroup: 'short_courses',
+      typeLabel: isLecturerLed ? 'Lecturer Short Course' : 'Kuzipa Short Course',
+      itemTitle: course?.title || 'Short Course Enrollment',
+      payerName: profileDisplayName(studentProfile, 'Student'),
+      creatorName: isLecturerLed
+        ? course?.instructor_display_name ||
+          (course?.lecturer_id
+            ? profileDisplayName(profileMap.get(course.lecturer_id), 'Lecturer')
+            : 'Lecturer')
+        : 'Kuzipa AI',
+      grossAmountZmw: gross,
+      commissionRateLabel: isLecturerLed ? '30% Commission' : '100% Platform',
+      appCommissionZmw: commission,
+      appNetEarningsZmw: appNet,
+      creatorPayoutZmw: creatorPayout,
+      status: enr.completed_at ? 'completed' : 'enrolled',
+      createdAt: enr.enrolled_at,
+      commissionLedgerId: null,
+      canMarkPaidOut: false,
+      paidOutAt: null,
+    });
+  }
+
+  // Add active paid subscription tiers from profiles if not already tracked in admin_financial_transactions
+  let tier1Count = 0;
+  let tier2Count = 0;
+  if (!hasSubscriptionTransactions) {
+    for (const p of params.profiles) {
+      const tier = (p.subscription_tier ?? '').trim().toLowerCase();
+      if (tier !== 'tier_1' && tier !== 'tier_2' && tier !== 'tier_2_pro') continue;
+      const subEndMs = p.subscription_ends_at ? Date.parse(p.subscription_ends_at) : NaN;
+      const isActive = !p.subscription_ends_at || (Number.isFinite(subEndMs) && subEndMs > nowMs);
+      if (!isActive) continue;
+
+      const isTier2 = tier === 'tier_2' || tier === 'tier_2_pro';
+      const priceZmw = isTier2 ? 50 : 25;
+      if (isTier2) tier2Count += 1;
+      else tier1Count += 1;
+
+      rows.push({
+        id: `sub-${p.id}`,
+        stream: 'subscription',
+        sourceGroup: 'subscriptions',
+        typeLabel: 'Subscription',
+        itemTitle: isTier2 ? 'Tier 2 Pro Plan (ZMW 50/mo)' : 'Tier 1 Plan (ZMW 25/mo)',
+        payerName: profileDisplayName(p, `@${p.username}`),
+        creatorName: 'MyScholar Platform',
+        grossAmountZmw: priceZmw,
+        commissionRateLabel: '100% Platform',
+        appCommissionZmw: 0,
+        appNetEarningsZmw: priceZmw,
+        creatorPayoutZmw: 0,
+        status: 'active',
+        createdAt: p.created_at ?? null,
+        commissionLedgerId: null,
+        canMarkPaidOut: false,
+        paidOutAt: null,
+      });
+    }
+  }
+
+  rows.sort((a, b) => {
+    const aMs = a.createdAt ? Date.parse(a.createdAt) : 0;
+    const bMs = b.createdAt ? Date.parse(b.createdAt) : 0;
+    return bMs - aMs;
+  });
+
+  const summary: AdminFinanceSummary = {
+    totalAppNetRevenueZmw: 0,
+    totalGrossVolumeZmw: 0,
+    totalCommissionsEarnedZmw: 0,
+    totalCreatorPayoutsZmw: 0,
+    tuitionSessions: {
+      grossZmw: 0,
+      appEarningsZmw: 0,
+      commissionZmw: 0,
+      creatorPayoutZmw: 0,
+      count: 0,
+    },
+    kuzipaShortCourses: {
+      grossZmw: 0,
+      appEarningsZmw: 0,
+      count: 0,
+    },
+    lecturerShortCourses: {
+      grossZmw: 0,
+      appEarningsZmw: 0,
+      commissionZmw: 0,
+      creatorPayoutZmw: 0,
+      count: 0,
+    },
+    subscriptions: {
+      grossZmw: 0,
+      appEarningsZmw: 0,
+      tier1Count,
+      tier2Count,
+      count: 0,
+    },
+  };
+
+  for (const row of rows) {
+    summary.totalGrossVolumeZmw += row.grossAmountZmw;
+    summary.totalCommissionsEarnedZmw += row.appCommissionZmw;
+    summary.totalAppNetRevenueZmw += row.appNetEarningsZmw;
+    summary.totalCreatorPayoutsZmw += row.creatorPayoutZmw;
+
+    if (row.stream === 'tuition_session') {
+      summary.tuitionSessions.grossZmw += row.grossAmountZmw;
+      summary.tuitionSessions.appEarningsZmw += row.appNetEarningsZmw;
+      summary.tuitionSessions.commissionZmw += row.appCommissionZmw;
+      summary.tuitionSessions.creatorPayoutZmw += row.creatorPayoutZmw;
+      summary.tuitionSessions.count += 1;
+    } else if (row.stream === 'kuzipa_short_course') {
+      summary.kuzipaShortCourses.grossZmw += row.grossAmountZmw;
+      summary.kuzipaShortCourses.appEarningsZmw += row.appNetEarningsZmw;
+      summary.kuzipaShortCourses.count += 1;
+    } else if (row.stream === 'lecturer_short_course') {
+      summary.lecturerShortCourses.grossZmw += row.grossAmountZmw;
+      summary.lecturerShortCourses.appEarningsZmw += row.appNetEarningsZmw;
+      summary.lecturerShortCourses.commissionZmw += row.appCommissionZmw;
+      summary.lecturerShortCourses.creatorPayoutZmw += row.creatorPayoutZmw;
+      summary.lecturerShortCourses.count += 1;
+    } else if (row.stream === 'subscription') {
+      summary.subscriptions.grossZmw += row.grossAmountZmw;
+      summary.subscriptions.appEarningsZmw += row.appNetEarningsZmw;
+      summary.subscriptions.count += 1;
+      if (hasSubscriptionTransactions) {
+        if (row.grossAmountZmw >= 50) summary.subscriptions.tier2Count += 1;
+        else summary.subscriptions.tier1Count += 1;
+      }
+    }
+  }
+
+  summary.totalAppNetRevenueZmw = roundMoney(summary.totalAppNetRevenueZmw);
+  summary.totalGrossVolumeZmw = roundMoney(summary.totalGrossVolumeZmw);
+  summary.totalCommissionsEarnedZmw = roundMoney(summary.totalCommissionsEarnedZmw);
+  summary.totalCreatorPayoutsZmw = roundMoney(summary.totalCreatorPayoutsZmw);
+
+  summary.tuitionSessions.grossZmw = roundMoney(summary.tuitionSessions.grossZmw);
+  summary.tuitionSessions.appEarningsZmw = roundMoney(summary.tuitionSessions.appEarningsZmw);
+  summary.tuitionSessions.commissionZmw = roundMoney(summary.tuitionSessions.commissionZmw);
+  summary.tuitionSessions.creatorPayoutZmw = roundMoney(summary.tuitionSessions.creatorPayoutZmw);
+
+  summary.kuzipaShortCourses.grossZmw = roundMoney(summary.kuzipaShortCourses.grossZmw);
+  summary.kuzipaShortCourses.appEarningsZmw = roundMoney(summary.kuzipaShortCourses.appEarningsZmw);
+
+  summary.lecturerShortCourses.grossZmw = roundMoney(summary.lecturerShortCourses.grossZmw);
+  summary.lecturerShortCourses.appEarningsZmw = roundMoney(
+    summary.lecturerShortCourses.appEarningsZmw
+  );
+  summary.lecturerShortCourses.commissionZmw = roundMoney(
+    summary.lecturerShortCourses.commissionZmw
+  );
+  summary.lecturerShortCourses.creatorPayoutZmw = roundMoney(
+    summary.lecturerShortCourses.creatorPayoutZmw
+  );
+
+  summary.subscriptions.grossZmw = roundMoney(summary.subscriptions.grossZmw);
+  summary.subscriptions.appEarningsZmw = roundMoney(summary.subscriptions.appEarningsZmw);
+
+  return { rows, summary };
+}
+
+export function filterAdminFinanceRows(
+  rows: FinanceTransactionRow[],
+  sourceFilter: FinanceSourceFilter,
+  searchQuery: string
+): FinanceTransactionRow[] {
+  const q = searchQuery.trim().toLowerCase();
+  return rows.filter((row) => {
+    if (sourceFilter !== 'all' && row.sourceGroup !== sourceFilter) {
+      return false;
+    }
+    if (!q) return true;
+    const hay = [
+      row.typeLabel,
+      row.itemTitle,
+      row.payerName,
+      row.creatorName,
+      row.status,
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+export function formatFinanceStatusLabel(status: string | null | undefined): string {
+  switch ((status ?? '').toLowerCase()) {
+    case 'paid_out':
+      return 'Paid Out';
+    case 'ready_for_payout':
+      return 'Ready for Payout';
+    case 'held_in_escrow':
+      return 'Held in Escrow';
+    case 'completed':
+      return 'Completed';
+    case 'active':
+      return 'Active Plan';
+    case 'enrolled':
+      return 'Enrolled';
+    default:
+      return status ? status.replace(/_/g, ' ') : 'Recorded';
+  }
+}

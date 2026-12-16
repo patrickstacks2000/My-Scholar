@@ -1,0 +1,1253 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  BookOpen,
+  CheckCircle2,
+  ExternalLink,
+  FileText,
+  Flag,
+  GraduationCap,
+  Image as ImageIcon,
+  Loader2,
+  MessageSquare,
+  Paperclip,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  Share2,
+  ShieldCheck,
+  Trash2,
+  UserPlus,
+  Users,
+  Video,
+  X,
+} from 'lucide-react';
+import {
+  createSocialComment,
+  createSocialPost,
+  createStudyGroup,
+  deleteSocialComment,
+  toggleSocialPostReaction,
+  fetchLecturerDirectoryData,
+  fetchSocialComments,
+  fetchSocialPosts,
+  fetchStudyGroups,
+  joinStudyGroup,
+  leaveStudyGroup,
+  reportFlaggedSocialPost,
+  uploadSocialHubFile,
+} from '../lib/supabase';
+import type { Profile } from '../utils/academic';
+import {
+  validateSocialPostForm,
+  validateStudyGroupForm,
+  validateSocialAttachment,
+  type PostType,
+  type SocialComment,
+  type SocialPost,
+  type StudyGroup,
+} from '../utils/social';
+import { getSafeExternalHttpUrl } from '../utils/tuition';
+
+interface SocialHubViewProps {
+  profile: Profile;
+}
+
+type SocialSubTab = 'feed' | 'groups' | 'directory';
+type PostTypeFilter = 'all' | PostType;
+
+export function SocialHubView({ profile }: SocialHubViewProps) {
+  const [subTab, setSubTab] = useState<SocialSubTab>('feed');
+  const [posts, setPosts] = useState<SocialPost[]>([]);
+  const [studyGroups, setStudyGroups] = useState<StudyGroup[]>([]);
+  const [peers, setPeers] = useState<Profile[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
+
+  // Filters
+  const [postTypeFilter, setPostTypeFilter] = useState<PostTypeFilter>('all');
+  const [courseFilter, setCourseFilter] = useState('');
+
+  // Composer modal state
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [composerBody, setComposerBody] = useState('');
+  const [composerType, setComposerType] = useState<PostType>('discussion');
+  const [composerCourse, setComposerCourse] = useState('');
+  const [composerUrl, setComposerUrl] = useState('');
+  const [composerContact, setComposerContact] = useState('');
+  const [composerFile, setComposerFile] = useState<File | null>(null);
+  const [composerFileError, setComposerFileError] = useState<string | null>(null);
+  const [submittingPost, setSubmittingPost] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Group modal state
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [groupName, setGroupName] = useState('');
+  const [groupCourse, setGroupCourse] = useState('');
+  const [groupDesc, setGroupDesc] = useState('');
+  const [groupMeeting, setGroupMeeting] = useState('');
+  const [submittingGroup, setSubmittingGroup] = useState(false);
+
+  // Expanded comments state: map of postId -> comments array
+  const [expandedPostId, setExpandedPostId] = useState<string | null>(null);
+  const [commentsMap, setCommentsMap] = useState<Record<string, SocialComment[]>>({});
+  const [commentBodies, setCommentBodies] = useState<Record<string, string>>({});
+  const [submittingCommentId, setSubmittingCommentId] = useState<string | null>(null);
+  const [reportedPostIds, setReportedPostIds] = useState<Record<string, boolean>>({});
+
+  const isVerifiedLecturerOrAdmin =
+    profile.role === 'admin' ||
+    (profile.role === 'lecturer' &&
+      profile.lecturer_verified === true &&
+      profile.verification_status === 'approved');
+
+  const loadData = async () => {
+    setLoading(true);
+    setErrorMessage(null);
+    try {
+      const [postRows, groupRows, lectDirectory] = await Promise.all([
+        fetchSocialPosts().catch(() => []),
+        fetchStudyGroups(profile.id).catch(() => []),
+        fetchLecturerDirectoryData().catch(() => ({ lecturers: [], courses: [] })),
+      ]);
+      setPosts(postRows);
+      setStudyGroups(groupRows);
+      setPeers(lectDirectory.lecturers.filter((l) => l.id !== profile.id));
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to load Social Hub data.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadData();
+  }, [profile.id]);
+
+  const filteredPosts = useMemo(() => {
+    return posts.filter((p) => {
+      if (postTypeFilter !== 'all' && p.post_type !== postTypeFilter) return false;
+      if (courseFilter.trim()) {
+        const q = courseFilter.trim().toUpperCase();
+        const code = (p.course_code ?? '').toUpperCase();
+        if (!code.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [posts, postTypeFilter, courseFilter]);
+
+  const recommendedGroups = useMemo(() => {
+    return studyGroups.filter((g) => {
+      if (!g.course_code) return false;
+      return true;
+    });
+  }, [studyGroups]);
+
+  const handleSelectFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setComposerFileError(null);
+    const validation = validateSocialAttachment(file);
+    if (!validation.ok) {
+      setComposerFileError(validation.error || 'Invalid file format or size.');
+      setComposerFile(null);
+      return;
+    }
+
+    setComposerFile(file);
+  };
+
+  const handleCreatePost = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+    setComposerFileError(null);
+
+    const err = validateSocialPostForm({
+      body: composerBody,
+      postType: composerType,
+      sharedUrl: composerUrl,
+      userRole: profile.role,
+      lecturerVerified: profile.lecturer_verified ?? false,
+      verificationStatus: profile.verification_status ?? undefined,
+    });
+    if (err) {
+      setErrorMessage(err);
+      return;
+    }
+
+    let attachmentUrl: string | null = null;
+    let attachmentName: string | null = null;
+    let attachmentType: string | null = null;
+
+    if (composerFile) {
+      const v = validateSocialAttachment(composerFile);
+      if (!v.ok) {
+        setComposerFileError(v.error || 'Invalid file attachment.');
+        setComposerFile(null);
+        return;
+      }
+      try {
+        const uploaded = await uploadSocialHubFile(composerFile, profile.id);
+        attachmentUrl = uploaded.url;
+        attachmentName = uploaded.name;
+        attachmentType = uploaded.type;
+      } catch (ex) {
+        setErrorMessage(ex instanceof Error ? ex.message : 'Unable to upload file to storage.');
+        return;
+      }
+    }
+
+    setSubmittingPost(true);
+    try {
+      const created = await createSocialPost({
+        userId: profile.id,
+        body: composerBody,
+        postType: composerType,
+        courseCode: composerCourse || null,
+        sharedUrl: composerUrl || null,
+        contactHandleOrNote: composerContact || null,
+        attachmentUrl,
+        attachmentName,
+        attachmentType,
+      });
+      setPosts((prev) => [created, ...prev]);
+      setComposerOpen(false);
+      setComposerBody('');
+      setComposerType('discussion');
+      setComposerCourse('');
+      setComposerUrl('');
+      setComposerContact('');
+      setComposerFile(null);
+      setComposerFileError(null);
+      setNoticeMessage('Published successfully to Social Feed.');
+    } catch (e) {
+      setErrorMessage(e instanceof Error ? e.message : 'Unable to publish post.');
+    } finally {
+      setSubmittingPost(false);
+    }
+  };
+
+  const handleCreateGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+    const err = validateStudyGroupForm({
+      name: groupName,
+      courseCode: groupCourse,
+      description: groupDesc,
+    });
+    if (err) {
+      setErrorMessage(err);
+      return;
+    }
+
+    setSubmittingGroup(true);
+    try {
+      const created = await createStudyGroup({
+        userId: profile.id,
+        name: groupName,
+        courseCode: groupCourse || null,
+        description: groupDesc,
+        meetingLinkOrNote: groupMeeting || null,
+      });
+      setStudyGroups((prev) => [created, ...prev]);
+      setGroupModalOpen(false);
+      setGroupName('');
+      setGroupCourse('');
+      setGroupDesc('');
+      setGroupMeeting('');
+      setNoticeMessage(`Created study group "${created.name}".`);
+    } catch (e) {
+      setErrorMessage(e instanceof Error ? e.message : 'Unable to create study group.');
+    } finally {
+      setSubmittingGroup(false);
+    }
+  };
+
+  const handleToggleMembership = async (group: StudyGroup) => {
+    setErrorMessage(null);
+    try {
+      if (group.is_member) {
+        if (group.my_role === 'host') {
+          setErrorMessage('Group hosts cannot leave their own study group.');
+          return;
+        }
+        await leaveStudyGroup(group.id, profile.id);
+        setStudyGroups((prev) =>
+          prev.map((g) =>
+            g.id === group.id
+              ? { ...g, is_member: false, my_role: null, member_count: Math.max(1, (g.member_count ?? 2) - 1) }
+              : g
+          )
+        );
+      } else {
+        await joinStudyGroup(group.id, profile.id);
+        setStudyGroups((prev) =>
+          prev.map((g) =>
+            g.id === group.id
+              ? { ...g, is_member: true, my_role: 'member', member_count: (g.member_count ?? 1) + 1 }
+              : g
+          )
+        );
+      }
+    } catch (e) {
+      setErrorMessage(e instanceof Error ? e.message : 'Unable to update group membership.');
+    }
+  };
+
+  const handleToggleComments = async (postId: string) => {
+    if (expandedPostId === postId) {
+      setExpandedPostId(null);
+      return;
+    }
+    setExpandedPostId(postId);
+    if (!commentsMap[postId]) {
+      try {
+        const comments = await fetchSocialComments(postId);
+        setCommentsMap((prev) => ({ ...prev, [postId]: comments }));
+      } catch {
+        // ignore comment fetch error
+      }
+    }
+  };
+
+  const handleAddComment = async (postId: string) => {
+    const text = (commentBodies[postId] ?? '').trim();
+    if (!text) return;
+
+    setSubmittingCommentId(postId);
+    try {
+      const created = await createSocialComment({
+        postId,
+        userId: profile.id,
+        body: text,
+      });
+      setCommentsMap((prev) => ({
+        ...prev,
+        [postId]: [...(prev[postId] ?? []), created],
+      }));
+      setCommentBodies((prev) => ({ ...prev, [postId]: '' }));
+    } catch (e) {
+      setErrorMessage(e instanceof Error ? e.message : 'Unable to post comment.');
+    } finally {
+      setSubmittingCommentId(null);
+    }
+  };
+
+  const handleDeleteComment = async (postId: string, commentId: string) => {
+    try {
+      await deleteSocialComment(commentId, profile.id);
+      setCommentsMap((prev) => ({
+        ...prev,
+        [postId]: (prev[postId] ?? []).filter((c) => c.id !== commentId),
+      }));
+    } catch (e) {
+      setErrorMessage(e instanceof Error ? e.message : 'Unable to delete comment.');
+    }
+  };
+
+  const AVAILABLE_REACTIONS = [
+    { type: 'helpful', label: 'Helpful', emoji: '👍' },
+    { type: 'interesting', label: 'Interesting', emoji: '💡' },
+    { type: 'question', label: 'Question', emoji: '❓' },
+    { type: 'heart', label: 'Heart', emoji: '❤️' },
+  ];
+
+  const handleToggleReaction = async (postId: string, reactionType: string) => {
+    try {
+      const updatedReactions = await toggleSocialPostReaction({
+        postId,
+        userId: profile.id,
+        reactionType,
+      });
+      setPosts((prev) =>
+        prev.map((p) => (p.id === postId ? { ...p, reactions: updatedReactions } : p))
+      );
+    } catch (e) {
+      setErrorMessage(e instanceof Error ? e.message : 'Unable to update reaction.');
+    }
+  };
+
+  const prefillPostWithPeer = (peer: Profile) => {
+    setComposerBody(
+      `Connecting with peers for study sessions! Reach me at ${peer.correspondence_email || peer.username}.`
+    );
+    setComposerType('peer_link');
+    setComposerContact(peer.correspondence_email || `@${peer.username}`);
+    setComposerOpen(true);
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Sub-Tabs */}
+      <section className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 border-b border-slate-200 pb-5">
+        <div>
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900">
+            Social Hub &amp; Study Groups
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            Connect with peers, share study links and past-paper resources, and join course study groups.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={loadData}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Refresh</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setComposerOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-medium text-white hover:bg-[#162C49]"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            <span>Publish Post</span>
+          </button>
+        </div>
+      </section>
+
+      {/* Notice & Error Banners */}
+      {errorMessage && (
+        <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs text-red-800 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 text-red-600 shrink-0" aria-hidden="true" />
+            <span>{errorMessage}</span>
+          </div>
+          <button type="button" onClick={() => setErrorMessage(null)} className="text-red-700 hover:text-red-900">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {noticeMessage && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-800 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" aria-hidden="true" />
+            <span>{noticeMessage}</span>
+          </div>
+          <button type="button" onClick={() => setNoticeMessage(null)} className="text-emerald-700 hover:text-emerald-900">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Sub-Tab Bar */}
+      <div className="flex border-b border-slate-200 gap-6">
+        <button
+          type="button"
+          onClick={() => setSubTab('feed')}
+          className={`pb-3 text-sm font-medium border-b-2 transition-colors ${
+            subTab === 'feed'
+              ? 'border-[#1E3A5F] text-[#1E3A5F]'
+              : 'border-transparent text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          Feed &amp; Shared Links
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab('groups')}
+          className={`pb-3 text-sm font-medium border-b-2 transition-colors ${
+            subTab === 'groups'
+              ? 'border-[#1E3A5F] text-[#1E3A5F]'
+              : 'border-transparent text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          Study Groups ({studyGroups.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab('directory')}
+          className={`pb-3 text-sm font-medium border-b-2 transition-colors ${
+            subTab === 'directory'
+              ? 'border-[#1E3A5F] text-[#1E3A5F]'
+              : 'border-transparent text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          Peer &amp; Lecturer Directory ({peers.length})
+        </button>
+      </div>
+
+      {/* Sub-Tab 1: Feed & Shared Links */}
+      {subTab === 'feed' && (
+        <div className="space-y-6">
+          {/* Filters Bar */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-slate-700">Filter Type:</span>
+              {(['all', 'discussion', 'shared_link', 'peer_link', 'lecturer_promo'] as PostTypeFilter[]).map((type) => (
+                <button
+                  key={type}
+                  type="button"
+                  onClick={() => setPostTypeFilter(type)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                    postTypeFilter === type
+                      ? 'bg-[#1E3A5F] text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {type === 'all' ? 'All Posts' : type.replace(/_/g, ' ')}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" aria-hidden="true" />
+              <input
+                type="text"
+                value={courseFilter}
+                onChange={(e) => setCourseFilter(e.target.value)}
+                placeholder="Filter by course (e.g. EC201)"
+                className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-2 text-xs font-mono text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {loading ? (
+            <div className="space-y-4">
+              {[1, 2, 3].map((i) => (
+                <div key={i} className="bg-white border border-slate-200 rounded-xl p-6 h-36 animate-pulse" />
+              ))}
+            </div>
+          ) : filteredPosts.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
+              <MessageSquare className="h-8 w-8 text-slate-300 mx-auto mb-2" aria-hidden="true" />
+              <h3 className="text-sm font-medium text-slate-900">No posts found in feed</h3>
+              <p className="mt-1 text-xs text-slate-600 max-w-sm mx-auto">
+                Share a study link, ask a question about course material, or start a peer discussion.
+              </p>
+              <button
+                type="button"
+                onClick={() => setComposerOpen(true)}
+                className="mt-4 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-medium text-white hover:bg-[#162C49]"
+              >
+                Publish First Post
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {filteredPosts.map((post) => {
+                const author = post.author;
+                const authorName = author?.full_name || author?.username || 'Scholar';
+                const isLecturerAuthor = author?.role === 'lecturer';
+                const safeUrl = getSafeExternalHttpUrl(post.shared_url);
+                const comments = commentsMap[post.id] ?? [];
+                const isExpanded = expandedPostId === post.id;
+                const commentText = commentBodies[post.id] ?? '';
+
+                return (
+                  <article
+                    key={post.id}
+                    className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-xs"
+                  >
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-display text-base font-semibold text-slate-900">
+                            {authorName}
+                          </h3>
+                          <span className="font-mono text-xs text-slate-500">
+                            @{author?.username ?? 'scholar'}
+                          </span>
+                          {isLecturerAuthor ? (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs font-medium text-emerald-800">
+                              <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                              <span>Verified Lecturer</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200 px-2 py-0.5 text-xs font-medium text-slate-700">
+                              Student
+                            </span>
+                          )}
+                          {post.course_code && (
+                            <span className="font-mono text-xs font-semibold text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-2 py-0.5">
+                              {post.course_code}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 tabular-nums">
+                          {post.created_at ? new Date(post.created_at).toLocaleString() : 'Recently'}
+                        </p>
+                      </div>
+
+                      <span className="text-xs font-medium uppercase tracking-wider text-slate-400 bg-slate-50 border border-slate-200 rounded-md px-2 py-1">
+                        {post.post_type.replace(/_/g, ' ')}
+                      </span>
+                    </div>
+
+                    <p className="text-sm text-slate-800 leading-relaxed whitespace-pre-wrap">
+                      {post.body}
+                    </p>
+
+                    {/* Attachment preview / download */}
+                    {post.attachment_url && (
+                      <div className="mt-3">
+                        {post.attachment_type?.startsWith('image/') ? (
+                          <div className="rounded-xl border border-slate-200 overflow-hidden bg-slate-50 max-w-md">
+                            <img
+                              src={post.attachment_url}
+                              alt={post.attachment_name || 'Attached image'}
+                              className="w-full h-auto max-h-80 object-cover"
+                            />
+                            <div className="px-3.5 py-2.5 bg-white border-t border-slate-200 flex items-center justify-between text-xs text-slate-700">
+                              <span className="truncate font-medium">{post.attachment_name || 'Attached Image'}</span>
+                              <a
+                                href={post.attachment_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-[#1E3A5F] hover:underline font-medium inline-flex items-center gap-1 shrink-0"
+                              >
+                                <span>View Full</span>
+                                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                              </a>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="rounded-xl border border-slate-200 bg-[#F8F9FB] px-4 py-3 flex items-center justify-between gap-3 max-w-md">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <FileText className="h-5 w-5 text-[#1E3A5F] shrink-0" aria-hidden="true" />
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-900 truncate">
+                                  {post.attachment_name || 'Study Document'}
+                                </p>
+                                <p className="text-[11px] text-slate-500 uppercase tracking-wide">
+                                  {post.attachment_type?.split('/').pop() || 'File'}
+                                </p>
+                              </div>
+                            </div>
+                            <a
+                              href={post.attachment_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49] whitespace-nowrap shrink-0"
+                            >
+                              <span>View / Download</span>
+                              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                            </a>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {safeUrl && (
+                      <div className="rounded-lg border border-slate-200 bg-[#F8F9FB] px-4 py-3 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-slate-700">Shared Resource Link</p>
+                          <p className="text-xs text-slate-500 truncate">{safeUrl}</p>
+                        </div>
+                        <a
+                          href={safeUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49] whitespace-nowrap shrink-0"
+                        >
+                          <span>Open Link</span>
+                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                        </a>
+                      </div>
+                    )}
+
+                    {post.contact_handle_or_note && (
+                      <p className="text-xs text-slate-600 bg-blue-50 border border-blue-200 rounded-lg px-3 py-2">
+                        <span className="font-medium text-blue-900">Contact / Handle:</span>{' '}
+                        {post.contact_handle_or_note}
+                      </p>
+                    )}
+
+                    {/* Emoji Reactions Bar */}
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                      {AVAILABLE_REACTIONS.map((item) => {
+                        const postReactions = post.reactions ?? [];
+                        const count = postReactions.filter((r) => r.reaction_type === item.type).length;
+                        const hasReacted = postReactions.some(
+                          (r) => r.reaction_type === item.type && r.user_id === profile.id
+                        );
+
+                        return (
+                          <button
+                            key={item.type}
+                            type="button"
+                            onClick={() => handleToggleReaction(post.id, item.type)}
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                              hasReacted
+                                ? 'bg-[#1E3A5F] text-white border border-[#1E3A5F]'
+                                : 'bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            <span>{item.emoji}</span>
+                            <span>{item.label}</span>
+                            {count > 0 && <span className="ml-0.5 font-mono text-[11px] tabular-nums">({count})</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Comments & Report section */}
+                    <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleComments(post.id)}
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                      >
+                        <MessageSquare className="h-4 w-4" aria-hidden="true" />
+                        <span>{comments.length} Comments</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={Boolean(reportedPostIds[post.id])}
+                        onClick={() => {
+                          reportFlaggedSocialPost({
+                            postId: post.id,
+                            authorName,
+                            courseCode: post.course_code,
+                            excerpt: post.body,
+                            reportedBy: profile.full_name || `@${profile.username}`,
+                          });
+                          setReportedPostIds((prev) => ({ ...prev, [post.id]: true }));
+                          setNoticeMessage('Post flagged for Administrator review.');
+                        }}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-red-700 disabled:text-red-700 disabled:opacity-75"
+                      >
+                        <Flag className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{reportedPostIds[post.id] ? 'Flagged' : 'Flag Post'}</span>
+                      </button>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="pt-3 space-y-3 bg-slate-50/70 border border-slate-200 rounded-xl p-4">
+                        <div className="space-y-2.5">
+                          {comments.length === 0 ? (
+                            <p className="text-xs text-slate-500">No comments yet. Be the first to reply!</p>
+                          ) : (
+                            comments.map((c) => {
+                              const isCommentAuthor = c.user_id === profile.id;
+                              return (
+                                <div key={c.id} className="bg-white border border-slate-200 rounded-lg p-3 space-y-1">
+                                  <div className="flex items-center justify-between text-xs">
+                                    <div className="flex items-center gap-2">
+                                      <span className="font-semibold text-slate-900">
+                                        {c.author?.full_name || c.author?.username || 'Scholar'}
+                                      </span>
+                                      <span className="text-[11px] text-slate-400">
+                                        {c.author?.role === 'lecturer' ? '· Faculty' : ''}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-3">
+                                      <span className="text-slate-400 tabular-nums">
+                                        {c.created_at ? new Date(c.created_at).toLocaleString() : ''}
+                                      </span>
+                                      {isCommentAuthor && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeleteComment(post.id, c.id)}
+                                          title="Delete comment"
+                                          className="text-red-500 hover:text-red-700 p-0.5 rounded"
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <p className="text-xs text-slate-800 leading-relaxed whitespace-pre-wrap">{c.body}</p>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 pt-2">
+                          <input
+                            type="text"
+                            value={commentText}
+                            onChange={(e) =>
+                              setCommentBodies((prev) => ({ ...prev, [post.id]: e.target.value }))
+                            }
+                            placeholder="Write a constructive comment or answer..."
+                            className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={submittingCommentId === post.id || !commentText.trim()}
+                            onClick={() => handleAddComment(post.id)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#162C49] disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {submittingCommentId === post.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            <span>Post Comment</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Sub-Tab 2: Study Groups */}
+      {subTab === 'groups' && (
+        <div className="space-y-6">
+          <div className="flex items-center justify-between bg-white border border-slate-200 rounded-xl p-4">
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-900">
+                Course Study Groups
+              </h2>
+              <p className="text-xs text-slate-600">
+                Join or host student study circles for collaborative exam prep and homework problem sessions.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setGroupModalOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49] whitespace-nowrap shrink-0"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>Create Study Group</span>
+            </button>
+          </div>
+
+          {loading ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {[1, 2].map((i) => (
+                <div key={i} className="bg-white border border-slate-200 rounded-xl p-6 h-40 animate-pulse" />
+              ))}
+            </div>
+          ) : studyGroups.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
+              <Users className="h-8 w-8 text-slate-300 mx-auto mb-2" aria-hidden="true" />
+              <h3 className="text-sm font-medium text-slate-900">No study groups created yet</h3>
+              <p className="mt-1 text-xs text-slate-600 max-w-sm mx-auto">
+                Be the first to start a study circle for your course code or degree program.
+              </p>
+              <button
+                type="button"
+                onClick={() => setGroupModalOpen(true)}
+                className="mt-4 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-medium text-white hover:bg-[#162C49]"
+              >
+                Create First Study Group
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              {studyGroups.map((group) => {
+                const isRecommended = Boolean(group.course_code);
+
+                return (
+                  <article
+                    key={group.id}
+                    className={`bg-white border rounded-xl p-6 flex flex-col justify-between gap-5 shadow-xs ${
+                      isRecommended ? 'border-[#1E3A5F]/45' : 'border-slate-200'
+                    }`}
+                  >
+                    <div className="space-y-3">
+                      {isRecommended && (
+                        <p className="text-xs font-medium text-[#1E3A5F]">
+                          Recommended for Your Course / Campus
+                        </p>
+                      )}
+
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <h3 className="font-display text-lg font-semibold text-slate-900">
+                            {group.name}
+                          </h3>
+                          {group.course_code && (
+                            <span className="inline-block mt-1 font-mono text-xs font-semibold text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-2 py-0.5">
+                              {group.course_code}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-xs font-mono text-slate-500 tabular-nums bg-slate-100 rounded-md px-2 py-1">
+                          {group.member_count ?? 1} members
+                        </span>
+                      </div>
+
+                      <p className="text-sm text-slate-700 leading-relaxed">
+                        {group.description}
+                      </p>
+
+                      {group.meeting_link_or_note && (
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+                          <span className="font-medium text-slate-900">Meeting Info:</span>{' '}
+                          {group.meeting_link_or_note}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
+                      <span className="text-xs text-slate-500">
+                        {group.my_role === 'host' ? 'Hosted by You' : group.is_member ? 'Member' : 'Open Group'}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleMembership(group)}
+                        className={`rounded-lg px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                          group.is_member
+                            ? group.my_role === 'host'
+                              ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                              : 'border border-red-200 text-red-700 hover:bg-red-50'
+                            : 'bg-[#1E3A5F] text-white hover:bg-[#162C49]'
+                        }`}
+                      >
+                        {group.is_member
+                          ? group.my_role === 'host'
+                            ? 'Group Host'
+                            : 'Leave Group'
+                          : 'Join Group'}
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Sub-Tab 3: Peer & Lecturer Directory */}
+      {subTab === 'directory' && (
+        <div className="space-y-4">
+          <div className="bg-white border border-slate-200 rounded-xl p-4">
+            <h2 className="font-display text-base font-semibold text-slate-900">
+              Course-Matched Peers &amp; Lecturers
+            </h2>
+            <p className="text-xs text-slate-600">
+              Connect with fellow students and verified faculty in your institution and degree program.
+            </p>
+          </div>
+
+          {peers.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
+              <Users className="h-8 w-8 text-slate-300 mx-auto mb-2" aria-hidden="true" />
+              <h3 className="text-sm font-medium text-slate-900">No other peers listed yet</h3>
+              <p className="mt-1 text-xs text-slate-600">
+                Active students and lecturers on My Scholar appear here automatically.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {peers.map((peer) => {
+                const displayName = peer.full_name || peer.username;
+                const isLect = peer.role === 'lecturer';
+
+                return (
+                  <div
+                    key={peer.id}
+                    className="bg-white border border-slate-200 rounded-xl p-5 flex items-center justify-between gap-4 shadow-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <h3 className="font-display text-base font-semibold text-slate-900 truncate">
+                          {displayName}
+                        </h3>
+                        {isLect ? (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs font-medium text-emerald-800 shrink-0">
+                            <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                            <span>Verified Lecturer</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200 px-2 py-0.5 text-xs font-medium text-slate-700 shrink-0">
+                            Student
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 text-xs text-slate-600">
+                        <span className="font-mono">@{peer.username}</span>
+                        {peer.institution_name ? ` · ${peer.institution_name}` : ''}
+                        {peer.qualifications ? ` · ${peer.qualifications}` : ''}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => prefillPostWithPeer(peer)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                    >
+                      <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Share in Feed</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Publish Post Modal */}
+      {composerOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="publish-post-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60"
+        >
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden max-h-[90vh] flex flex-col">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between shrink-0">
+              <h3 id="publish-post-title" className="font-display text-base font-semibold text-slate-900">
+                Publish Post to Social Hub
+              </h3>
+              <button
+                type="button"
+                onClick={() => setComposerOpen(false)}
+                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleCreatePost} className="p-6 space-y-4 overflow-y-auto flex-1">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Post Type
+                </label>
+                <select
+                  value={composerType}
+                  onChange={(e) => setComposerType(e.target.value as PostType)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                >
+                  <option value="discussion">Discussion / Question</option>
+                  <option value="shared_link">Shared Link / Resource</option>
+                  <option value="peer_link">Contact / Peer Study Link</option>
+                  {isVerifiedLecturerOrAdmin && (
+                    <option value="lecturer_promo">Lecturer Promo (Verified Faculty)</option>
+                  )}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Course Code <span className="text-slate-400 font-normal">(optional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={composerCourse}
+                    onChange={(e) => setComposerCourse(e.target.value.toUpperCase())}
+                    placeholder="e.g. EC201"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    WhatsApp / Contact / Note <span className="text-slate-400 font-normal">(optional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={composerContact}
+                    onChange={(e) => setComposerContact(e.target.value)}
+                    placeholder="+260977... or study group handle"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Shared URL <span className="text-slate-400 font-normal">(optional https://)</span>
+                </label>
+                <input
+                  type="text"
+                  value={composerUrl}
+                  onChange={(e) => setComposerUrl(e.target.value)}
+                  placeholder="https://meet.google.com/... or resource link"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Post Content / Question
+                </label>
+                <textarea
+                  rows={4}
+                  value={composerBody}
+                  onChange={(e) => setComposerBody(e.target.value)}
+                  placeholder="Share notes, ask about past paper answers, or invite peers for a review session..."
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                />
+              </div>
+
+              {/* File Attachment Control */}
+              <div className="space-y-2">
+                <label className="block text-xs font-medium text-slate-700">
+                  Attach File <span className="text-slate-400 font-normal">(PDF, Images, Word, Text · Max 10 MB)</span>
+                </label>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp,.doc,.docx,.txt"
+                  onChange={handleSelectFile}
+                  className="hidden"
+                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Select File</span>
+                  </button>
+                  {composerFile && (
+                    <div className="flex items-center gap-2 bg-slate-100 border border-slate-200 rounded-lg px-3 py-1.5 text-xs text-slate-800">
+                      <span className="truncate max-w-[200px] font-medium">{composerFile.name}</span>
+                      <span className="text-slate-400 text-[10px]">
+                        ({(composerFile.size / (1024 * 1024)).toFixed(1)} MB)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setComposerFile(null)}
+                        className="text-slate-500 hover:text-slate-900"
+                        title="Remove attachment"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {composerFileError && (
+                  <p className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg p-2.5">
+                    {composerFileError}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setComposerOpen(false)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingPost}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-medium text-white hover:bg-[#162C49] disabled:opacity-50"
+                >
+                  {submittingPost && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                  <span>Publish Post</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Create Study Group Modal */}
+      {groupModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="create-group-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60"
+        >
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 id="create-group-title" className="font-display text-base font-semibold text-slate-900">
+                Create Course Study Group
+              </h3>
+              <button
+                type="button"
+                onClick={() => setGroupModalOpen(false)}
+                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateGroup} className="p-6 space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Study Group Name
+                </label>
+                <input
+                  type="text"
+                  value={groupName}
+                  onChange={(e) => setGroupName(e.target.value)}
+                  placeholder="e.g. UNZA Macroeconomics Squad"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Course Code <span className="text-slate-400 font-normal">(optional)</span>
+                </label>
+                <input
+                  type="text"
+                  value={groupCourse}
+                  onChange={(e) => setGroupCourse(e.target.value.toUpperCase())}
+                  placeholder="e.g. EC201"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Description &amp; Goals
+                </label>
+                <textarea
+                  rows={3}
+                  value={groupDesc}
+                  onChange={(e) => setGroupDesc(e.target.value)}
+                  placeholder="Meeting schedule, exam prep goals, or study focus..."
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Meeting Link / Location Note <span className="text-slate-400 font-normal">(optional)</span>
+                </label>
+                <input
+                  type="text"
+                  value={groupMeeting}
+                  onChange={(e) => setGroupMeeting(e.target.value)}
+                  placeholder="e.g. Google Meet link or Library Room 3"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setGroupModalOpen(false)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingGroup}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-medium text-white hover:bg-[#162C49] disabled:opacity-50"
+                >
+                  {submittingGroup && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                  <span>Create Group</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

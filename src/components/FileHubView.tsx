@@ -1,0 +1,1006 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Download,
+  ExternalLink,
+  File as FileIcon,
+  FileImage,
+  FileSpreadsheet,
+  FileText,
+  FolderOpen,
+  Link2,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import {
+  fetchHubResources,
+  fetchInstitutionsAndPrograms,
+  fetchMyContributedResources,
+  getSupabaseAccessToken,
+} from '../lib/supabase';
+import {
+  canContributeToHub,
+  canUploadResources,
+  filterRealResourcesOnly,
+  formatCategoryLabel,
+  getContributionStatusBadge,
+  getFileKindForPreview,
+  normalizeResourceAttachments,
+  type Institution,
+  type Profile,
+  type Program,
+  type Resource,
+  type ResourceAttachment,
+} from '../utils/academic';
+import {
+  FILE_HUB_CONTENT_TYPES,
+  buildStudentCourseSearchQuery,
+  classifyFileHubContentType,
+  filterFileHubResources,
+  getCategoriesForContentType,
+  searchFileHubLive,
+  type FileHubContentTypeFilter,
+  type OpenAlexPaper,
+  type OpenLibraryBook,
+} from '../utils/fileHubSearch';
+import { formatFileSize } from '../utils/kuzipa';
+import { UploadResourceModal } from './UploadResourceModal';
+
+interface FileHubViewProps {
+  profile: Profile;
+}
+
+const DEFAULT_ACADEMIC_YEARS = [2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018];
+
+function renderAttachmentIcon(att: ResourceAttachment) {
+  if (att.is_external) {
+    return <Link2 className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />;
+  }
+  const kind = getFileKindForPreview(att);
+  if (kind === 'image') {
+    return <FileImage className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />;
+  }
+  if (kind === 'slides') {
+    return <FileSpreadsheet className="h-4 w-4 text-amber-700 shrink-0" aria-hidden="true" />;
+  }
+  if (kind === 'pdf' || kind === 'doc') {
+    return <FileText className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />;
+  }
+  return <FileIcon className="h-4 w-4 text-slate-600 shrink-0" aria-hidden="true" />;
+}
+
+export function FileHubView({ profile }: FileHubViewProps) {
+  const [files, setFiles] = useState<Resource[]>([]);
+  const [myContributions, setMyContributions] = useState<Resource[]>([]);
+  const [institutions, setInstitutions] = useState<Institution[]>([]);
+  const [programs, setPrograms] = useState<Program[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const [search, setSearch] = useState('');
+  const [contentTypeFilter, setContentTypeFilter] =
+    useState<FileHubContentTypeFilter>('all');
+  const [categoryFilter, setCategoryFilter] = useState('all');
+  const [courseCodeFilter, setCourseCodeFilter] = useState('');
+  const [yearFilter, setYearFilter] = useState('all');
+
+  const [uploadOpen, setUploadOpen] = useState(false);
+
+  // Live catalog search (Open Library + OpenAlex) with guaranteed cleanup
+  const [openLibraryBooks, setOpenLibraryBooks] = useState<OpenLibraryBook[]>([]);
+  const [openAlexPapers, setOpenAlexPapers] = useState<OpenAlexPaper[]>([]);
+  const [searchingExternal, setSearchingExternal] = useState(false);
+  const externalAbortRef = useRef<AbortController | null>(null);
+
+  // Multi-file & Link Viewer Drawer
+  const [viewerResource, setViewerResource] = useState<Resource | null>(null);
+  const [activeAttachmentIndex, setActiveAttachmentIndex] = useState(0);
+
+  const canContribute = canContributeToHub(profile);
+  const isImmediatePublisher = canUploadResources(profile);
+
+  const studentProgram = useMemo(
+    () => programs.find((p) => p.id === profile.program_id) ?? null,
+    [programs, profile.program_id]
+  );
+
+  const effectiveCourseQuery = useMemo(
+    () =>
+      buildStudentCourseSearchQuery({
+        search,
+        programName: studentProgram?.name,
+        courseCode: courseCodeFilter,
+        fallback: 'university study',
+      }),
+    [search, studentProgram?.name, courseCodeFilter]
+  );
+
+  const loadFiles = async () => {
+    setLoading(true);
+    setErrorMessage(null);
+    try {
+      const [resourceRows, catalog, myRows] = await Promise.all([
+        fetchHubResources('file'),
+        fetchInstitutionsAndPrograms().catch(() => ({ institutions: [], programs: [] })),
+        profile.role === 'student'
+          ? fetchMyContributedResources(profile.id, 'file').catch(() => [])
+          : Promise.resolve([]),
+      ]);
+      setFiles(resourceRows);
+      setInstitutions(catalog.institutions);
+      setPrograms(catalog.programs);
+      setMyContributions(myRows);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to load File Hub items.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadExternalSuggestions = async (overrideQuery?: string) => {
+    const effectiveQuery = (overrideQuery ?? effectiveCourseQuery).trim();
+    if (!effectiveQuery) {
+      setOpenLibraryBooks([]);
+      setOpenAlexPapers([]);
+      setSearchingExternal(false);
+      return;
+    }
+
+    externalAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    externalAbortRef.current = ctrl;
+    setSearchingExternal(true);
+
+    try {
+      const authToken = await getSupabaseAccessToken().catch(() => null);
+      if (ctrl.signal.aborted) return;
+
+      const result = await searchFileHubLive({
+        query: effectiveQuery,
+        courseCode: courseCodeFilter,
+        academicYear: yearFilter !== 'all' ? yearFilter : undefined,
+        authToken,
+        signal: ctrl.signal,
+      });
+
+      if (!ctrl.signal.aborted) {
+        setOpenLibraryBooks(result.books);
+        setOpenAlexPapers(result.papers);
+      }
+    } catch {
+      if (!ctrl.signal.aborted) {
+        setOpenLibraryBooks([]);
+        setOpenAlexPapers([]);
+      }
+    } finally {
+      if (!ctrl.signal.aborted) {
+        setSearchingExternal(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    loadFiles();
+  }, [profile.id, profile.program_id, profile.subscription_tier]);
+
+  useEffect(() => {
+    loadExternalSuggestions(effectiveCourseQuery);
+  }, [contentTypeFilter, effectiveCourseQuery, yearFilter]);
+
+  useEffect(() => {
+    if (!viewerResource) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setViewerResource(null);
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [viewerResource]);
+
+  useEffect(() => {
+    return () => {
+      externalAbortRef.current?.abort();
+    };
+  }, []);
+
+  const visibleScopeFiles = useMemo(() => filterRealResourcesOnly(files), [files]);
+
+  const categoriesForDropdown = useMemo(() => {
+    const base = getCategoriesForContentType(contentTypeFilter);
+    const seen = new Set(base.map((b) => b.value));
+    const extras: Array<{ value: string; label: string }> = [];
+    visibleScopeFiles.forEach((f) => {
+      if (
+        f.category &&
+        !seen.has(f.category) &&
+        (contentTypeFilter === 'all' ||
+          classifyFileHubContentType(f.category) === contentTypeFilter)
+      ) {
+        seen.add(f.category);
+        extras.push({ value: f.category, label: formatCategoryLabel(f.category) });
+      }
+    });
+    return [...base, ...extras];
+  }, [visibleScopeFiles, contentTypeFilter]);
+
+  const years = useMemo(() => {
+    const set = new Set<number>(DEFAULT_ACADEMIC_YEARS);
+    visibleScopeFiles.forEach((f) => {
+      if (f.academic_year) set.add(f.academic_year);
+    });
+    return Array.from(set).sort((a, b) => b - a);
+  }, [visibleScopeFiles]);
+
+  const filteredFiles = useMemo(
+    () =>
+      filterFileHubResources(visibleScopeFiles, institutions, {
+        search,
+        contentType: contentTypeFilter,
+        originScope: 'all',
+        institutionTag: 'All',
+        category: categoryFilter,
+        courseCode: courseCodeFilter,
+        academicYear: yearFilter,
+      }),
+    [
+      visibleScopeFiles,
+      institutions,
+      search,
+      contentTypeFilter,
+      categoryFilter,
+      courseCodeFilter,
+      yearFilter,
+    ]
+  );
+
+  const handleContentTypeChange = (nextType: FileHubContentTypeFilter) => {
+    setContentTypeFilter(nextType);
+    setCategoryFilter('all');
+  };
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    loadExternalSuggestions(effectiveCourseQuery);
+  };
+
+  const hasActiveFilters = Boolean(
+    search.trim() ||
+      contentTypeFilter !== 'all' ||
+      categoryFilter !== 'all' ||
+      courseCodeFilter.trim() ||
+      yearFilter !== 'all'
+  );
+
+  const resetFilters = () => {
+    setSearch('');
+    setContentTypeFilter('all');
+    setCategoryFilter('all');
+    setCourseCodeFilter('');
+    setYearFilter('all');
+  };
+
+  const viewerAttachments = useMemo(
+    () => (viewerResource ? normalizeResourceAttachments(viewerResource) : []),
+    [viewerResource]
+  );
+
+  const activeAttachment =
+    viewerAttachments[activeAttachmentIndex] ?? viewerAttachments[0] ?? null;
+
+  const openViewer = (resource: Resource) => {
+    setViewerResource(resource);
+    setActiveAttachmentIndex(0);
+  };
+
+  const showBooksSection =
+    openLibraryBooks.length > 0 &&
+    (contentTypeFilter === 'all' || contentTypeFilter === 'books');
+
+  const showPapersSection =
+    openAlexPapers.length > 0 &&
+    (contentTypeFilter === 'all' ||
+      contentTypeFilter === 'study_material' ||
+      contentTypeFilter === 'past_paper');
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 border-b border-slate-200 pb-5">
+        <div>
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900">
+            File Hub
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            Past papers, study materials, and books
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto shrink-0">
+          {canContribute && (
+            <button
+              type="button"
+              onClick={() => setUploadOpen(true)}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#1E3A5F] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shadow-sm shrink-0"
+            >
+              {isImmediatePublisher ? (
+                <>
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>Add Material / Link</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-4 w-4" aria-hidden="true" />
+                  <span>Contribute Paper / Link (+2 Days)</span>
+                </>
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              loadFiles();
+              loadExternalSuggestions(effectiveCourseQuery);
+            }}
+            disabled={loading}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw
+              className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span>Refresh</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Content Type Tabs + Search & Filters */}
+      <section
+        aria-label="Filter File Hub materials"
+        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+      >
+        <div
+          role="tablist"
+          aria-label="File Hub content types"
+          className="flex flex-wrap gap-1.5 p-1 bg-slate-100 rounded-xl w-fit"
+        >
+          {FILE_HUB_CONTENT_TYPES.map((ct) => {
+            const active = contentTypeFilter === ct.id;
+            return (
+              <button
+                key={ct.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => handleContentTypeChange(ct.id)}
+                className={`px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-[#1E3A5F] text-white shadow-xs'
+                    : 'text-slate-700 hover:text-slate-900 hover:bg-white/60'
+                }`}
+              >
+                {ct.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <form onSubmit={handleSearchSubmit} className="flex flex-col sm:flex-row gap-3">
+          <div className="relative flex-1">
+            <Search
+              className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              aria-label="Search past papers, study materials, and books"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search by title, topic, or course code (e.g. BAC1102, EC201)…"
+              className="w-full rounded-lg border border-slate-300 bg-white pl-10 pr-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0"
+          >
+            {searchingExternal ? (
+              <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Search className="h-4 w-4" aria-hidden="true" />
+            )}
+            <span>{searchingExternal ? 'Searching…' : 'Search'}</span>
+          </button>
+        </form>
+
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-1">
+          <div className="sm:col-span-4">
+            <label htmlFor="filehub-category-filter" className="sr-only">
+              Filter by category
+            </label>
+            <select
+              id="filehub-category-filter"
+              aria-label="Filter by category"
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+            >
+              <option value="all">All Categories</option>
+              {categoriesForDropdown.map((cat) => (
+                <option key={cat.value} value={cat.value}>
+                  {cat.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="sm:col-span-4">
+            <label htmlFor="filehub-course-filter" className="sr-only">
+              Filter by course code
+            </label>
+            <input
+              id="filehub-course-filter"
+              type="text"
+              aria-label="Filter by course code"
+              value={courseCodeFilter}
+              onChange={(e) => setCourseCodeFilter(e.target.value.toUpperCase())}
+              placeholder="Course code (optional)"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono uppercase text-slate-900 placeholder:normal-case placeholder:font-sans placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+            />
+          </div>
+
+          <div className="sm:col-span-4">
+            <label htmlFor="filehub-year-filter" className="sr-only">
+              Filter by academic year
+            </label>
+            <select
+              id="filehub-year-filter"
+              aria-label="Filter by academic year"
+              value={yearFilter}
+              onChange={(e) => setYearFilter(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+            >
+              <option value="all">All Years</option>
+              {years.map((yr) => (
+                <option key={yr} value={String(yr)}>
+                  {yr}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {hasActiveFilters && (
+          <div className="pt-2 flex items-center justify-end border-t border-slate-100 text-xs">
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="font-medium text-[#1E3A5F] hover:underline"
+            >
+              Clear Filters
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* Student Contribution Status Strip */}
+      {profile.role === 'student' && myContributions.length > 0 && (
+        <section
+          aria-label="My submitted File Hub contributions"
+          className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-4 space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-emerald-950 flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+              <span>Your Contributions ({myContributions.length})</span>
+            </p>
+            <span className="text-xs text-emerald-800">
+              Each approved submission awards +2 free days
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {myContributions.slice(0, 6).map((item) => {
+              const badge = getContributionStatusBadge(item, { isStudentContribution: true });
+              return (
+                <div
+                  key={item.id}
+                  className="inline-flex flex-wrap items-center gap-2 rounded-lg bg-white border border-emerald-200 px-3 py-1.5 text-xs"
+                >
+                  <span className="font-medium text-slate-900 truncate max-w-[200px]">
+                    {item.title}
+                  </span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${
+                      badge.tone === 'approved'
+                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                        : badge.tone === 'rejected'
+                          ? 'bg-red-50 text-red-700 border border-red-200'
+                          : 'bg-amber-50 text-amber-800 border border-amber-200'
+                    }`}
+                  >
+                    {badge.label}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {errorMessage && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+        >
+          <div className="flex items-center gap-2.5">
+            <AlertCircle className="h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+            <span>{errorMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={loadFiles}
+            className="font-medium underline hover:no-underline whitespace-nowrap shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* Primary Name + Direct Link / Files List */}
+      {(loading || filteredFiles.length > 0 || (!showBooksSection && !showPapersSection)) && (
+        <section aria-labelledby="vault-materials-heading" className="space-y-3">
+          <div className="flex items-center justify-between gap-4">
+            <h2
+              id="vault-materials-heading"
+              className="font-display text-lg font-semibold text-slate-900"
+            >
+              {contentTypeFilter === 'past_paper'
+                ? 'Past Papers'
+                : contentTypeFilter === 'study_material'
+                  ? 'Study Materials'
+                  : contentTypeFilter === 'books'
+                    ? 'Books'
+                    : 'Papers, Study Materials & Books'}
+            </h2>
+            <span className="text-xs font-mono text-slate-500 tabular-nums shrink-0">
+              {searchingExternal ? 'Searching…' : `${filteredFiles.length} ${filteredFiles.length === 1 ? 'item' : 'items'}`}
+            </span>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            {loading || (filteredFiles.length === 0 && searchingExternal) ? (
+              <div className="divide-y divide-slate-100">
+                {[1, 2, 3, 4].map((row) => (
+                  <div key={row} className="px-6 py-4 flex items-center justify-between gap-4">
+                    <div className="space-y-2 flex-1">
+                      <div className="h-4 w-64 bg-slate-100 rounded animate-pulse" />
+                      <div className="h-3 w-40 bg-slate-100 rounded animate-pulse" />
+                    </div>
+                    <div className="h-8 w-24 bg-slate-100 rounded animate-pulse" />
+                  </div>
+                ))}
+              </div>
+            ) : filteredFiles.length === 0 ? (
+              <div className="px-6 py-12 text-center">
+                <FileText className="h-8 w-8 text-slate-300 mx-auto mb-3" aria-hidden="true" />
+                <p className="text-sm font-medium text-slate-900">
+                  {hasActiveFilters || search.trim() || courseCodeFilter.trim()
+                    ? 'No matching items found for this search'
+                    : visibleScopeFiles.length === 0
+                      ? 'No files or links added yet'
+                      : 'No matching items found for this search'}
+                </p>
+                <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
+                  {hasActiveFilters || search.trim() || courseCodeFilter.trim()
+                    ? 'Try a different topic or course code, or contribute a document link.'
+                    : 'Upload study files or add a direct link to get started.'}
+                </p>
+                {canContribute && (
+                  <div className="mt-4">
+                    <button
+                      type="button"
+                      onClick={() => setUploadOpen(true)}
+                      className="inline-flex items-center gap-2 rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49]"
+                    >
+                      <Plus className="h-4 w-4" aria-hidden="true" />
+                      <span>
+                        {isImmediatePublisher
+                          ? 'Add Material / Link'
+                          : 'Contribute Material (+2 Days)'}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+            <div className="divide-y divide-slate-100">
+              {filteredFiles.map((file) => {
+                const attachments = normalizeResourceAttachments(file);
+                const primaryAttachment = attachments[0] ?? null;
+
+                const metaParts: string[] = [];
+                if (file.course_code?.trim()) {
+                  metaParts.push(file.course_code.trim());
+                }
+                if (file.category) {
+                  metaParts.push(formatCategoryLabel(file.category));
+                }
+                if (file.academic_year) {
+                  metaParts.push(String(file.academic_year));
+                }
+                if (attachments.length > 1) {
+                  metaParts.push(`${attachments.length} files`);
+                }
+
+                return (
+                  <article
+                    key={file.id}
+                    className="p-4 sm:px-6 sm:py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70 transition-colors"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <h3 className="text-sm sm:text-base font-medium text-slate-900 leading-snug break-words">
+                        {file.title}
+                      </h3>
+
+                      {metaParts.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 tabular-nums">
+                          {metaParts.map((part, idx) => (
+                            <React.Fragment key={`${part}-${idx}`}>
+                              {idx > 0 && <span aria-hidden="true">·</span>}
+                              <span
+                                className={
+                                  idx === 0 && file.course_code?.trim()
+                                    ? 'font-mono font-medium text-slate-700'
+                                    : ''
+                                }
+                              >
+                                {part}
+                              </span>
+                            </React.Fragment>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {primaryAttachment && (
+                        <a
+                          href={primaryAttachment.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Open Link</span>
+                        </a>
+                      )}
+                      {attachments.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => openViewer(file)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 transition-colors whitespace-nowrap"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>
+                            {attachments.length > 1
+                              ? `Files (${attachments.length})`
+                              : 'Preview'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Clean Books List (only rendered when matching items loaded cleanly — zero error banners) */}
+      {showBooksSection && (
+        <section aria-labelledby="books-list-heading" className="space-y-3">
+          <div className="flex items-center justify-between gap-4">
+            <h2
+              id="books-list-heading"
+              className="font-display text-lg font-semibold text-slate-900"
+            >
+              Books
+            </h2>
+            <span className="text-xs font-mono text-slate-500 tabular-nums">
+              {openLibraryBooks.length} {openLibraryBooks.length === 1 ? 'book' : 'books'}
+            </span>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
+            {openLibraryBooks.map((book) => (
+              <div
+                key={book.id}
+                className="p-4 sm:px-6 sm:py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70 transition-colors"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <h3 className="text-sm font-medium text-slate-900 leading-snug break-words">
+                    {book.title}
+                  </h3>
+                  <p className="text-xs text-slate-500 truncate">
+                    {book.authorsLabel}
+                    {book.publicationYear ? ` · ${book.publicationYear}` : ''}
+                  </p>
+                </div>
+                <a
+                  href={book.bookUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F] hover:text-white transition-colors whitespace-nowrap shrink-0"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Open Link</span>
+                </a>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Clean Academic Papers List (only rendered when matching items loaded cleanly — zero error banners) */}
+      {showPapersSection && (
+        <section aria-labelledby="papers-list-heading" className="space-y-3">
+          <div className="flex items-center justify-between gap-4">
+            <h2
+              id="papers-list-heading"
+              className="font-display text-lg font-semibold text-slate-900"
+            >
+              Reference Papers
+            </h2>
+            <span className="text-xs font-mono text-slate-500 tabular-nums">
+              {openAlexPapers.length} {openAlexPapers.length === 1 ? 'paper' : 'papers'}
+            </span>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
+            {openAlexPapers.map((paper) => (
+              <div
+                key={paper.id}
+                className="p-4 sm:px-6 sm:py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70 transition-colors"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <h3 className="text-sm font-medium text-slate-900 leading-snug break-words">
+                    {paper.title}
+                  </h3>
+                  <p className="text-xs text-slate-500 truncate">
+                    {paper.authorsLabel}
+                    {paper.publicationYear ? ` · ${paper.publicationYear}` : ''}
+                  </p>
+                </div>
+                <a
+                  href={paper.landingUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F] hover:text-white transition-colors whitespace-nowrap shrink-0"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Open Link</span>
+                </a>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Multi-File & Link In-App Viewer Modal */}
+      {viewerResource && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="file-viewer-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-slate-950/65"
+        >
+          <div className="w-full max-w-5xl bg-white border border-slate-200 rounded-xl overflow-hidden max-h-[92vh] flex flex-col shadow-2xl">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-4 shrink-0 bg-slate-50">
+              <div className="min-w-0">
+                <h2
+                  id="file-viewer-title"
+                  className="font-display text-lg font-semibold text-slate-900 truncate"
+                >
+                  {viewerResource.title}
+                </h2>
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-slate-500 tabular-nums">
+                  {viewerResource.course_code?.trim() && (
+                    <>
+                      <span className="font-mono text-slate-700">
+                        {viewerResource.course_code}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                    </>
+                  )}
+                  <span>{formatCategoryLabel(viewerResource.category) || 'Document'}</span>
+                  {viewerResource.academic_year && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{viewerResource.academic_year}</span>
+                    </>
+                  )}
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {viewerAttachments.length}{' '}
+                    {viewerAttachments.length === 1 ? 'file' : 'files'}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close document viewer"
+                onClick={() => setViewerResource(null)}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-200 hover:text-slate-900 transition-colors"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto grid grid-cols-1 lg:grid-cols-12 min-h-0">
+              <div className="lg:col-span-5 border-b lg:border-b-0 lg:border-r border-slate-200 p-4 space-y-2.5 bg-slate-50/60 overflow-y-auto">
+                <p className="text-xs font-semibold text-slate-700">
+                  Attached Files &amp; Links
+                </p>
+                {viewerAttachments.length === 0 ? (
+                  <p className="text-sm text-slate-500 py-4">
+                    No files attached to this entry yet.
+                  </p>
+                ) : (
+                  <ul className="space-y-2">
+                    {viewerAttachments.map((att, idx) => {
+                      const isSelected = activeAttachment?.url === att.url;
+                      return (
+                        <li
+                          key={`${att.url}-${idx}`}
+                          className={`rounded-lg border p-3 transition-colors ${
+                            isSelected
+                              ? 'border-[#1E3A5F] bg-white shadow-xs'
+                              : 'border-slate-200 bg-white hover:border-slate-300'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setActiveAttachmentIndex(idx)}
+                              className="min-w-0 flex-1 text-left flex items-start gap-2.5"
+                            >
+                              <span className="mt-0.5">{renderAttachmentIcon(att)}</span>
+                              <span className="min-w-0">
+                                <span className="block text-xs font-semibold text-slate-900 break-words">
+                                  {att.name}
+                                </span>
+                                {att.size_bytes > 0 && (
+                                  <span className="mt-0.5 block text-[11px] text-slate-500 font-mono tabular-nums">
+                                    {formatFileSize(att.size_bytes)}
+                                  </span>
+                                )}
+                              </span>
+                            </button>
+                            <a
+                              href={att.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F] hover:text-white transition-colors shrink-0 whitespace-nowrap"
+                            >
+                              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                              <span>Open</span>
+                            </a>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+
+                {viewerResource.extracted_text && (
+                  <div className="pt-3 border-t border-slate-200">
+                    <p className="text-xs font-semibold text-slate-700 mb-1">Notes</p>
+                    <p className="text-xs text-slate-700 whitespace-pre-line leading-relaxed max-h-40 overflow-y-auto bg-white p-2.5 rounded-lg border border-slate-200">
+                      {viewerResource.extracted_text}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="lg:col-span-7 p-4 sm:p-5 flex flex-col min-h-[380px] bg-white">
+                {activeAttachment ? (
+                  <>
+                    <div className="flex items-center justify-between gap-3 pb-3 mb-3 border-b border-slate-200">
+                      <p className="text-xs font-semibold text-slate-800 truncate">
+                        {activeAttachment.name}
+                      </p>
+                      <a
+                        href={activeAttachment.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#162C49] whitespace-nowrap shrink-0"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Open Link</span>
+                      </a>
+                    </div>
+
+                    {(() => {
+                      const kind = getFileKindForPreview(activeAttachment);
+                      if (kind === 'image') {
+                        return (
+                          <div className="flex-1 flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 p-3 overflow-hidden">
+                            <img
+                              src={activeAttachment.url}
+                              alt={activeAttachment.name}
+                              className="max-h-[55vh] w-auto object-contain rounded"
+                            />
+                          </div>
+                        );
+                      }
+                      if (kind === 'pdf') {
+                        return (
+                          <div className="flex-1 flex flex-col gap-2">
+                            <iframe
+                              title={activeAttachment.name}
+                              src={activeAttachment.url}
+                              className="w-full flex-1 min-h-[420px] rounded-lg border border-slate-200 bg-slate-50"
+                            />
+                            <p className="text-xs text-slate-500">
+                              If the document does not preview inline, click{' '}
+                              <span className="font-medium text-slate-700">Open Link</span> above.
+                            </p>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="flex-1 rounded-lg border border-slate-200 bg-slate-50 p-6 flex flex-col items-center justify-center text-center">
+                          {renderAttachmentIcon(activeAttachment)}
+                          <p className="mt-3 text-sm font-semibold text-slate-900">
+                            {activeAttachment.name}
+                          </p>
+                          <a
+                            href={activeAttachment.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-medium text-white hover:bg-[#162C49]"
+                          >
+                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Open / Download</span>
+                          </a>
+                        </div>
+                      );
+                    })()}
+                  </>
+                ) : (
+                  <div className="flex-1 flex items-center justify-center text-sm text-slate-500">
+                    Select a file to preview it here.
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {canContribute && (
+        <UploadResourceModal
+          open={uploadOpen}
+          profile={profile}
+          initialHubType="file"
+          onClose={() => setUploadOpen(false)}
+          onUploaded={(created) => {
+            if (created.hub_type === 'file') {
+              if (created.approval_status === 'pending') {
+                setMyContributions((prev) => [created, ...prev]);
+              } else {
+                setFiles((prev) => [created, ...prev]);
+              }
+            }
+          }}
+        />
+      )}
+    </div>
+  );
+}

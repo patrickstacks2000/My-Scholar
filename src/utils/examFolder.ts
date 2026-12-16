@@ -1,0 +1,358 @@
+export type QuestionType = 'mcq' | 'short_answer';
+
+export interface QuizletQuestion {
+  id: string;
+  prompt: string;
+  options: string[];
+  correct_index: number;
+  explanation: string;
+}
+
+export interface Quizlet {
+  id: string;
+  title: string;
+  course_code: string;
+  topic: string | null;
+  program_id: string | null;
+  institution_id: string | null;
+  questions_json: unknown;
+  created_at?: string;
+}
+
+export interface PracticeExamQuestion {
+  id: string;
+  type: QuestionType;
+  prompt: string;
+  options: string[];
+  correct_index: number | null;
+  explanation: string;
+  max_marks: number;
+  rubric_or_answer: string;
+}
+
+export interface PracticeExam {
+  id: string;
+  title: string;
+  course_code: string;
+  academic_year: number | null;
+  duration_mins: number | null;
+  program_id: string | null;
+  institution_id: string | null;
+  questions_json: unknown;
+  created_at?: string;
+}
+
+export interface ShortAnswerAiFeedback {
+  questionId: string;
+  awardedMarks: number;
+  maxMarks: number;
+  whatWasRight: string;
+  missedMarksExplanation: string;
+  modelKeyPointSummary: string;
+}
+
+export interface QuestionMarkingResult {
+  questionId: string;
+  type: QuestionType;
+  prompt: string;
+  studentAnswerText: string;
+  awardedMarks: number;
+  maxMarks: number;
+  isCorrectMcq?: boolean;
+  correctOptionLabel?: string;
+  whatWasRight: string;
+  missedMarksExplanation: string;
+  modelKeyPointSummary: string;
+}
+
+export interface ExamMarkingReport {
+  totalScore: number;
+  maxScore: number;
+  percentage: number;
+  mcqScore: number;
+  mcqMaxScore: number;
+  shortAnswerScore: number;
+  shortAnswerMaxScore: number;
+  questionResults: QuestionMarkingResult[];
+  gradedAtIso: string;
+}
+
+export interface PracticeAttempt {
+  id: string;
+  user_id: string;
+  attempt_type: 'quizlet' | 'practice_exam';
+  reference_id: string | null;
+  course_code: string | null;
+  score_awarded: number;
+  max_score: number;
+  answers_json: unknown;
+  ai_feedback_json: unknown;
+  completed_at: string;
+}
+
+function parseJsonArray(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    try {
+      const parsed = JSON.parse(trimmed);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+export function normalizeQuizletQuestions(raw: unknown): QuizletQuestion[] {
+  const arr = parseJsonArray(raw);
+  return arr
+    .map((item, idx): QuizletQuestion | null => {
+      if (!item || typeof item !== 'object') return null;
+      const obj = item as Record<string, unknown>;
+      const prompt = String(obj.prompt ?? obj.question ?? '').trim();
+      if (!prompt) return null;
+
+      const options = Array.isArray(obj.options)
+        ? obj.options.map((opt) => String(opt ?? '').trim()).filter(Boolean)
+        : [];
+      if (options.length < 2) return null;
+
+      const rawCorrect = Number(obj.correct_index ?? obj.correctIndex ?? 0);
+      const correctIndex =
+        Number.isInteger(rawCorrect) && rawCorrect >= 0 && rawCorrect < options.length
+          ? rawCorrect
+          : 0;
+
+      return {
+        id: String(obj.id ?? `q-${idx + 1}`),
+        prompt,
+        options,
+        correct_index: correctIndex,
+        explanation: String(obj.explanation ?? obj.rationale ?? '').trim(),
+      };
+    })
+    .filter((q): q is QuizletQuestion => q !== null);
+}
+
+export function normalizePracticeExamQuestions(raw: unknown): PracticeExamQuestion[] {
+  const arr = parseJsonArray(raw);
+  return arr
+    .map((item, idx): PracticeExamQuestion | null => {
+      if (!item || typeof item !== 'object') return null;
+      const obj = item as Record<string, unknown>;
+      const prompt = String(obj.prompt ?? obj.question ?? '').trim();
+      if (!prompt) return null;
+
+      const options = Array.isArray(obj.options)
+        ? obj.options.map((opt) => String(opt ?? '').trim()).filter(Boolean)
+        : [];
+
+      const rawType = String(obj.type ?? '').toLowerCase();
+      const isMcq =
+        rawType === 'mcq' || (rawType !== 'short_answer' && options.length >= 2);
+
+      const rawMarks = Number(obj.max_marks ?? obj.marks ?? (isMcq ? 1 : 5));
+      const maxMarks = Number.isFinite(rawMarks) && rawMarks > 0 ? Math.round(rawMarks) : isMcq ? 1 : 5;
+
+      if (isMcq && options.length >= 2) {
+        const rawCorrect = Number(obj.correct_index ?? obj.correctIndex ?? 0);
+        const correctIndex =
+          Number.isInteger(rawCorrect) && rawCorrect >= 0 && rawCorrect < options.length
+            ? rawCorrect
+            : 0;
+        return {
+          id: String(obj.id ?? `ex-${idx + 1}`),
+          type: 'mcq',
+          prompt,
+          options,
+          correct_index: correctIndex,
+          explanation: String(obj.explanation ?? '').trim(),
+          max_marks: maxMarks,
+          rubric_or_answer: options[correctIndex] ?? '',
+        };
+      }
+
+      return {
+        id: String(obj.id ?? `ex-${idx + 1}`),
+        type: 'short_answer',
+        prompt,
+        options: [],
+        correct_index: null,
+        explanation: String(obj.explanation ?? '').trim(),
+        max_marks: maxMarks,
+        rubric_or_answer: String(
+          obj.rubric_or_answer ?? obj.rubric ?? obj.model_answer ?? obj.answer ?? ''
+        ).trim(),
+      };
+    })
+    .filter((q): q is PracticeExamQuestion => q !== null);
+}
+
+export function computeExamMaxScore(questions: PracticeExamQuestion[]): number {
+  return questions.reduce((sum, q) => sum + Math.max(1, q.max_marks), 0);
+}
+
+export function filterQuizlets(quizlets: Quizlet[], query: string, courseFilter: string): Quizlet[] {
+  const q = query.trim().toLowerCase();
+  const c = courseFilter.trim().toUpperCase();
+  return quizlets.filter((item) => {
+    if (c && item.course_code.toUpperCase() !== c) return false;
+    if (!q) return true;
+    const haystack = [item.title, item.course_code, item.topic ?? ''].join(' ').toLowerCase();
+    return haystack.includes(q);
+  });
+}
+
+export function filterPracticeExams(
+  exams: PracticeExam[],
+  query: string,
+  courseFilter: string
+): PracticeExam[] {
+  const q = query.trim().toLowerCase();
+  const c = courseFilter.trim().toUpperCase();
+  return exams.filter((item) => {
+    if (c && item.course_code.toUpperCase() !== c) return false;
+    if (!q) return true;
+    const haystack = [item.title, item.course_code, String(item.academic_year ?? '')]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(q);
+  });
+}
+
+export function formatTimerSeconds(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hours > 0) {
+    return `${pad(hours)}:${pad(mins)}:${pad(secs)}`;
+  }
+  return `${pad(mins)}:${pad(secs)}`;
+}
+
+export function buildExamMarkingReport(params: {
+  questions: PracticeExamQuestion[];
+  mcqSelections: Record<string, number | undefined>;
+  shortAnswers: Record<string, string | undefined>;
+  shortAnswerFeedbacks: ShortAnswerAiFeedback[];
+  gradedAtIso?: string;
+}): ExamMarkingReport {
+  const aiMap = new Map(params.shortAnswerFeedbacks.map((item) => [item.questionId, item]));
+  let mcqScore = 0;
+  let mcqMaxScore = 0;
+  let shortAnswerScore = 0;
+  let shortAnswerMaxScore = 0;
+
+  const questionResults: QuestionMarkingResult[] = params.questions.map((question) => {
+    if (question.type === 'mcq') {
+      const selectedIdx = params.mcqSelections[question.id];
+      const isValidSelection =
+        typeof selectedIdx === 'number' &&
+        selectedIdx >= 0 &&
+        selectedIdx < question.options.length;
+      const isCorrect =
+        isValidSelection && question.correct_index !== null && selectedIdx === question.correct_index;
+      const awarded = isCorrect ? question.max_marks : 0;
+      mcqScore += awarded;
+      mcqMaxScore += question.max_marks;
+
+      const selectedLabel = isValidSelection ? question.options[selectedIdx] : 'No answer selected';
+      const correctLabel =
+        question.correct_index !== null && question.options[question.correct_index]
+          ? question.options[question.correct_index]
+          : 'N/A';
+
+      return {
+        questionId: question.id,
+        type: 'mcq',
+        prompt: question.prompt,
+        studentAnswerText: selectedLabel,
+        awardedMarks: awarded,
+        maxMarks: question.max_marks,
+        isCorrectMcq: isCorrect,
+        correctOptionLabel: correctLabel,
+        whatWasRight: isCorrect
+          ? `Correct option selected: ${correctLabel}.`
+          : 'Selected option did not match the correct answer.',
+        missedMarksExplanation: isCorrect
+          ? 'Full marks awarded.'
+          : question.explanation || `Correct option is "${correctLabel}".`,
+        modelKeyPointSummary: question.explanation || `Key answer: ${correctLabel}`,
+      };
+    }
+
+    const rawResponse = (params.shortAnswers[question.id] ?? '').trim();
+    const aiItem = aiMap.get(question.id);
+    const clampedMarks = aiItem
+      ? Math.min(question.max_marks, Math.max(0, Math.round(aiItem.awardedMarks * 10) / 10))
+      : 0;
+
+    shortAnswerScore += clampedMarks;
+    shortAnswerMaxScore += question.max_marks;
+
+    return {
+      questionId: question.id,
+      type: 'short_answer',
+      prompt: question.prompt,
+      studentAnswerText: rawResponse || 'No response submitted.',
+      awardedMarks: clampedMarks,
+      maxMarks: question.max_marks,
+      whatWasRight:
+        aiItem?.whatWasRight?.trim() ||
+        (rawResponse ? 'Attempt reviewed.' : 'No response was provided for this question.'),
+      missedMarksExplanation:
+        aiItem?.missedMarksExplanation?.trim() ||
+        (rawResponse
+          ? 'Review key points below for full marks.'
+          : `Missed all ${question.max_marks} marks due to blank answer.`),
+      modelKeyPointSummary:
+        aiItem?.modelKeyPointSummary?.trim() ||
+        question.rubric_or_answer ||
+        'Compare your points against lecture notes for this topic.',
+    };
+  });
+
+  const totalScore = Math.round((mcqScore + shortAnswerScore) * 10) / 10;
+  const maxScore = mcqMaxScore + shortAnswerMaxScore;
+  const percentage = maxScore > 0 ? Math.round((totalScore / maxScore) * 100) : 0;
+
+  return {
+    totalScore,
+    maxScore,
+    percentage,
+    mcqScore,
+    mcqMaxScore,
+    shortAnswerScore,
+    shortAnswerMaxScore,
+    questionResults,
+    gradedAtIso: params.gradedAtIso ?? new Date().toISOString(),
+  };
+}
+
+export function extractExamReportFromAttempt(attempt: PracticeAttempt): ExamMarkingReport | null {
+  if (!attempt.ai_feedback_json || typeof attempt.ai_feedback_json !== 'object') {
+    return null;
+  }
+  const obj = attempt.ai_feedback_json as Partial<ExamMarkingReport>;
+  if (!Array.isArray(obj.questionResults)) return null;
+  return {
+    totalScore: Number(obj.totalScore ?? attempt.score_awarded ?? 0),
+    maxScore: Number(obj.maxScore ?? attempt.max_score ?? 0),
+    percentage: Number(
+      obj.percentage ??
+        (attempt.max_score > 0
+          ? Math.round((attempt.score_awarded / attempt.max_score) * 100)
+          : 0)
+    ),
+    mcqScore: Number(obj.mcqScore ?? 0),
+    mcqMaxScore: Number(obj.mcqMaxScore ?? 0),
+    shortAnswerScore: Number(obj.shortAnswerScore ?? 0),
+    shortAnswerMaxScore: Number(obj.shortAnswerMaxScore ?? 0),
+    questionResults: obj.questionResults,
+    gradedAtIso: String(obj.gradedAtIso ?? attempt.completed_at),
+  };
+}

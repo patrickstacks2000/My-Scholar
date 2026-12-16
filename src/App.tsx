@@ -1,0 +1,484 @@
+import React, { useEffect, useState } from 'react';
+import { Loader2 } from 'lucide-react';
+import { AccountStatusLockout } from './components/AccountStatusLockout';
+import { AdminPortalModal } from './components/AdminPortalModal';
+import { AdminPortalView } from './components/AdminPortalView';
+import { AppShell, type WorkspaceSection } from './components/AppShell';
+import { AuthView } from './components/AuthView';
+import { DashboardView } from './components/DashboardView';
+import { ExamFolderView } from './components/ExamFolderView';
+import { FileHubView } from './components/FileHubView';
+import { KuzipaView } from './components/KuzipaView';
+import { LecturerHubView } from './components/LecturerHubView';
+import { OnboardingWizard } from './components/OnboardingWizard';
+import { ProfileView } from './components/ProfileView';
+import { ResetPasswordView } from './components/ResetPasswordView';
+import { ShortCoursesView } from './components/ShortCoursesView';
+import { SocialHubView } from './components/SocialHubView';
+import { StudyCalendarView } from './components/StudyCalendarView';
+import { TeachingLedgerView } from './components/TeachingLedgerView';
+import { UploadResourceView } from './components/UploadResourceView';
+import { UpgradePaywallModal } from './components/UpgradePaywallModal';
+import { VideoHubView } from './components/VideoHubView';
+import {
+  ADMIN_SESSION_PROFILE_ID,
+  createAdminSessionProfile,
+  fetchOrCreateProfile,
+  setActiveAdminToken,
+  signOutUser,
+  supabase,
+} from './lib/supabase';
+import {
+  canUploadResources,
+  isAccountSuspended,
+  isApprovedLecturer,
+  type Profile,
+} from './utils/academic';
+import {
+  computeSubscriptionState,
+  getPlanOption,
+  type SubscriptionPlanId,
+} from './utils/subscription';
+
+const ADMIN_TOKEN_STORAGE_KEY = 'myscholar_admin_token';
+
+function normalizeProfileForSession(p: Profile): Profile {
+  if (p.role === 'admin') {
+    return {
+      ...p,
+      subscription_tier: 'tier_2',
+      onboarding_completed: true,
+    };
+  }
+  return p;
+}
+
+export default function App() {
+  const [initializing, setInitializing] = useState(true);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [section, setSection] = useState<WorkspaceSection>('dashboard');
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
+  const [upgradeDefaultPlan, setUpgradeDefaultPlan] = useState<SubscriptionPlanId>('tier_2');
+  const [subscriptionBanner, setSubscriptionBanner] = useState<string | null>(null);
+
+  const [adminPortalOpen, setAdminPortalOpen] = useState(false);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
+  const [recoveryEmail, setRecoveryEmail] = useState<string | null>(null);
+  const [authRedirectError, setAuthRedirectError] = useState<string | null>(null);
+
+  const applyAdminToken = (token: string | null) => {
+    setAdminToken(token);
+    setActiveAdminToken(token);
+    if (typeof window !== 'undefined') {
+      if (token) {
+        window.sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, token);
+      } else {
+        window.sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+      }
+    }
+  };
+
+  useEffect(() => {
+    let mounted = true;
+    let isRecoveryUrl = false;
+
+    if (typeof window !== 'undefined') {
+      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+      const searchParams = new URLSearchParams(window.location.search);
+      const linkType = hashParams.get('type') || searchParams.get('type');
+      const linkErrorDesc =
+        hashParams.get('error_description') || searchParams.get('error_description');
+
+      if (linkType === 'recovery') {
+        isRecoveryUrl = true;
+        setPasswordRecoveryMode(true);
+      }
+      if (linkErrorDesc) {
+        setAuthRedirectError(linkErrorDesc.replace(/\+/g, ' '));
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+    }
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange(async (event, session) => {
+      if (!mounted) return;
+      if (event === 'PASSWORD_RECOVERY') {
+        isRecoveryUrl = true;
+        setPasswordRecoveryMode(true);
+        setRecoveryEmail(session?.user?.email ?? null);
+        return;
+      }
+      if (event === 'SIGNED_OUT' || !session?.user) {
+        const storedAdmin =
+          typeof window !== 'undefined'
+            ? window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY)
+            : null;
+        if (storedAdmin) {
+          return;
+        }
+        setProfile(null);
+        setSection('dashboard');
+        setUpgradeModalOpen(false);
+        setSubscriptionBanner(null);
+        setPasswordRecoveryMode(false);
+        setRecoveryEmail(null);
+        return;
+      }
+      if (event === 'SIGNED_IN' && session?.user && !isRecoveryUrl) {
+        try {
+          const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
+          const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
+            email: session.user.email ?? null,
+            userMetadata: session.user.user_metadata,
+          });
+          if (mounted) {
+            setProfile((current) => current ?? normalizeProfileForSession(loadedProfile));
+          }
+        } catch {
+          // Handled by bootstrapSession or explicit sign-in call
+        }
+      }
+    });
+
+    const bootstrapSession = async () => {
+      try {
+        const {
+          data: { session },
+          error,
+        } = await supabase.auth.getSession();
+
+        if (error) {
+          throw new Error(error.message);
+        }
+
+        if (session?.user && mounted) {
+          setRecoveryEmail(session.user.email ?? null);
+          const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
+          const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
+            email: session.user.email ?? null,
+            userMetadata: session.user.user_metadata,
+          });
+          if (mounted) {
+            setProfile(normalizeProfileForSession(loadedProfile));
+          }
+        } else if (mounted && typeof window !== 'undefined') {
+          const storedAdminToken = window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY);
+          if (storedAdminToken) {
+            setAdminToken(storedAdminToken);
+            setActiveAdminToken(storedAdminToken);
+            setProfile(createAdminSessionProfile('Admin'));
+          }
+        }
+      } catch (err) {
+        if (mounted) {
+          setSessionError(
+            err instanceof Error ? err.message : 'Unable to restore session.'
+          );
+        }
+      } finally {
+        if (mounted) {
+          setInitializing(false);
+        }
+      }
+    };
+
+    bootstrapSession();
+
+    return () => {
+      mounted = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  const handleSignOut = async () => {
+    try {
+      await signOutUser();
+    } finally {
+      applyAdminToken(null);
+      setProfile(null);
+      setSection('dashboard');
+      setUpgradeModalOpen(false);
+      setSubscriptionBanner(null);
+      setAdminPortalOpen(false);
+    }
+  };
+
+  const renderAdminSignInModal = () => (
+    <AdminPortalModal
+      open={adminPortalOpen}
+      adminToken={adminToken}
+      onAdminAuthenticated={(token) => {
+        applyAdminToken(token);
+        setAuthRedirectError(null);
+        setAdminPortalOpen(false);
+        setSubscriptionBanner(null);
+        setProfile((current) =>
+          current && current.id !== ADMIN_SESSION_PROFILE_ID && current.role === 'admin'
+            ? normalizeProfileForSession(current)
+            : createAdminSessionProfile('Admin')
+        );
+        setSection('admin');
+      }}
+      onAdminSignedOut={() => applyAdminToken(null)}
+      onClose={() => setAdminPortalOpen(false)}
+    />
+  );
+
+  if (initializing) {
+    return (
+      <div className="min-h-screen bg-[#F8F9FB] flex flex-col items-center justify-center p-6">
+        <Loader2 className="h-6 w-6 animate-spin text-[#1E3A5F]" aria-hidden="true" />
+        <p className="mt-3 text-sm text-slate-600">Loading MyScholar…</p>
+      </div>
+    );
+  }
+
+  if (sessionError && !profile) {
+    return (
+      <div className="min-h-screen bg-[#F8F9FB] flex flex-col items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-6 text-center">
+          <h1 className="font-display text-lg font-semibold text-slate-900">
+            Session check failed
+          </h1>
+          <p className="mt-2 text-sm text-slate-600">{sessionError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setSessionError(null);
+              setProfile(null);
+            }}
+            className="mt-4 rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49]"
+          >
+            Return to Sign In
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (passwordRecoveryMode) {
+    return (
+      <ResetPasswordView
+        userEmail={recoveryEmail}
+        onComplete={async () => {
+          if (typeof window !== 'undefined') {
+            window.history.replaceState(null, '', window.location.pathname);
+          }
+          const {
+            data: { session },
+          } = await supabase.auth.getSession();
+          if (session?.user) {
+            const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
+            const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
+              email: session.user.email ?? null,
+              userMetadata: session.user.user_metadata,
+            });
+            setProfile(normalizeProfileForSession(loadedProfile));
+          }
+          setPasswordRecoveryMode(false);
+          setRecoveryEmail(null);
+        }}
+        onCancelToSignIn={async () => {
+          if (typeof window !== 'undefined') {
+            window.history.replaceState(null, '', window.location.pathname);
+          }
+          await handleSignOut();
+          setPasswordRecoveryMode(false);
+          setRecoveryEmail(null);
+        }}
+      />
+    );
+  }
+
+  if (!profile) {
+    return (
+      <>
+        <AuthView
+          onAuthenticated={(loadedProfile) => {
+            setAuthRedirectError(null);
+            setProfile(normalizeProfileForSession(loadedProfile));
+            setSection('dashboard');
+            setSubscriptionBanner(null);
+          }}
+          onAdminAuthenticated={(token) => {
+            setAuthRedirectError(null);
+            applyAdminToken(token);
+            setAdminPortalOpen(false);
+            setProfile(createAdminSessionProfile('Admin'));
+            setSection('dashboard');
+            setSubscriptionBanner(null);
+          }}
+          onOpenAdminPortal={() => setAdminPortalOpen(true)}
+          initialError={authRedirectError}
+        />
+        {renderAdminSignInModal()}
+      </>
+    );
+  }
+
+  if (isAccountSuspended(profile)) {
+    return (
+      <>
+        <AccountStatusLockout
+          profile={profile}
+          mode="suspended"
+          onProfileRefreshed={(updated) => setProfile(normalizeProfileForSession(updated))}
+          onSignOut={handleSignOut}
+          onOpenAdminPortal={() => setAdminPortalOpen(true)}
+        />
+        {renderAdminSignInModal()}
+      </>
+    );
+  }
+
+  if (!profile.onboarding_completed && profile.role !== 'admin') {
+    return (
+      <>
+        <OnboardingWizard
+          profile={profile}
+          onCompleted={(updatedProfile) => {
+            setProfile(normalizeProfileForSession(updatedProfile));
+            setSection('dashboard');
+          }}
+          onSignedOut={() => {
+            setProfile(null);
+            setSection('dashboard');
+          }}
+        />
+        {renderAdminSignInModal()}
+      </>
+    );
+  }
+
+  if (profile.role === 'lecturer' && !isApprovedLecturer(profile)) {
+    return (
+      <>
+        <AccountStatusLockout
+          profile={profile}
+          mode="pending_lecturer"
+          onProfileRefreshed={(updated) => setProfile(normalizeProfileForSession(updated))}
+          onSignOut={handleSignOut}
+          onOpenAdminPortal={() => setAdminPortalOpen(true)}
+        />
+        {renderAdminSignInModal()}
+      </>
+    );
+  }
+
+  const effectiveSection: WorkspaceSection =
+    (section === 'upload' && !canUploadResources(profile)) ||
+    (section === 'teaching' && !isApprovedLecturer(profile)) ||
+    (section === 'admin' && profile.role !== 'admin')
+      ? 'dashboard'
+      : section;
+
+  const subscriptionState = computeSubscriptionState(profile);
+  const paywallForced = profile.role !== 'admin' && subscriptionState.isAccessExpired;
+  const isPaywallOpen = paywallForced || upgradeModalOpen;
+
+  const handleOpenUpgrade = (preferredPlan: SubscriptionPlanId = 'tier_2') => {
+    setUpgradeDefaultPlan(preferredPlan);
+    setUpgradeModalOpen(true);
+  };
+
+  const handleUpgraded = (updatedProfile: Profile, planId: SubscriptionPlanId) => {
+    const planOption = getPlanOption(planId);
+    setProfile(normalizeProfileForSession(updatedProfile));
+    setUpgradeModalOpen(false);
+    setSubscriptionBanner(
+      `Subscription activated! ${planOption.name} (${planOption.billingLabel}) is now active for 30 days.`
+    );
+  };
+
+  return (
+    <>
+      <AppShell
+        activeSection={effectiveSection}
+        onSelectSection={setSection}
+        profile={profile}
+        onSignOut={handleSignOut}
+        onOpenUpgrade={handleOpenUpgrade}
+        onOpenAdminPortal={() => setAdminPortalOpen(true)}
+        subscriptionBanner={subscriptionBanner}
+        onDismissBanner={() => setSubscriptionBanner(null)}
+      >
+        {effectiveSection === 'dashboard' && (
+          <DashboardView profile={profile} onNavigate={setSection} />
+        )}
+        {effectiveSection === 'social' && <SocialHubView profile={profile} />}
+        {effectiveSection === 'kuzipa' && <KuzipaView profile={profile} />}
+        {effectiveSection === 'files' && <FileHubView profile={profile} />}
+        {effectiveSection === 'videos' && <VideoHubView profile={profile} />}
+        {effectiveSection === 'courses' && <ShortCoursesView profile={profile} />}
+        {effectiveSection === 'exams' && (
+          <ExamFolderView profile={profile} initialTab="quizlets" />
+        )}
+        {effectiveSection === 'practice_exams' && (
+          <ExamFolderView profile={profile} initialTab="practice_exams" />
+        )}
+        {effectiveSection === 'calendar' && (
+          <StudyCalendarView
+            profile={profile}
+            onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
+            onNavigate={setSection}
+          />
+        )}
+        {effectiveSection === 'lecturers' && <LecturerHubView profile={profile} />}
+        {effectiveSection === 'teaching' && isApprovedLecturer(profile) && (
+          <TeachingLedgerView
+            profile={profile}
+            onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
+          />
+        )}
+        {effectiveSection === 'upload' && canUploadResources(profile) && (
+          <UploadResourceView
+            profile={profile}
+            onNavigate={setSection}
+            onUploaded={(created) => {
+              setSection(created.hub_type === 'video' ? 'videos' : 'files');
+            }}
+          />
+        )}
+        {effectiveSection === 'profile' && (
+          <ProfileView
+            profile={profile}
+            onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
+          />
+        )}
+        {effectiveSection === 'admin' && profile.role === 'admin' && (
+          <AdminPortalView
+            profile={profile}
+            adminToken={adminToken}
+            onAdminAuthenticated={(token) => applyAdminToken(token)}
+            onProfileMutated={(updated) => {
+              setProfile((current) =>
+                current && current.id === updated.id
+                  ? normalizeProfileForSession({ ...current, ...updated })
+                  : current
+              );
+            }}
+          />
+        )}
+      </AppShell>
+
+      <UpgradePaywallModal
+        open={isPaywallOpen}
+        forced={paywallForced}
+        profile={profile}
+        defaultPlan={upgradeDefaultPlan}
+        onClose={() => {
+          if (!paywallForced) {
+            setUpgradeModalOpen(false);
+          }
+        }}
+        onUpgraded={handleUpgraded}
+        onSignOut={handleSignOut}
+      />
+
+      {renderAdminSignInModal()}
+    </>
+  );
+}

@@ -1,0 +1,365 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Banknote,
+  BookOpen,
+  CheckCircle2,
+  CreditCard,
+  Loader2,
+  Percent,
+  Search,
+  Sparkles,
+  TrendingUp,
+  Wallet,
+} from 'lucide-react';
+import type { AdminOverviewPayload } from '../lib/supabase';
+import {
+  buildAdminFinanceReport,
+  filterAdminFinanceRows,
+  formatFinanceStatusLabel,
+  type FinanceSourceFilter,
+} from '../utils/adminFinance';
+import { formatZmw } from '../utils/tuition';
+
+interface AdminFinanceTabProps {
+  overview: AdminOverviewPayload;
+  actingPayoutId: string | null;
+  onMarkPaidOut: (ledgerId: string, nextStatus: 'paid_out' | 'ready_for_payout') => void;
+}
+
+const SOURCE_FILTERS: Array<{ id: FinanceSourceFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'tuition', label: 'Tuition Bookings' },
+  { id: 'short_courses', label: 'Short Courses' },
+  { id: 'subscriptions', label: 'Subscriptions' },
+];
+
+export function AdminFinanceTab({
+  overview,
+  actingPayoutId,
+  onMarkPaidOut,
+}: AdminFinanceTabProps) {
+  const [sourceFilter, setSourceFilter] = useState<FinanceSourceFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const report = useMemo(
+    () =>
+      buildAdminFinanceReport({
+        adminTransactions: overview.finance?.adminTransactions ?? [],
+        commissionLedger: overview.finance?.commissionLedger ?? [],
+        bookings: overview.finance?.bookings ?? [],
+        enrollments: overview.finance?.enrollments ?? [],
+        shortCourses: overview.finance?.shortCourses ?? [],
+        profiles: overview.profiles ?? [],
+      }),
+    [overview]
+  );
+
+  const filteredRows = useMemo(
+    () => filterAdminFinanceRows(report.rows, sourceFilter, searchQuery),
+    [report.rows, sourceFilter, searchQuery]
+  );
+
+  const { summary } = report;
+
+  return (
+    <div className="space-y-6" data-testid="admin-finance-tab">
+      {/* 1. Top Summary Cards (All in ZMW) */}
+      <section aria-label="Platform financial summary" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <div className="flex items-center justify-between text-slate-500">
+            <span className="text-xs font-medium uppercase tracking-wider">
+              Net App Revenue
+            </span>
+            <TrendingUp className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+          </div>
+          <p
+            data-testid="finance-net-revenue"
+            className="mt-2 font-display text-2xl font-semibold text-emerald-700 tabular-nums"
+          >
+            {formatZmw(summary.totalAppNetRevenueZmw)}
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            Total money app is making across streams
+          </p>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <div className="flex items-center justify-between text-slate-500">
+            <span className="text-xs font-medium uppercase tracking-wider">
+              Gross Volume Processed
+            </span>
+            <Banknote className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+          </div>
+          <p
+            data-testid="finance-gross-volume"
+            className="mt-2 font-display text-2xl font-semibold text-slate-900 tabular-nums"
+          >
+            {formatZmw(summary.totalGrossVolumeZmw)}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 tabular-nums">
+            Across {report.rows.length}{' '}
+            {report.rows.length === 1 ? 'transaction' : 'transactions'}
+          </p>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <div className="flex items-center justify-between text-slate-500">
+            <span className="text-xs font-medium uppercase tracking-wider">
+              Commissions Earned
+            </span>
+            <Percent className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+          </div>
+          <p
+            data-testid="finance-commissions-earned"
+            className="mt-2 font-display text-2xl font-semibold text-slate-900 tabular-nums"
+          >
+            {formatZmw(summary.totalCommissionsEarnedZmw)}
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            30% platform cut on tuition &amp; lecturer courses
+          </p>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <div className="flex items-center justify-between text-slate-500">
+            <span className="text-xs font-medium uppercase tracking-wider">
+              Creator Payouts
+            </span>
+            <Wallet className="h-4 w-4 text-slate-500" aria-hidden="true" />
+          </div>
+          <p
+            data-testid="finance-creator-payouts"
+            className="mt-2 font-display text-2xl font-semibold text-slate-900 tabular-nums"
+          >
+            {formatZmw(summary.totalCreatorPayoutsZmw)}
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            Total lecturer &amp; course creator share
+          </p>
+        </div>
+      </section>
+
+      {/* 2. Revenue Breakdown by Stream */}
+      <section aria-label="Revenue breakdown by stream" className="bg-white border border-slate-200 rounded-xl p-5">
+        <h3 className="font-display text-sm font-semibold text-slate-900">
+          Revenue Breakdown by Stream
+        </h3>
+        <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <div className="rounded-lg border border-slate-200 bg-[#F8F9FB] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-700">
+                Tuition Sessions (30% commission)
+              </span>
+              <BookOpen className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+            </div>
+            <p className="mt-2 font-display text-lg font-semibold text-slate-900 tabular-nums">
+              {formatZmw(summary.tuitionSessions.appEarningsZmw)}
+            </p>
+            <p className="mt-1 text-xs text-slate-600 tabular-nums">
+              Gross {formatZmw(summary.tuitionSessions.grossZmw)} · {summary.tuitionSessions.count}{' '}
+              {summary.tuitionSessions.count === 1 ? 'session' : 'sessions'}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-[#F8F9FB] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-700">
+                Kuzipa AI Short Courses (ZMW 25–100)
+              </span>
+              <Sparkles className="h-3.5 w-3.5 text-[#1E3A5F] shrink-0" aria-hidden="true" />
+            </div>
+            <p className="mt-2 font-display text-lg font-semibold text-slate-900 tabular-nums">
+              {formatZmw(summary.kuzipaShortCourses.appEarningsZmw)}
+            </p>
+            <p className="mt-1 text-xs text-slate-600 tabular-nums">
+              100% platform · {summary.kuzipaShortCourses.count}{' '}
+              {summary.kuzipaShortCourses.count === 1 ? 'enrollment' : 'enrollments'}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-[#F8F9FB] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-700">
+                Lecturer-Led Short Courses (30% commission)
+              </span>
+              <Percent className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+            </div>
+            <p className="mt-2 font-display text-lg font-semibold text-slate-900 tabular-nums">
+              {formatZmw(summary.lecturerShortCourses.appEarningsZmw)}
+            </p>
+            <p className="mt-1 text-xs text-slate-600 tabular-nums">
+              Gross {formatZmw(summary.lecturerShortCourses.grossZmw)} · Creator{' '}
+              {formatZmw(summary.lecturerShortCourses.creatorPayoutZmw)}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-[#F8F9FB] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-700">
+                Subscriptions (Tier 1 ZMW 25/mo &amp; Tier 2 Pro ZMW 50/mo)
+              </span>
+              <CreditCard className="h-3.5 w-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+            </div>
+            <p className="mt-2 font-display text-lg font-semibold text-slate-900 tabular-nums">
+              {formatZmw(summary.subscriptions.appEarningsZmw)}
+            </p>
+            <p className="mt-1 text-xs text-slate-600 tabular-nums">
+              {summary.subscriptions.tier1Count} Tier 1 · {summary.subscriptions.tier2Count} Tier 2 Pro
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* 3. Full Transactions & Commission Table */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="p-4 sm:px-6 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter transactions by source">
+            {SOURCE_FILTERS.map((filter) => (
+              <button
+                key={filter.id}
+                type="button"
+                onClick={() => setSourceFilter(filter.id)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  sourceFilter === filter.id
+                    ? 'bg-[#1E3A5F] text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                {filter.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="relative w-full lg:w-72">
+            <Search
+              className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search student, lecturer, or course…"
+              aria-label="Search financial transactions"
+              className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-1.5 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+            />
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs sm:text-sm">
+            <thead className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-600">
+              <tr>
+                <th className="px-4 py-3 whitespace-nowrap">Date</th>
+                <th className="px-4 py-3 whitespace-nowrap">Type</th>
+                <th className="px-4 py-3 whitespace-nowrap">Item / Course</th>
+                <th className="px-4 py-3 whitespace-nowrap">Student / Payer</th>
+                <th className="px-4 py-3 whitespace-nowrap">Lecturer / Instructor</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">Gross (ZMW)</th>
+                <th className="px-4 py-3 whitespace-nowrap">Commission % / Rate</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">App Earnings (ZMW)</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">Creator Share (ZMW)</th>
+                <th className="px-4 py-3 whitespace-nowrap">Status</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">Payout Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {filteredRows.length === 0 ? (
+                <tr>
+                  <td colSpan={11} className="px-4 py-10 text-center text-sm text-slate-500">
+                    No financial transactions match the current filter.
+                  </td>
+                </tr>
+              ) : (
+                filteredRows.map((row) => {
+                  const busy = Boolean(
+                    row.commissionLedgerId && actingPayoutId === row.commissionLedgerId
+                  );
+                  return (
+                    <tr key={row.id} className="hover:bg-slate-50/60">
+                      <td className="px-4 py-3 text-slate-600 tabular-nums whitespace-nowrap">
+                        {row.createdAt ? new Date(row.createdAt).toLocaleDateString() : '—'}
+                      </td>
+                      <td className="px-4 py-3 font-medium text-slate-800 whitespace-nowrap">
+                        {row.typeLabel}
+                      </td>
+                      <td className="px-4 py-3 text-slate-900 max-w-[200px] truncate" title={row.itemTitle}>
+                        {row.itemTitle}
+                      </td>
+                      <td className="px-4 py-3 text-slate-700 whitespace-nowrap">
+                        {row.payerName}
+                      </td>
+                      <td className="px-4 py-3 text-slate-700 whitespace-nowrap">
+                        {row.creatorName}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-slate-900 tabular-nums whitespace-nowrap">
+                        {formatZmw(row.grossAmountZmw)}
+                      </td>
+                      <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
+                        {row.commissionRateLabel}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono font-medium text-emerald-700 tabular-nums whitespace-nowrap">
+                        {formatZmw(row.appNetEarningsZmw)}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-slate-800 tabular-nums whitespace-nowrap">
+                        {formatZmw(row.creatorPayoutZmw)}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <span
+                          className={`inline-block rounded-md px-2 py-0.5 text-xs font-medium ${
+                            row.status === 'paid_out' || row.status === 'completed' || row.status === 'active'
+                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                              : row.status === 'ready_for_payout'
+                              ? 'bg-blue-50 text-[#1E3A5F] border border-blue-200'
+                              : 'bg-amber-50 text-amber-900 border border-amber-200'
+                          }`}
+                        >
+                          {formatFinanceStatusLabel(row.status)}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        {row.canMarkPaidOut && row.commissionLedgerId ? (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => onMarkPaidOut(row.commissionLedgerId!, 'paid_out')}
+                            className="inline-flex items-center gap-1 rounded-lg bg-[#1E3A5F] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-[#162C49] disabled:opacity-60 whitespace-nowrap"
+                          >
+                            {busy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            <span>{busy ? 'Updating…' : 'Mark Paid Out'}</span>
+                          </button>
+                        ) : row.status === 'paid_out' && row.commissionLedgerId ? (
+                          <div className="inline-flex items-center gap-2">
+                            <span className="text-xs text-emerald-700 font-medium">Disbursed</span>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                onMarkPaidOut(row.commissionLedgerId!, 'ready_for_payout')
+                              }
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
+                            >
+                              {busy ? 'Updating…' : 'Mark Pending'}
+                            </button>
+                          </div>
+                        ) : row.status === 'paid_out' ? (
+                          <span className="text-xs text-emerald-700 font-medium">Disbursed</span>
+                        ) : (
+                          <span className="text-xs text-slate-400">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}
