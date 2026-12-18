@@ -66,6 +66,7 @@ import { supabaseAdmin } from './server/lib/supabaseAdmin.ts';
 import campaignsRunDueRouter from './server/routes/campaigns-run-due.ts';
 import directMessagesRouter from './server/routes/direct-messages.ts';
 import socialDmRouter from './server/routes/social-dm.ts';
+import shortCoursesRouter from './server/routes/short-courses.ts';
 
 const SERVER_FILE_HUB_CACHE_TTL_MS = 5 * 60 * 1000;
 const fileHubSearchServerCache = new Map<
@@ -526,6 +527,7 @@ async function startServer() {
   app.use(campaignsRunDueRouter);
   app.use(directMessagesRouter);
   app.use(socialDmRouter);
+  app.use(shortCoursesRouter);
   app.get('/api/health', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true });
   });
@@ -567,6 +569,7 @@ async function startServer() {
         adminTxRes,
         ledgerRes,
         enrollmentsRes,
+        courseEnrollmentsRes,
         socialPostsRes,
         paymentsRes,
         subscriptionsRes,
@@ -600,6 +603,10 @@ async function startServer() {
           `${SUPABASE_URL}/rest/v1/short_course_enrollments?select=id,user_id,course_id,amount_paid_zmw,completed_modules,completed_at,enrolled_at&order=enrolled_at.desc`,
           { headers }
         ),
+        fetch(
+          `${SUPABASE_URL}/rest/v1/course_enrollments?select=id,user_id,course_id,payment_id,amount_paid_zmw,lecturer_credit_zmw,completed_modules,enrolled_at&order=enrolled_at.desc`,
+          { headers }
+        ).catch(() => null),
         fetch(
           `${SUPABASE_URL}/rest/v1/social_posts?select=id,author_id,course_code,group_id,post_type,body,shared_url,contact_handle_or_note,attachment_url,attachment_name,attachment_type,created_at&order=created_at.desc`,
           { headers }
@@ -644,6 +651,10 @@ async function startServer() {
       const enrollments = enrollmentsRes.ok
         ? ((await enrollmentsRes.json()) as Array<Record<string, unknown>>)
         : [];
+      const courseEnrollments =
+        courseEnrollmentsRes && courseEnrollmentsRes.ok
+          ? ((await courseEnrollmentsRes.json()) as Array<Record<string, unknown>>)
+          : [];
       const rawSocialPosts = socialPostsRes.ok
         ? ((await socialPostsRes.json()) as Array<Record<string, unknown>>)
         : [];
@@ -659,6 +670,19 @@ async function startServer() {
         lecturerLedgerRes && lecturerLedgerRes.ok
           ? ((await lecturerLedgerRes.json()) as Array<Record<string, unknown>>)
           : [];
+      const normalizedCourseKeys = new Set(
+        courseEnrollments.map((row) => `${String(row.user_id)}:${String(row.course_id)}`)
+      );
+      const financeEnrollments = [
+        ...enrollments.filter(
+          (row) => !normalizedCourseKeys.has(`${String(row.user_id)}:${String(row.course_id)}`)
+        ),
+        ...courseEnrollments.map((enrollment) => ({
+          ...enrollment,
+          completed_at: null,
+          completed_modules: enrollment.completed_modules ?? [],
+        })),
+      ];
 
       const profileById = new Map(profiles.map((p) => [String(p.id), p]));
 
@@ -777,7 +801,7 @@ async function startServer() {
           commissionLedger,
           bookings,
           shortCourses,
-          enrollments,
+          enrollments: financeEnrollments,
         },
       });
     } catch (err) {
@@ -1183,6 +1207,40 @@ async function startServer() {
       'Content-Type': 'application/json',
     };
 
+    if (decision === 'approve') {
+      const { data: pendingPayment, error: paymentLookupError } = await supabaseAdmin
+        .from('payments')
+        .select('plan, amount_zmw, status')
+        .eq('id', paymentId)
+        .maybeSingle();
+      if (paymentLookupError) {
+        res.status(500).json({ error: 'Unable to verify payment before approval.' });
+        return;
+      }
+      if (pendingPayment?.status === 'pending' && pendingPayment.plan.startsWith('short_course:')) {
+        const courseId = pendingPayment.plan.slice('short_course:'.length).trim();
+        const { data: course, error: courseLookupError } = await supabaseAdmin
+          .from('short_courses')
+          .select('id, price_zmw')
+          .eq('id', courseId)
+          .maybeSingle();
+        if (courseLookupError || !course) {
+          res.status(400).json({ error: 'The short course for this payment could not be found.' });
+          return;
+        }
+        const paymentAmount = Number(pendingPayment.amount_zmw);
+        if (
+          !Number.isFinite(paymentAmount) ||
+          paymentAmount <= 30 ||
+          paymentAmount >= 150 ||
+          Math.abs(paymentAmount - Number(course.price_zmw)) >= 0.01
+        ) {
+          res.status(400).json({ error: 'Payment amount must exactly match the short-course price.' });
+          return;
+        }
+      }
+    }
+
     try {
       const nextStatus = decision === 'approve' ? 'approved' : 'rejected';
       const nowIso = new Date().toISOString();
@@ -1235,6 +1293,53 @@ async function startServer() {
           ? ((await lookupRes.json()) as Array<Record<string, unknown>>)
           : [];
         if (existingRows[0] && existingRows[0].status !== 'pending') {
+          const existingPlan = typeof existingRows[0].plan === 'string' ? existingRows[0].plan : '';
+          const existingUserId = typeof existingRows[0].user_id === 'string' ? existingRows[0].user_id : '';
+          if (
+            decision === 'approve' &&
+            existingRows[0].status === 'approved' &&
+            existingPlan.startsWith('short_course:') &&
+            existingUserId
+          ) {
+            const existingCourseId = existingPlan.slice('short_course:'.length).trim();
+            const { error: activationError } = await supabaseAdmin.rpc(
+              'activate_paid_short_course_enrollment',
+              { p_user_id: existingUserId, p_course_id: existingCourseId, p_payment_id: paymentId }
+            );
+            if (activationError) {
+              logServerError('payments.shortCourseEnrollment.retry', activationError);
+              res.status(500).json({ error: 'Approved payment exists but course enrollment could not be activated.' });
+              return;
+            }
+            const legacyCheck = await fetch(
+              `${SUPABASE_URL}/rest/v1/short_course_enrollments?user_id=eq.${encodeURIComponent(existingUserId)}&course_id=eq.${encodeURIComponent(existingCourseId)}&select=id`,
+              { headers }
+            );
+            if (!legacyCheck.ok) {
+              res.status(500).json({ error: 'Approved payment exists but legacy enrollment status could not be checked.' });
+              return;
+            }
+            const legacyRows = (await legacyCheck.json()) as Array<Record<string, unknown>>;
+            if (legacyRows.length === 0) {
+              const legacyInsert = await fetch(`${SUPABASE_URL}/rest/v1/short_course_enrollments`, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                  user_id: existingUserId,
+                  course_id: existingCourseId,
+                  amount_paid_zmw: Number(existingRows[0].amount_zmw),
+                  completed_modules: [],
+                  completed_at: null,
+                }),
+              });
+              if (!legacyInsert.ok) {
+                res.status(500).json({ error: 'Approved payment exists but legacy enrollment could not be restored.' });
+                return;
+              }
+            }
+            res.json({ payment: existingRows[0], updatedProfile: null });
+            return;
+          }
           res.status(409).json({
             error: `Payment was already ${String(existingRows[0].status)}.`,
           });
@@ -1298,21 +1403,35 @@ async function startServer() {
               `${SUPABASE_URL}/rest/v1/short_courses?id=eq.${encodeURIComponent(courseId)}&select=id,title,instructor_type,lecturer_id,price_zmw`,
               { headers }
             );
-            if (courseRes.ok) {
-              const courseRows = (await courseRes.json()) as Array<Record<string, unknown>>;
-              course = courseRows[0];
+            if (!courseRes.ok) throw new Error('Unable to verify approved short course.');
+            const courseRows = (await courseRes.json()) as Array<Record<string, unknown>>;
+            course = courseRows[0];
+
+            if (
+              course &&
+              amountZmw > 30 &&
+              amountZmw < 150 &&
+              Math.abs(amountZmw - (Number(course.price_zmw) || 0)) < 0.01
+            ) {
+              const { error: activationError } = await supabaseAdmin.rpc(
+                'activate_paid_short_course_enrollment',
+                { p_user_id: userId, p_course_id: courseId, p_payment_id: paymentId }
+              );
+              if (activationError) {
+                logServerError('payments.shortCourseEnrollment', activationError);
+                throw new Error('Payment was approved but course enrollment or lecturer credit could not be activated.');
+              }
             }
 
             const existingEnrollRes = await fetch(
               `${SUPABASE_URL}/rest/v1/short_course_enrollments?user_id=eq.${encodeURIComponent(userId)}&course_id=eq.${encodeURIComponent(courseId)}&select=id`,
               { headers }
             );
-            const existingEnrolls = existingEnrollRes.ok
-              ? ((await existingEnrollRes.json()) as Array<Record<string, unknown>>)
-              : [];
+            if (!existingEnrollRes.ok) throw new Error('Unable to check existing short-course enrollment.');
+            const existingEnrolls = (await existingEnrollRes.json()) as Array<Record<string, unknown>>;
 
             if (existingEnrolls.length === 0) {
-              await fetch(`${SUPABASE_URL}/rest/v1/short_course_enrollments`, {
+              const legacyEnrollmentResponse = await fetch(`${SUPABASE_URL}/rest/v1/short_course_enrollments`, {
                 method: 'POST',
                 headers,
                 body: JSON.stringify({
@@ -1322,34 +1441,12 @@ async function startServer() {
                   completed_modules: [],
                   completed_at: null,
                 }),
-              }).catch(() => undefined);
+              });
+              if (!legacyEnrollmentResponse.ok) {
+                throw new Error('Payment was approved but the legacy enrollment could not be activated.');
+              }
             }
 
-            if (
-              course &&
-              course.instructor_type === 'lecturer' &&
-              typeof course.lecturer_id === 'string' &&
-              course.lecturer_id
-            ) {
-              const gross = amountZmw > 0 ? amountZmw : Number(course.price_zmw) || 25;
-              const platformFee = Number((gross * 0.3).toFixed(2));
-              const lecturerShare = Number((gross - platformFee).toFixed(2));
-
-              await fetch(`${SUPABASE_URL}/rest/v1/lecturer_ledger`, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({
-                  lecturer_id: course.lecturer_id,
-                  payment_id: paymentId,
-                  course_id: courseId,
-                  student_id: userId,
-                  gross_amount_zmw: gross,
-                  lecturer_share_zmw: lecturerShare,
-                  platform_fee_zmw: platformFee,
-                  payout_status: 'ready_for_payout',
-                }),
-              }).catch(() => undefined);
-            }
           }
         }
       }
@@ -1359,6 +1456,7 @@ async function startServer() {
         updatedProfile,
       });
     } catch (err) {
+      logServerError('admin.payments.decision', err);
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Unable to process payment decision.',
       });

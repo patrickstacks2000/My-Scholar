@@ -168,6 +168,7 @@ test('buildAdminFinanceReport aggregates streams, avoids double-counting, and tr
       user_id: 'stu-1',
       course_id: 'sc-lec',
       amount_paid_zmw: 100,
+      lecturer_credit_zmw: 68,
       completed_modules: [],
       completed_at: null,
       enrolled_at: '2026-11-24T10:00:00Z',
@@ -189,11 +190,12 @@ test('buildAdminFinanceReport aggregates streams, avoids double-counting, and tr
   assert.equal(summary.totalGrossVolumeZmw, 400); // 200 + 40 + 100 + 30 + 30
   assert.equal(summary.totalCommissionsEarnedZmw, 90); // 60 (tuition) + 30 (lecturer course)
   assert.equal(summary.totalAppNetRevenueZmw, 190); // 60 + 40 + 30 + 30 + 30
-  assert.equal(summary.totalCreatorPayoutsZmw, 196); // 126 + 70
+  assert.equal(summary.totalCreatorPayoutsZmw, 194); // 126 + verified course credit
 
   assert.equal(summary.tuitionSessions.count, 1);
   assert.equal(summary.kuzipaShortCourses.appEarningsZmw, 40);
   assert.equal(summary.lecturerShortCourses.commissionZmw, 30);
+  assert.equal(rows.find((row) => row.id === 'sc-enr-lec-2')?.creatorPayoutZmw, 68);
   assert.equal(summary.subscriptions.count, 2);
   assert.equal(summary.subscriptions.tier2Count, 2);
   assert.equal(summary.subscriptions.appEarningsZmw, 60);

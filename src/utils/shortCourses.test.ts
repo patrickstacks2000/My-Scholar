@@ -53,15 +53,15 @@ test('canCreateShortCourses allows only approved non-suspended lecturers and adm
   );
 });
 
-test('validateShortCourseForm enforces ZMW 25 to 100 range and valid modules', () => {
+test('validateShortCourseForm enforces a price strictly between ZMW 30 and 150', () => {
   assert.ok(
     validateShortCourseForm({
       title: 'EC201 Crash Course',
       summary: 'Master IS-LM and monetary policy fast.',
       category: 'Economics & Finance',
-      priceZmw: '20',
+      priceZmw: '30',
       modules: [{ title: 'Module 1', content: 'Intro lesson text.' }],
-    })?.includes('between ZMW 25 and ZMW 100')
+    })?.includes('strictly between ZMW 30 and ZMW 150')
   );
 
   assert.ok(
@@ -69,9 +69,9 @@ test('validateShortCourseForm enforces ZMW 25 to 100 range and valid modules', (
       title: 'EC201 Crash Course',
       summary: 'Master IS-LM and monetary policy fast.',
       category: 'Economics & Finance',
-      priceZmw: '120',
+      priceZmw: '150',
       modules: [{ title: 'Module 1', content: 'Intro lesson text.' }],
-    })?.includes('between ZMW 25 and ZMW 100')
+    })?.includes('strictly between ZMW 30 and ZMW 150')
   );
 
   assert.equal(
@@ -84,6 +84,19 @@ test('validateShortCourseForm enforces ZMW 25 to 100 range and valid modules', (
     }),
     null
   );
+
+  for (const priceZmw of ['30.01', '149.99']) {
+    assert.equal(
+      validateShortCourseForm({
+        title: 'EC201 Crash Course',
+        summary: 'Master IS-LM and monetary policy fast.',
+        category: 'Economics & Finance',
+        priceZmw,
+        modules: [{ title: 'Module 1', content: 'Intro lesson text.' }],
+      }),
+      null
+    );
+  }
 });
 
 test('computeEnrollmentProgress tracks module completion and course filtering', () => {

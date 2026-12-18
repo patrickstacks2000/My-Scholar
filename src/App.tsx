@@ -15,6 +15,8 @@ import { OnboardingWizard } from './components/OnboardingWizard';
 import { ProfileView } from './components/ProfileView';
 import { ResetPasswordView } from './components/ResetPasswordView';
 import { ShortCoursesView } from './components/ShortCoursesView';
+import { LecturerCourseStudio } from './components/LecturerCourseStudio';
+import { CoursePlayerView } from './components/CoursePlayerView';
 import { SocialHubView } from './components/SocialHubView';
 import { StudyCalendarView } from './components/StudyCalendarView';
 import { TeachingLedgerView } from './components/TeachingLedgerView';
@@ -63,7 +65,20 @@ function normalizeProfileForSession(p: Profile): Profile {
 export default function App() {
   const [initializing, setInitializing] = useState(true);
   const [profile, setProfile] = useState<Profile | null>(null);
-  const [section, setSection] = useState<WorkspaceSection>('dashboard');
+  const [section, setSection] = useState<WorkspaceSection>(() =>
+    typeof window === 'undefined'
+      ? 'dashboard'
+      : window.location.pathname.startsWith('/lecturer/courses')
+        ? 'studio'
+        : /^\/courses\/[^/]+\/?$/.test(window.location.pathname)
+          ? 'courses'
+          : 'dashboard'
+  );
+  const [courseRoute, setCourseRoute] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const match = window.location.pathname.match(/^\/courses\/([^/]+)\/?$/);
+    return match ? decodeURIComponent(match[1]) : null;
+  });
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
   const [upgradeDefaultPlan, setUpgradeDefaultPlan] = useState<SubscriptionPlanId>('tier_2');
@@ -104,6 +119,13 @@ export default function App() {
     if (typeof window === 'undefined') return;
     const handlePopState = () => {
       setActiveLegalRoute(parseLegalDocFromPathname(window.location.pathname));
+      const courseMatch = window.location.pathname.match(/^\/courses\/([^/]+)\/?$/);
+      setCourseRoute(courseMatch ? decodeURIComponent(courseMatch[1]) : null);
+      if (window.location.pathname.startsWith('/lecturer/courses')) {
+        setSection('studio');
+      } else if (courseMatch) {
+        setSection('courses');
+      }
     };
     const handleOpenLegalEvent = (event: Event) => {
       const custom = event as CustomEvent<LegalDocId>;
@@ -456,6 +478,7 @@ export default function App() {
   const effectiveSection: WorkspaceSection =
     (section === 'upload' && !canUploadResources(profile)) ||
     (section === 'teaching' && !isApprovedLecturer(profile)) ||
+    (section === 'studio' && !isApprovedLecturer(profile)) ||
     (section === 'admin' && profile.role !== 'admin')
       ? 'dashboard'
       : section;
@@ -489,7 +512,10 @@ export default function App() {
     <>
       <AppShell
         activeSection={effectiveSection}
-        onSelectSection={setSection}
+        onSelectSection={(nextSection) => {
+          setCourseRoute(null);
+          setSection(nextSection);
+        }}
         profile={profile}
         onSignOut={handleSignOut}
         onOpenUpgrade={handleOpenUpgrade}
@@ -498,14 +524,18 @@ export default function App() {
         subscriptionBanner={subscriptionBanner}
         onDismissBanner={() => setSubscriptionBanner(null)}
       >
-        {effectiveSection === 'dashboard' && (
+        {courseRoute ? (
+          <CoursePlayerView slug={courseRoute} profile={profile} />
+        ) : effectiveSection === 'studio' && isApprovedLecturer(profile) ? (
+          <LecturerCourseStudio profile={profile} />
+        ) : effectiveSection === 'dashboard' && (
           <DashboardView profile={profile} onNavigate={setSection} />
         )}
         {effectiveSection === 'social' && <SocialHubView profile={profile} />}
         {effectiveSection === 'kuzipa' && <KuzipaView profile={profile} />}
         {effectiveSection === 'files' && <FileHubView profile={profile} />}
         {effectiveSection === 'videos' && <VideoHubView profile={profile} />}
-        {effectiveSection === 'courses' && <ShortCoursesView profile={profile} />}
+        {!courseRoute && effectiveSection === 'courses' && <ShortCoursesView profile={profile} />}
         {effectiveSection === 'exams' && (
           <ExamFolderView profile={profile} initialTab="quizlets" />
         )}

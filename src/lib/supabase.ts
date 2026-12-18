@@ -2330,7 +2330,7 @@ export async function updateProfilePhoneNumber(
 
 // Phase 3A Short Courses
 const SHORT_COURSE_SELECT =
-  'id, title, summary, category, instructor_type, instructor_display_name, lecturer_id, price_zmw, modules_json, created_at';
+  'id, title, slug, institution_code, summary, category, instructor_type, instructor_display_name, lecturer_id, price_zmw, modules_json, created_at';
 
 const SHORT_ENROLLMENT_SELECT =
   'id, user_id, course_id, amount_paid_zmw, completed_modules, completed_at, enrolled_at';
@@ -2420,8 +2420,11 @@ export async function createLecturerShortCourse(params: {
     .from('short_courses')
     .insert({
       title: params.title.trim(),
+      slug: params.title.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
       summary: params.summary.trim(),
       category: params.category.trim(),
+      institution_code: 'GEN',
+      preview_slide_limit: 2,
       instructor_type: params.instructorType,
       instructor_display_name: params.instructorDisplayName.trim(),
       lecturer_id: params.lecturerId,
@@ -3582,6 +3585,17 @@ export async function fetchLecturerPayoutClaims(): Promise<Array<Record<string, 
   } catch {
     return [];
   }
+}
+
+export async function fetchLecturerCourseCredits(): Promise<number> {
+  const token = await getSupabaseAccessToken();
+  if (!token) throw new Error('Authentication required.');
+  const res = await fetch('/api/lecturer/course-credit', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = (await res.json().catch(() => ({}))) as { lecturer_credit_zmw?: number; error?: string };
+  if (!res.ok) throw new Error(data.error || 'Unable to load short-course credits.');
+  return Number(data.lecturer_credit_zmw) || 0;
 }
 
 export async function submitLecturerPayoutClaim(params: {
