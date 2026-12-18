@@ -4,9 +4,12 @@ import { dispatchWhatsAppReminder } from '../lib/whatsappReminders.ts';
 
 export async function handleRunDueCampaigns(req: Request, res: Response): Promise<void> {
   const cronSecret = req.headers['x-cron-secret'];
-  const expectedCron = process.env.CRON_SECRET || 'myscholar_cron_secret';
+  const expectedCron = process.env.CRON_SECRET?.trim();
   const authHeader = req.headers.authorization;
-  const isAuthorized = cronSecret === expectedCron || Boolean(authHeader && authHeader.startsWith('Bearer '));
+  const bearerSecret = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+  const isAuthorized = Boolean(
+    expectedCron && (cronSecret === expectedCron || bearerSecret === expectedCron)
+  );
 
   if (!isAuthorized) {
     res.status(401).json({ error: 'Unauthorized campaign cron dispatch request.' });
