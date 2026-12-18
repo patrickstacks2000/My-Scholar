@@ -9,7 +9,9 @@ import {
   EyeOff,
   GraduationCap,
   Loader2,
+  LockKeyhole,
   Mail,
+  UserRound,
 } from 'lucide-react';
 import {
   fetchInstitutionsAndPrograms,
@@ -40,6 +42,10 @@ interface AuthViewProps {
 }
 
 const LIBRARY_IMAGE = '/src/assets/images/auth_library_campus_1795530514870.jpg';
+
+function isSignInMode(mode: string): boolean {
+  return mode === 'signin';
+}
 
 export function AuthView({
   onAuthenticated,
@@ -101,11 +107,164 @@ export function AuthView({
     };
   }, []);
 
-  const handleModeSwitch = (nextMode: 'signin' | 'signup' | 'forgot') => {
+    if (isSignInMode(mode)) {
+      return (
+        <main className="relative flex min-h-[100svh] flex-col overflow-hidden bg-sky-100">
+          {!imageFailed ? (
+            <img
+              src={LIBRARY_IMAGE}
+              alt=""
+              aria-hidden="true"
+              onError={() => setImageFailed(true)}
+              className="absolute inset-0 h-full w-full object-cover object-center"
+            />
+          ) : (
+            <div className="absolute inset-0 bg-gradient-to-b from-sky-100 via-cyan-100 to-teal-900" />
+          )}
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 bg-gradient-to-b from-sky-100/85 via-sky-100/10 to-cyan-950/90"
+          />
+          <div aria-hidden="true" className="absolute inset-0 overflow-hidden">
+            <span className="absolute -right-10 top-[20%] h-24 w-24 rotate-12 border-l-[32px] border-b-[32px] border-yellow-400" />
+            <span className="absolute left-[8%] top-[35%] h-16 w-16 rounded-tr-full bg-yellow-400" />
+            <span className="absolute right-[8%] top-[48%] h-7 w-7 rotate-45 bg-[#11164f]" />
+            <span className="absolute bottom-[13%] right-[8%] h-24 w-20 skew-y-[-24deg] bg-emerald-400/90" />
+            <span className="absolute bottom-[8%] left-[5%] h-10 w-10 rounded-tl-full border-l-[12px] border-t-[12px] border-emerald-400" />
+          </div>
+
+          <div className="relative z-10 mx-auto flex w-full max-w-3xl flex-1 flex-col items-center px-6 pb-5 pt-[8vh] sm:px-10 sm:pt-[7vh]">
+            <div className="mb-auto flex flex-col items-center text-center">
+              <div className="scale-[1.65] sm:scale-[1.9]">
+                <BrandLogo size="lg" showText={false} />
+              </div>
+              <span className="mt-7 text-lg font-black tracking-tight text-slate-950 sm:text-xl">
+                MY SCHOLAR
+              </span>
+            </div>
+
+            <section className="mb-auto mt-8 w-full max-w-lg rounded-2xl border border-white/60 bg-cyan-950/20 p-5 shadow-[0_24px_70px_rgba(2,44,55,0.22)] backdrop-blur-md sm:p-8">
+              <h1 className="sr-only">Sign in to My Scholar</h1>
+              {errorMessage && (
+                <div
+                  role="alert"
+                  className="mb-4 flex items-start gap-2 rounded-xl border border-red-200/80 bg-red-50/95 px-3 py-2.5 text-sm text-red-800"
+                >
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+                  <span>{errorMessage}</span>
+                </div>
+              )}
+              {noticeMessage && (
+                <div
+                  role="status"
+                  className="mb-4 flex items-start gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/95 px-3 py-2.5 text-sm text-emerald-900"
+                >
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+                  <span>{noticeMessage}</span>
+                </div>
+              )}
+              <form onSubmit={handleSubmit} noValidate className="space-y-3.5">
+                <label className="relative block">
+                  <span className="sr-only">Username or email address</span>
+                  <UserRound
+                    className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-white"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="auth-identifier"
+                    name="identifier"
+                    type="text"
+                    autoComplete="username"
+                    value={identifier}
+                    onChange={(event) => setIdentifier(event.target.value)}
+                    placeholder="Enter Username"
+                    className="h-[58px] w-full rounded-xl border border-white/75 bg-white/20 pl-12 pr-4 text-base text-white shadow-inner outline-none backdrop-blur-sm placeholder:text-white/90 focus:border-white focus:ring-2 focus:ring-white/40 sm:h-[68px] sm:text-lg"
+                  />
+                </label>
+
+                <label className="relative block">
+                  <span className="sr-only">Password</span>
+                  <LockKeyhole
+                    className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-white"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="auth-password"
+                    name="password"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    placeholder="Enter Password"
+                    className="h-[58px] w-full rounded-xl border border-white/75 bg-white/20 pl-12 pr-12 text-base text-white shadow-inner outline-none backdrop-blur-sm placeholder:text-white/90 focus:border-white focus:ring-2 focus:ring-white/40 sm:h-[68px] sm:text-lg"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((visible) => !visible)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 rounded-md p-2 text-white/90 hover:bg-white/15"
+                  >
+                    {showPassword ? <EyeOff className="h-5 w-5" /> : <Eye className="h-5 w-5" />}
+                  </button>
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="mt-1 inline-flex h-[58px] w-full items-center justify-center gap-2 rounded-full bg-blue-500 px-5 text-lg font-bold tracking-wide text-white shadow-[0_10px_20px_rgba(0,40,90,0.25)] transition hover:bg-blue-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-cyan-900 disabled:cursor-wait disabled:opacity-70 sm:h-[68px]"
+                >
+                  {submitting ? (
+                    <>
+                      <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+                      <span>LOGGING IN…</span>
+                    </>
+                  ) : (
+                    'LOG IN'
+                  )}
+                </button>
+              </form>
+
+              <div className="mt-4 flex flex-col items-center gap-2 text-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRecoveryIdentifier(identifier.trim());
+                    handleModeSwitch('forgot');
+                  }}
+                  className="text-sm font-medium text-white underline-offset-4 hover:underline sm:text-base"
+                >
+                  Forgot Password?
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleModeSwitch('signup')}
+                  className="text-sm font-medium text-white underline underline-offset-4 hover:text-sky-100 sm:text-base"
+                >
+                  Create Account
+                </button>
+                {onOpenAdminPortal && (
+                  <button
+                    type="button"
+                    onClick={onOpenAdminPortal}
+                    className="text-xs text-white/80 underline-offset-4 hover:underline"
+                  >
+                    Admin Portal
+                  </button>
+                )}
+              </div>
+            </section>
+
+            <div className="relative z-10 mt-6 text-center text-xs text-white/75">v1.0</div>
+          </div>
+        </main>
+      );
+    }
+
+  function handleModeSwitch(nextMode: 'signin' | 'signup' | 'forgot') {
     setMode(nextMode);
     setErrorMessage(null);
     setNoticeMessage(null);
-  };
+  }
 
   const handleInstitutionTextChange = (rawText: string) => {
     const cleanLower = rawText.trim().toLowerCase();
@@ -129,7 +288,7 @@ export function AuthView({
     setInstitutionId(matched?.id ?? '');
   };
 
-  const handleSubmit = async (event: React.FormEvent) => {
+  async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     setErrorMessage(null);
     setNoticeMessage(null);
@@ -242,7 +401,7 @@ export function AuthView({
     } finally {
       setSubmitting(false);
     }
-  };
+  }
 
   return (
     <div className="min-h-screen bg-[#F8F9FB] lg:grid lg:grid-cols-12">

@@ -37,7 +37,7 @@ import {
   leaveStudyGroup,
   reportFlaggedSocialPost,
   uploadSocialHubFile,
-  fetchDmThreads,
+  supabase,
 } from '../lib/supabase';
 import type { Profile } from '../utils/academic';
 import {
@@ -50,7 +50,8 @@ import {
   type StudyGroup,
 } from '../utils/social';
 import { getSafeExternalHttpUrl } from '../utils/tuition';
-import { DirectInboxView } from './DirectInboxView';
+import { InitialsAvatar } from './InitialsAvatar';
+import { SocialHubInbox } from './SocialHubInbox';
 
 interface SocialHubViewProps {
   profile: Profile;
@@ -58,6 +59,11 @@ interface SocialHubViewProps {
 
 type SocialSubTab = 'feed' | 'groups' | 'directory' | 'inbox';
 type PostTypeFilter = 'all' | PostType;
+
+async function getSocialHubAccessToken(): Promise<string | null> {
+  const { data: { session } } = await supabase.auth.getSession();
+  return session?.access_token ?? null;
+}
 
 export function SocialHubView({ profile }: SocialHubViewProps) {
   const [subTab, setSubTab] = useState<SocialSubTab>('feed');
@@ -112,17 +118,14 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
     setLoading(true);
     setErrorMessage(null);
     try {
-      const [postRows, groupRows, lectDirectory, dmThreads] = await Promise.all([
+      const [postRows, groupRows, lectDirectory] = await Promise.all([
         fetchSocialPosts().catch(() => []),
         fetchStudyGroups(profile.id).catch(() => []),
         fetchLecturerDirectoryData().catch(() => ({ lecturers: [], courses: [] })),
-        fetchDmThreads().catch(() => []),
       ]);
       setPosts(postRows);
       setStudyGroups(groupRows);
       setPeers(lectDirectory.lecturers.filter((l) => l.id !== profile.id));
-      const totalUnread = dmThreads.reduce((sum, t) => sum + (t.unread_count || 0), 0);
-      setDmUnreadCount(totalUnread);
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load Social Hub data.'
@@ -575,47 +578,54 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                     className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-xs"
                   >
                     <div className="flex items-start justify-between gap-4">
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="font-display text-base font-semibold text-slate-900">
-                            {authorName}
-                          </h3>
-                          <span className="font-mono text-xs text-slate-500">
-                            @{author?.username ?? 'scholar'}
-                          </span>
-                          {isLecturerAuthor ? (
-                            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs font-medium text-emerald-800">
-                              <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                              <span>Verified Lecturer</span>
+                      <div className="flex min-w-0 items-start gap-3">
+                        <InitialsAvatar
+                          name={authorName}
+                          id={author?.id || post.user_id}
+                          size="lg"
+                        />
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="font-display text-base font-semibold text-slate-900">
+                              {authorName}
+                            </h3>
+                            <span className="font-mono text-xs text-slate-500">
+                              @{author?.username ?? 'scholar'}
                             </span>
-                          ) : (
-                            <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200 px-2 py-0.5 text-xs font-medium text-slate-700">
-                              Student
-                            </span>
-                          )}
-                          {post.course_code && (
-                            <span className="font-mono text-xs font-semibold text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-2 py-0.5">
-                              {post.course_code}
-                            </span>
-                          )}
-                          {post.user_id !== profile.id && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setTargetPeerIdForDm(post.user_id);
-                                setSubTab('inbox');
-                              }}
-                              title={`Send direct message to @${author?.username ?? 'scholar'}`}
-                              className="inline-flex items-center gap-1 rounded bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700 hover:bg-blue-100 transition-colors"
-                            >
-                              <MessageSquare className="h-3 w-3" />
-                              <span>Message</span>
-                            </button>
-                          )}
+                            {isLecturerAuthor ? (
+                              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs font-medium text-emerald-800">
+                                <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                                <span>Verified Lecturer</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200 px-2 py-0.5 text-xs font-medium text-slate-700">
+                                Student
+                              </span>
+                            )}
+                            {post.course_code && (
+                              <span className="font-mono text-xs font-semibold text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-2 py-0.5">
+                                {post.course_code}
+                              </span>
+                            )}
+                            {post.user_id !== profile.id && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTargetPeerIdForDm(post.user_id);
+                                  setSubTab('inbox');
+                                }}
+                                title={`Send direct message to @${author?.username ?? 'scholar'}`}
+                                className="inline-flex items-center gap-1 rounded bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700 hover:bg-blue-100 transition-colors"
+                              >
+                                <MessageSquare className="h-3 w-3" />
+                                <span>Message</span>
+                              </button>
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-500 tabular-nums">
+                            {post.created_at ? new Date(post.created_at).toLocaleString() : 'Recently'}
+                          </p>
                         </div>
-                        <p className="text-xs text-slate-500 tabular-nums">
-                          {post.created_at ? new Date(post.created_at).toLocaleString() : 'Recently'}
-                        </p>
                       </div>
 
                       <span className="text-xs font-medium uppercase tracking-wider text-slate-400 bg-slate-50 border border-slate-200 rounded-md px-2 py-1">
@@ -772,14 +782,21 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                               const isCommentAuthor = c.user_id === profile.id;
                               return (
                                 <div key={c.id} className="bg-white border border-slate-200 rounded-lg p-3 space-y-1">
-                                  <div className="flex items-center justify-between text-xs">
-                                    <div className="flex items-center gap-2">
-                                      <span className="font-semibold text-slate-900">
-                                        {c.author?.full_name || c.author?.username || 'Scholar'}
-                                      </span>
-                                      <span className="text-[11px] text-slate-400">
-                                        {c.author?.role === 'lecturer' ? '· Faculty' : ''}
-                                      </span>
+                                  <div className="flex items-start justify-between gap-2 text-xs">
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      <InitialsAvatar
+                                        name={c.author?.full_name || c.author?.username || 'Scholar'}
+                                        id={c.author?.id || c.user_id}
+                                        size="sm"
+                                      />
+                                      <div className="min-w-0">
+                                        <span className="font-semibold text-slate-900">
+                                          {c.author?.full_name || c.author?.username || 'Scholar'}
+                                        </span>
+                                        {c.author?.role === 'lecturer' && (
+                                          <span className="ml-1 text-[11px] text-slate-400">· Faculty</span>
+                                        )}
+                                      </div>
                                     </div>
                                     <div className="flex items-center gap-3">
                                       <span className="text-slate-400 tabular-nums">
@@ -1044,12 +1061,11 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
 
       {/* Sub-Tab 4: Direct Inbox */}
       {subTab === 'inbox' && (
-        <DirectInboxView
-          currentUser={profile}
-          onNavigateToDirectory={() => setSubTab('directory')}
-          targetPeerId={targetPeerIdForDm}
-          onClearTargetPeer={() => setTargetPeerIdForDm(null)}
-          onUnreadCountChange={(count) => setDmUnreadCount(count)}
+        <SocialHubInbox
+          currentUserId={profile.id}
+          getAccessToken={getSocialHubAccessToken}
+          initialRecipientId={targetPeerIdForDm ?? undefined}
+          onUnreadChange={setDmUnreadCount}
         />
       )}
 

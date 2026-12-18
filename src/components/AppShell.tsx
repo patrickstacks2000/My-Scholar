@@ -31,6 +31,7 @@ import {
 } from '../utils/subscription';
 import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
 import { BrandLogo } from './BrandLogo';
+import { InitialsAvatar } from './InitialsAvatar';
 import { LegalFooterBar } from './LegalFooterBar';
 
 export type WorkspaceSection =
@@ -180,13 +181,20 @@ export function AppShell({
         </nav>
 
         <div className="p-4 border-t border-slate-200 space-y-2">
-          <div className="mb-2 px-2">
-            <p className="text-sm font-medium text-slate-900 truncate">
-              {profile.full_name || profile.username}
-            </p>
-            <p className="mt-0.5 text-xs text-slate-500 truncate">
-              {roleLabel} · {subState.detailLabel}
-            </p>
+          <div className="mb-3 flex items-center gap-3 px-2">
+            <InitialsAvatar
+              name={profile.full_name || profile.username}
+              id={profile.id}
+              size="md"
+            />
+            <div className="min-w-0">
+              <p className="truncate text-sm font-medium text-slate-900">
+                {profile.full_name || profile.username}
+              </p>
+              <p className="mt-0.5 truncate text-xs text-slate-500">
+                {roleLabel} · {subState.detailLabel}
+              </p>
+            </div>
           </div>
           <button
             type="button"
@@ -241,7 +249,20 @@ export function AppShell({
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-slate-200 space-y-2">
+            <div className="space-y-3 border-t border-slate-200 p-4">
+              <div className="flex items-center gap-3 px-2">
+                <InitialsAvatar
+                  name={profile.full_name || profile.username}
+                  id={profile.id}
+                  size="md"
+                />
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-medium text-slate-900">
+                    {profile.full_name || profile.username}
+                  </p>
+                  <p className="truncate text-xs text-slate-500">{roleLabel}</p>
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={onSignOut}

@@ -65,6 +65,7 @@ import { dispatchWhatsAppReminder } from './server/lib/whatsappReminders.ts';
 import { supabaseAdmin } from './server/lib/supabaseAdmin.ts';
 import campaignsRunDueRouter from './server/routes/campaigns-run-due.ts';
 import directMessagesRouter from './server/routes/direct-messages.ts';
+import socialDmRouter from './server/routes/social-dm.ts';
 
 const SERVER_FILE_HUB_CACHE_TTL_MS = 5 * 60 * 1000;
 const fileHubSearchServerCache = new Map<
@@ -524,6 +525,10 @@ async function startServer() {
   );
   app.use(campaignsRunDueRouter);
   app.use(directMessagesRouter);
+  app.use(socialDmRouter);
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.status(200).json({ ok: true });
+  });
 
   app.post('/api/admin/login', (req: Request, res: Response) => {
     const body = (req.body ?? {}) as { username?: string; password?: string };
@@ -3684,10 +3689,6 @@ async function startServer() {
         error: 'Unable to complete account deletion right now.',
       });
     }
-  });
-
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, status: 'ok', timestamp: new Date().toISOString() });
   });
 
   const server = http.createServer(app);
