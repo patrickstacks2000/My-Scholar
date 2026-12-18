@@ -451,6 +451,8 @@ export function buildDoabWebSearchUrl(query: string): string {
   return `https://directory.doabooks.org/discover?query=${encodeURIComponent(clean)}`;
 }
 
+export type ExternalLinkStatus = 'verified' | 'unverified' | 'dead';
+
 export interface OpenAlexPaper {
   id: string;
   title: string;
@@ -462,6 +464,8 @@ export interface OpenAlexPaper {
   citedByCount: number;
   abstractSnippet: string | null;
   originScope: 'international';
+  sourceProvider?: 'openalex' | 'semantic_scholar';
+  linkStatus?: ExternalLinkStatus;
 }
 
 export function reconstructOpenAlexAbstract(
@@ -565,6 +569,43 @@ export function sanitizeSearchKeywords(raw: string, maxWords = 6): string {
 }
 
 export const HUB_EXTERNAL_FETCH_TIMEOUT_MS = 7_000;
+export const FILE_HUB_CACHE_TTL_MS = 5 * 60_000;
+
+interface TimedCacheEntry<T> {
+  expiresAt: number;
+  value: T;
+}
+
+const openAlexCache = new Map<string, TimedCacheEntry<{ papers: OpenAlexPaper[]; errorNotice: string | null }>>();
+const openLibraryCache = new Map<string, TimedCacheEntry<{ books: OpenLibraryBook[]; errorNotice: string | null }>>();
+const fileHubLiveCache = new Map<
+  string,
+  TimedCacheEntry<{ keywords: string; books: OpenLibraryBook[]; papers: OpenAlexPaper[] }>
+>();
+
+function readTimedCache<T>(map: Map<string, TimedCacheEntry<T>>, key: string): T | null {
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    map.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function writeTimedCache<T>(map: Map<string, TimedCacheEntry<T>>, key: string, value: T): void {
+  if (map.size > 60) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, { expiresAt: Date.now() + FILE_HUB_CACHE_TTL_MS, value });
+}
+
+export function clearFileHubSearchCaches(): void {
+  openAlexCache.clear();
+  openLibraryCache.clear();
+  fileHubLiveCache.clear();
+}
 
 export function buildOpenAlexSearchUrl(params: {
   query: string;
@@ -677,6 +718,7 @@ export function normalizeOpenAlexWorks(payload: unknown): OpenAlexPaper[] {
         work.abstract_inverted_index as Record<string, number[]> | null | undefined
       ),
       originScope: 'international',
+      sourceProvider: 'openalex',
     });
   }
 
@@ -691,6 +733,11 @@ export async function fetchOpenAlexPapers(params: {
   signal?: AbortSignal;
 }): Promise<{ papers: OpenAlexPaper[]; errorNotice: string | null }> {
   const url = buildOpenAlexSearchUrl(params);
+  const cached = readTimedCache(openAlexCache, url);
+  if (cached) {
+    return cached;
+  }
+
   const timed = createTimedSignal(HUB_EXTERNAL_FETCH_TIMEOUT_MS, params.signal);
   try {
     const response = await fetch(url, {
@@ -716,10 +763,12 @@ export async function fetchOpenAlexPapers(params: {
     }
 
     const payload = (await response.json()) as unknown;
-    return {
+    const result = {
       papers: normalizeOpenAlexWorks(payload),
       errorNotice: null,
     };
+    writeTimedCache(openAlexCache, url, result);
+    return result;
   } catch (err) {
     if (params.signal?.aborted) {
       return { papers: [], errorNotice: null };
@@ -750,6 +799,91 @@ export interface OpenLibraryBook {
   readOnlineUrl: string | null;
   subjectSnippet: string | null;
   originScope: 'international';
+  linkStatus?: ExternalLinkStatus;
+}
+
+export function buildSemanticScholarSearchUrl(query: string, limit = 8): string {
+  const clean = sanitizeSearchKeywords(query, 8) || 'university lecture notes';
+  const url = new URL('https://api.semanticscholar.org/graph/v1/paper/search');
+  url.searchParams.set('query', clean);
+  url.searchParams.set('limit', String(limit));
+  url.searchParams.set(
+    'fields',
+    'paperId,title,year,authors,venue,url,openAccessPdf,citationCount,abstract'
+  );
+  return url.toString();
+}
+
+export function normalizeSemanticScholarPapers(payload: unknown): OpenAlexPaper[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const data = (payload as { data?: unknown }).data;
+  if (!Array.isArray(data)) return [];
+
+  const papers: OpenAlexPaper[] = [];
+  for (const raw of data) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Record<string, unknown>;
+    const title = typeof item.title === 'string' ? item.title.trim() : '';
+    if (!title) continue;
+
+    const oaPdf =
+      item.openAccessPdf && typeof item.openAccessPdf === 'object'
+        ? (item.openAccessPdf as { url?: unknown }).url
+        : null;
+    const pdfUrl = isSafeHttpUrlString(oaPdf) ? oaPdf : null;
+
+    const paperId = typeof item.paperId === 'string' ? item.paperId.trim() : '';
+    const fallbackUrl = paperId
+      ? `https://www.semanticscholar.org/paper/${encodeURIComponent(paperId)}`
+      : '';
+    const landingUrl = isSafeHttpUrlString(item.url)
+      ? item.url
+      : isSafeHttpUrlString(pdfUrl)
+        ? pdfUrl
+        : fallbackUrl;
+    if (!landingUrl || !isSafeHttpUrlString(landingUrl)) continue;
+
+    const rawAuthors = Array.isArray(item.authors) ? item.authors : [];
+    const authorNames = rawAuthors
+      .map((a) =>
+        a && typeof a === 'object' && typeof (a as { name?: unknown }).name === 'string'
+          ? (a as { name: string }).name.trim()
+          : ''
+      )
+      .filter(Boolean);
+    const authorsLabel =
+      authorNames.length === 0
+        ? 'Semantic Scholar Author'
+        : authorNames.length <= 2
+          ? authorNames.join(', ')
+          : `${authorNames[0]}, ${authorNames[1]} et al.`;
+
+    const pubYear = Number(item.year);
+    const citationCount = Number(item.citationCount ?? 0);
+    const abstractText =
+      typeof item.abstract === 'string' && item.abstract.trim()
+        ? item.abstract.trim().length > 260
+          ? `${item.abstract.trim().slice(0, 260).trimEnd()}…`
+          : item.abstract.trim()
+        : null;
+    const venue =
+      typeof item.venue === 'string' && item.venue.trim() ? item.venue.trim() : null;
+
+    papers.push({
+      id: paperId ? `s2:${paperId}` : `s2-${papers.length + 1}`,
+      title,
+      publicationYear: Number.isInteger(pubYear) && pubYear > 1900 ? pubYear : null,
+      authorsLabel,
+      venue,
+      pdfUrl,
+      landingUrl,
+      citedByCount: Number.isFinite(citationCount) && citationCount >= 0 ? citationCount : 0,
+      abstractSnippet: abstractText,
+      originScope: 'international',
+      sourceProvider: 'semantic_scholar',
+    });
+  }
+  return papers;
 }
 
 export function buildOpenLibrarySearchUrl(query: string, limit = 12): string {
@@ -839,6 +973,12 @@ export async function fetchOpenLibraryBooks(params: {
   signal?: AbortSignal;
 }): Promise<{ books: OpenLibraryBook[]; errorNotice: string | null }> {
   const cleanQ = params.query.trim() || 'university textbook';
+  const cacheKey = cleanQ.toLowerCase();
+  const cached = readTimedCache(openLibraryCache, cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const timed = createTimedSignal(HUB_EXTERNAL_FETCH_TIMEOUT_MS, params.signal);
   try {
     const proxyUrl = `/api/open-library?q=${encodeURIComponent(cleanQ)}`;
@@ -863,10 +1003,12 @@ export async function fetchOpenLibraryBooks(params: {
     const books = Array.isArray(payload.books)
       ? payload.books
       : normalizeOpenLibraryBooks(payload);
-    return {
+    const result = {
       books: books.slice(0, 12),
       errorNotice: null,
     };
+    writeTimedCache(openLibraryCache, cacheKey, result);
+    return result;
   } catch (err) {
     if (params.signal?.aborted) {
       return { books: [], errorNotice: null };
@@ -903,6 +1045,12 @@ export async function searchFileHubLive(params: {
     [params.query.trim(), (params.courseCode ?? '').trim()].filter(Boolean).join(' ')
   );
   const queryToSend = rawCombined || 'university study';
+  const cacheKey = `${queryToSend.toLowerCase()}|${(params.courseCode ?? '').trim().toLowerCase()}|${(params.academicYear ?? '').trim()}`;
+  const cached = readTimedCache(fileHubLiveCache, cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const timed = createTimedSignal(8_000, params.signal);
 
   try {
@@ -936,20 +1084,32 @@ export async function searchFileHubLive(params: {
 
     const books = Array.isArray(payload.books)
       ? (payload.books as OpenLibraryBook[]).filter(
-          (b) => b && typeof b.title === 'string' && isSafeHttpUrlString(b.bookUrl)
+          (b) =>
+            b &&
+            typeof b.title === 'string' &&
+            isSafeHttpUrlString(b.bookUrl) &&
+            b.linkStatus !== 'dead'
         )
       : [];
     const papers = Array.isArray(payload.papers)
       ? (payload.papers as OpenAlexPaper[]).filter(
-          (p) => p && typeof p.title === 'string' && isSafeHttpUrlString(p.landingUrl)
+          (p) =>
+            p &&
+            typeof p.title === 'string' &&
+            isSafeHttpUrlString(p.landingUrl) &&
+            p.linkStatus !== 'dead'
         )
       : [];
 
-    return {
+    const result = {
       keywords: typeof payload.keywords === 'string' && payload.keywords.trim() ? payload.keywords.trim() : queryToSend,
       books: books.slice(0, 12),
       papers: papers.slice(0, 12),
     };
+    if (books.length > 0 || papers.length > 0) {
+      writeTimedCache(fileHubLiveCache, cacheKey, result);
+    }
+    return result;
   } catch {
     return { keywords: queryToSend, books: [], papers: [] };
   } finally {

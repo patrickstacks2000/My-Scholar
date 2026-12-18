@@ -29,6 +29,9 @@ import {
   computeSubscriptionState,
   type SubscriptionPlanId,
 } from '../utils/subscription';
+import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
+import { BrandLogo } from './BrandLogo';
+import { LegalFooterBar } from './LegalFooterBar';
 
 export type WorkspaceSection =
   | 'dashboard'
@@ -53,6 +56,7 @@ interface AppShellProps {
   onSignOut: () => void;
   onOpenUpgrade: (preferredPlan?: SubscriptionPlanId) => void;
   onOpenAdminPortal?: () => void;
+  onOpenLegal?: (docId: LegalDocId) => void;
   subscriptionBanner?: string | null;
   onDismissBanner?: () => void;
   children: React.ReactNode;
@@ -82,6 +86,7 @@ export function AppShell({
   onSignOut,
   onOpenUpgrade,
   onOpenAdminPortal,
+  onOpenLegal,
   subscriptionBanner,
   onDismissBanner,
   children,
@@ -91,6 +96,13 @@ export function AppShell({
   const allowUpload = canUploadResources(profile);
   const showTeachingTab = isApprovedLecturer(profile);
   const isAdmin = profile.role === 'admin';
+  const openLegal = (docId: LegalDocId) => {
+    if (onOpenLegal) {
+      onOpenLegal(docId);
+    } else {
+      dispatchOpenLegalDocument(docId);
+    }
+  };
 
   const navItems: Array<{
     id: WorkspaceSection;
@@ -140,10 +152,8 @@ export function AppShell({
     <div className="min-h-screen bg-[#F8F9FB] flex">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200">
-        <div className="px-6 py-5 border-b border-slate-200">
-          <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
-            MyScholar
-          </span>
+        <div className="px-5 py-4 border-b border-slate-200">
+          <BrandLogo size="sm" />
         </div>
 
         <nav aria-label="Primary navigation" className="flex-1 px-3 py-5 space-y-1 overflow-y-auto">
@@ -199,9 +209,7 @@ export function AppShell({
           />
           <aside className="relative z-10 flex h-full w-72 max-w-[85vw] flex-col bg-white border-r border-slate-200">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
-              <span className="font-display text-lg font-bold tracking-tight text-slate-900">
-                MyScholar
-              </span>
+              <BrandLogo size="sm" />
               <button
                 type="button"
                 aria-label="Close navigation menu"
@@ -287,26 +295,7 @@ export function AppShell({
                     onClick={() => onOpenUpgrade('tier_2')}
                     className="rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
                   >
-                    Upgrade
-                  </button>
-                </>
-              )}
-
-              {!subState.isTrialActive && subState.normalizedTier === 'tier_1' && (
-                <>
-                  <span
-                    data-testid="subscription-status-badge"
-                    className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 whitespace-nowrap shrink-0"
-                  >
-                    <span>Tier 1 · ZMW 25/mo</span>
-                    <span className="hidden sm:inline">&nbsp;(Course-Aligned)</span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onOpenUpgrade('tier_2')}
-                    className="rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
-                  >
-                    Upgrade to Pro
+                    Subscribe · ZMW 30/mo
                   </button>
                 </>
               )}
@@ -317,12 +306,9 @@ export function AppShell({
                   className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-900 whitespace-nowrap shrink-0"
                 >
                   {isAdmin ? (
-                    <span>Tier 2 Pro · Admin Unlimited</span>
+                    <span>Admin · Unlimited</span>
                   ) : (
-                    <>
-                      <span>Tier 2 Pro · ZMW 50/mo</span>
-                      <span className="hidden sm:inline">&nbsp;(Unlimited)</span>
-                    </>
+                    <span>Subscribed · ZMW 30/mo</span>
                   )}
                 </span>
               )}
@@ -341,7 +327,7 @@ export function AppShell({
                     onClick={() => onOpenUpgrade('tier_2')}
                     className="rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
                   >
-                    Select Plan
+                    Subscribe · ZMW 30/mo
                   </button>
                 </>
               )}
@@ -388,6 +374,8 @@ export function AppShell({
             {children}
           </div>
         </main>
+
+        <LegalFooterBar onOpenLegal={openLegal} />
       </div>
     </div>
   );

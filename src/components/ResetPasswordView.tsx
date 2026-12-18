@@ -10,17 +10,22 @@ import {
 } from 'lucide-react';
 import { updateUserPassword } from '../lib/supabase';
 import { validateNewPassword } from '../utils/academic';
+import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
+import { BrandLogo } from './BrandLogo';
+import { LegalFooterBar } from './LegalFooterBar';
 
 interface ResetPasswordViewProps {
   userEmail?: string | null;
   onComplete: () => Promise<void> | void;
   onCancelToSignIn: () => Promise<void> | void;
+  onOpenLegal?: (docId: LegalDocId) => void;
 }
 
 export function ResetPasswordView({
   userEmail,
   onComplete,
   onCancelToSignIn,
+  onOpenLegal,
 }: ResetPasswordViewProps) {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -56,13 +61,10 @@ export function ResetPasswordView({
   };
 
   return (
-    <div className="min-h-screen bg-[#F8F9FB] flex flex-col justify-center px-6 py-12">
-      <div className="mx-auto w-full max-w-md">
-        <div className="mb-6 text-center">
-          <span className="font-display text-2xl font-bold tracking-tight text-slate-900">
-            MyScholar
-          </span>
-          <p className="mt-1 text-sm text-slate-600">Account Password Recovery</p>
+    <div className="min-h-screen bg-[#F8F9FB] flex flex-col justify-between">
+      <div className="my-auto mx-auto w-full max-w-md px-6 py-10">
+        <div className="mb-6 flex justify-center">
+          <BrandLogo size="md" subtitle="Account Password Recovery" />
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8">
@@ -202,6 +204,12 @@ export function ResetPasswordView({
           )}
         </div>
       </div>
+
+      <LegalFooterBar
+        onOpenLegal={(docId) =>
+          onOpenLegal ? onOpenLegal(docId) : dispatchOpenLegalDocument(docId)
+        }
+      />
     </div>
   );
 }

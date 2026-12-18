@@ -2,6 +2,9 @@ import React, { useState } from 'react';
 import { Ban, Clock, Loader2, LogOut, RefreshCw, ShieldAlert } from 'lucide-react';
 import { fetchProfile } from '../lib/supabase';
 import type { Profile } from '../utils/academic';
+import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
+import { BrandLogo } from './BrandLogo';
+import { LegalFooterBar } from './LegalFooterBar';
 
 interface AccountStatusLockoutProps {
   profile: Profile;
@@ -9,6 +12,7 @@ interface AccountStatusLockoutProps {
   onProfileRefreshed: (updated: Profile) => void;
   onSignOut: () => void;
   onOpenAdminPortal?: () => void;
+  onOpenLegal?: (docId: LegalDocId) => void;
 }
 
 export function AccountStatusLockout({
@@ -17,6 +21,7 @@ export function AccountStatusLockout({
   onProfileRefreshed,
   onSignOut,
   onOpenAdminPortal,
+  onOpenLegal,
 }: AccountStatusLockoutProps) {
   const [checking, setChecking] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -52,9 +57,7 @@ export function AccountStatusLockout({
     <div className="min-h-screen bg-[#F8F9FB] flex flex-col">
       <header className="bg-white border-b border-slate-200 px-6 py-4">
         <div className="mx-auto max-w-4xl flex items-center justify-between gap-4">
-          <span className="font-display text-lg font-bold tracking-tight text-slate-900">
-            MyScholar
-          </span>
+          <BrandLogo size="sm" />
           <div className="flex items-center gap-2.5">
             {onOpenAdminPortal && (
               <button
@@ -173,6 +176,12 @@ export function AccountStatusLockout({
           </div>
         </div>
       </main>
+
+      <LegalFooterBar
+        onOpenLegal={(docId) =>
+          onOpenLegal ? onOpenLegal(docId) : dispatchOpenLegalDocument(docId)
+        }
+      />
     </div>
   );
 }

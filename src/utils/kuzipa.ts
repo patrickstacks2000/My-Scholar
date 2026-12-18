@@ -1,4 +1,4 @@
-import { formatCategoryLabel, type Profile, type Resource } from './academic';
+import { formatCategoryLabel, type Profile, type Resource } from './academic.ts';
 
 export type KuzipaMode = 'study_router' | 'assignment_assistant';
 
@@ -539,18 +539,16 @@ export function getTrialStatus(
       isTrial: false,
       daysRemaining: 0,
       isExpired: false,
-      label: 'Tier 2 Pro',
+      label: 'Admin · Unlimited',
     };
   }
   const tier = (profile.subscription_tier ?? '').trim().toLowerCase();
   if (tier !== 'trial') {
-    const isPro =
-      tier.includes('pro') || tier.includes('tier_2') || tier.includes('tier 2') || tier === '2';
     return {
       isTrial: false,
       daysRemaining: 0,
       isExpired: false,
-      label: isPro ? 'Tier 2 Pro' : 'Tier 1 Standard',
+      label: 'Subscribed · ZMW 30/mo',
     };
   }
 

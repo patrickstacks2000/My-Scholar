@@ -27,11 +27,15 @@ import {
   type Profile,
   type UserRole,
 } from '../utils/academic';
+import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
+import { BrandLogo } from './BrandLogo';
+import { LegalFooterBar } from './LegalFooterBar';
 
 interface AuthViewProps {
   onAuthenticated: (profile: Profile) => void;
   onAdminAuthenticated?: (token: string) => void;
   onOpenAdminPortal?: () => void;
+  onOpenLegal?: (docId: LegalDocId) => void;
   initialError?: string | null;
 }
 
@@ -41,6 +45,7 @@ export function AuthView({
   onAuthenticated,
   onAdminAuthenticated,
   onOpenAdminPortal,
+  onOpenLegal,
   initialError = null,
 }: AuthViewProps) {
   const [mode, setMode] = useState<'signin' | 'signup' | 'forgot'>('signin');
@@ -58,6 +63,8 @@ export function AuthView({
   const [isSelfEmployed, setIsSelfEmployed] = useState(false);
   const [role, setRole] = useState<UserRole>('student');
   const [institutions, setInstitutions] = useState<Institution[]>([]);
+  const [agreedToTerms, setAgreedToTerms] = useState(false);
+  const [marketingOptIn, setMarketingOptIn] = useState(false);
 
   // Forgot Password state
   const [recoveryIdentifier, setRecoveryIdentifier] = useState('');
@@ -67,6 +74,14 @@ export function AuthView({
   const [errorMessage, setErrorMessage] = useState<string | null>(initialError);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
   const [imageFailed, setImageFailed] = useState(false);
+
+  const openLegal = (docId: LegalDocId) => {
+    if (onOpenLegal) {
+      onOpenLegal(docId);
+    } else {
+      dispatchOpenLegalDocument(docId);
+    }
+  };
 
   useEffect(() => {
     setErrorMessage(initialError);
@@ -153,6 +168,12 @@ export function AuthView({
         setErrorMessage(validationError);
         return;
       }
+      if (!agreedToTerms) {
+        setErrorMessage(
+          'Please agree to the Terms & Conditions and Privacy Policy and confirm your age before creating an account.'
+        );
+        return;
+      }
 
       setSubmitting(true);
       try {
@@ -171,6 +192,7 @@ export function AuthView({
           isSelfEmployed,
           password,
           role,
+          marketingOptIn,
         });
 
         if (result.status === 'confirmation_required') {
@@ -243,9 +265,7 @@ export function AuthView({
         />
 
         <div className="relative z-10 p-10">
-          <span className="font-display text-xl font-bold tracking-tight text-white">
-            MyScholar
-          </span>
+          <BrandLogo size="md" variant="dark" />
         </div>
 
         <div className="relative z-10 p-10 max-w-xl">
@@ -274,19 +294,19 @@ export function AuthView({
       </aside>
 
       {/* Authentication Form Column */}
-      <main className="flex min-h-screen flex-col justify-center px-6 py-10 sm:px-12 lg:col-span-6 lg:px-16">
-        <div className="mx-auto w-full max-w-md">
-          <div className="mb-8 lg:hidden">
-            <span className="font-display text-2xl font-bold tracking-tight text-slate-900">
-              MyScholar
-            </span>
-            <p className="mt-1 text-sm text-slate-600">
-              University academic portal for students and lecturers
-            </p>
+      <main className="flex min-h-screen flex-col justify-between px-6 py-8 sm:px-12 lg:col-span-6 lg:px-14">
+        <div className="my-auto mx-auto w-full max-w-md py-4">
+          <div className="mb-6 lg:hidden">
+            <BrandLogo size="md" subtitle="University academic portal for students and lecturers" />
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8">
             <div className="mb-6">
+              {mode === 'signup' && (
+                <div className="mb-4 hidden lg:block">
+                  <BrandLogo size="sm" />
+                </div>
+              )}
               <h2 className="font-display text-2xl font-semibold tracking-tight text-slate-900">
                 {mode === 'signin'
                   ? 'Sign in to your account'
@@ -298,7 +318,7 @@ export function AuthView({
                 {mode === 'signin'
                   ? 'Enter your username or registered email address and password.'
                   : mode === 'signup'
-                    ? 'Register with a unique username, real email address, and your institution.'
+                    ? 'Start with a 7-day free trial, then ZMW 30/month. Register with your username, email, and institution.'
                     : 'Enter your registered email address or username to receive a recovery link.'}
               </p>
             </div>
@@ -615,6 +635,66 @@ export function AuthView({
                       </button>
                     </div>
                   </fieldset>
+                  <div className="space-y-3 pt-2 border-t border-slate-200">
+                    <label
+                      htmlFor="signup-terms-consent"
+                      className="flex items-start gap-2.5 text-xs text-slate-700 leading-relaxed cursor-pointer"
+                    >
+                      <input
+                        id="signup-terms-consent"
+                        type="checkbox"
+                        checked={agreedToTerms}
+                        onChange={(e) => setAgreedToTerms(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F] shrink-0"
+                      />
+                      <span>
+                        I agree to the{' '}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            openLegal('terms');
+                          }}
+                          className="font-semibold text-[#1E3A5F] underline underline-offset-2 hover:text-[#162C49]"
+                        >
+                          Terms &amp; Conditions
+                        </button>{' '}
+                        and{' '}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            openLegal('privacy');
+                          }}
+                          className="font-semibold text-[#1E3A5F] underline underline-offset-2 hover:text-[#162C49]"
+                        >
+                          Privacy Policy
+                        </button>
+                        , and confirm that I am at least 18 years old (or using My Scholar with
+                        parental/guardian consent).
+                      </span>
+                    </label>
+
+                    <label
+                      htmlFor="signup-marketing-optin"
+                      className="flex items-start gap-2.5 text-xs text-slate-600 leading-relaxed cursor-pointer"
+                    >
+                      <input
+                        id="signup-marketing-optin"
+                        type="checkbox"
+                        checked={marketingOptIn}
+                        onChange={(e) => setMarketingOptIn(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F] shrink-0"
+                      />
+                      <span>
+                        Send me occasional updates about new short courses, study tips, and
+                        promotions via email, SMS, or WhatsApp. (You can opt out anytime in Profile
+                        Settings.)
+                      </span>
+                    </label>
+                  </div>
                 </>
               )}
 
@@ -647,7 +727,7 @@ export function AuthView({
 
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || (mode === 'signup' && !agreedToTerms)}
                 className="mt-2 w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#162C49] disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] focus-visible:ring-offset-2 whitespace-nowrap"
               >
                 {submitting ? (
@@ -699,6 +779,10 @@ export function AuthView({
               </button>
             </div>
           )}
+        </div>
+
+        <div className="mt-8">
+          <LegalFooterBar compact onOpenLegal={openLegal} />
         </div>
       </main>
     </div>

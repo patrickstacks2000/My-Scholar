@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateSocialPostForm, validateStudyGroupForm, validateSocialAttachment } from './social';
+import {
+  validateSocialPostForm,
+  validateStudyGroupForm,
+  validateSocialAttachment,
+  orderDmParticipants,
+  validateDmMessageBody,
+  sanitizePeerDisplayName,
+} from './social';
 
 test('validateSocialPostForm enforces valid body, URL security, and lecturer promo permissions', () => {
   // Student trying lecturer promo
@@ -74,5 +81,24 @@ test('validateSocialAttachment enforces size and type limits', () => {
   const res2 = validateSocialAttachment(invalidTypeFile);
   assert.equal(res2.ok, false);
   assert.match(res2.error ?? '', /Unsupported file format/);
+});
+
+test('orderDmParticipants, validateDmMessageBody, and sanitizePeerDisplayName work correctly', () => {
+  const [a, b] = orderDmParticipants('user-z', 'user-a');
+  assert.equal(a, 'user-a');
+  assert.equal(b, 'user-z');
+
+  const [c, d] = orderDmParticipants('user-1', 'user-2');
+  assert.equal(c, 'user-1');
+  assert.equal(d, 'user-2');
+
+  assert.equal(validateDmMessageBody('').valid, false);
+  assert.equal(validateDmMessageBody('   ').valid, false);
+  assert.equal(validateDmMessageBody('Hello, can we review EC201 questions?').valid, true);
+  assert.equal(validateDmMessageBody('a'.repeat(2001)).valid, false);
+
+  assert.equal(sanitizePeerDisplayName({ full_name: 'John Banda', username: 'jbanda' }), 'John Banda');
+  assert.equal(sanitizePeerDisplayName({ full_name: null, username: 'mwila' }), 'mwila');
+  assert.equal(sanitizePeerDisplayName(undefined), 'Scholar');
 });
 

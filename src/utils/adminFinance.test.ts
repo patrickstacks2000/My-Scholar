@@ -186,17 +186,17 @@ test('buildAdminFinanceReport aggregates streams, avoids double-counting, and tr
 
   // 1 tuition + 1 kuzipa short course + 1 fallback lecturer short course + 2 active subscriptions
   assert.equal(rows.length, 5);
-  assert.equal(summary.totalGrossVolumeZmw, 415); // 200 + 40 + 100 + 50 + 25
+  assert.equal(summary.totalGrossVolumeZmw, 400); // 200 + 40 + 100 + 30 + 30
   assert.equal(summary.totalCommissionsEarnedZmw, 90); // 60 (tuition) + 30 (lecturer course)
-  assert.equal(summary.totalAppNetRevenueZmw, 205); // 60 + 40 + 30 + 50 + 25
+  assert.equal(summary.totalAppNetRevenueZmw, 190); // 60 + 40 + 30 + 30 + 30
   assert.equal(summary.totalCreatorPayoutsZmw, 196); // 126 + 70
 
   assert.equal(summary.tuitionSessions.count, 1);
   assert.equal(summary.kuzipaShortCourses.appEarningsZmw, 40);
   assert.equal(summary.lecturerShortCourses.commissionZmw, 30);
-  assert.equal(summary.subscriptions.tier1Count, 1);
-  assert.equal(summary.subscriptions.tier2Count, 1);
-  assert.equal(summary.subscriptions.appEarningsZmw, 75);
+  assert.equal(summary.subscriptions.count, 2);
+  assert.equal(summary.subscriptions.tier2Count, 2);
+  assert.equal(summary.subscriptions.appEarningsZmw, 60);
 
   const tuitionRow = rows.find((r) => r.stream === 'tuition_session');
   assert.ok(tuitionRow);

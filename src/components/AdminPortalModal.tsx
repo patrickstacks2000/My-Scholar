@@ -86,7 +86,7 @@ export function AdminPortalModal({
 
         <div className="p-6 space-y-4">
           <p className="text-sm text-slate-600">
-            Sign in with your administrator credentials to unlock full Tier 2 Pro platform access and the Admin Portal workspace.
+            Sign in with your administrator credentials to unlock full platform access and the Admin Portal workspace.
           </p>
 
           {errorMessage && (

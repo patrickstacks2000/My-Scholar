@@ -718,31 +718,47 @@ export function FileHubView({ profile }: FileHubViewProps) {
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
-            {openLibraryBooks.map((book) => (
-              <div
-                key={book.id}
-                className="p-4 sm:px-6 sm:py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70 transition-colors"
-              >
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <h3 className="text-sm font-medium text-slate-900 leading-snug break-words">
-                    {book.title}
-                  </h3>
-                  <p className="text-xs text-slate-500 truncate">
-                    {book.authorsLabel}
-                    {book.publicationYear ? ` · ${book.publicationYear}` : ''}
-                  </p>
-                </div>
-                <a
-                  href={book.bookUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F] hover:text-white transition-colors whitespace-nowrap shrink-0"
+            {openLibraryBooks
+              .filter((book) => book.linkStatus !== 'dead')
+              .map((book) => (
+                <div
+                  key={book.id}
+                  className="p-4 sm:px-6 sm:py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70 transition-colors"
                 >
-                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Open Link</span>
-                </a>
-              </div>
-            ))}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-medium text-slate-900 leading-snug break-words">
+                        {book.title}
+                      </h3>
+                      <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium border border-slate-200 bg-slate-50 text-slate-600">
+                        Open Library
+                      </span>
+                      {book.linkStatus === 'verified' ? (
+                        <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium border border-emerald-200 bg-emerald-50 text-emerald-800">
+                          Verified
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium border border-slate-200 bg-white text-slate-500">
+                          External
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-500 truncate">
+                      {book.authorsLabel}
+                      {book.publicationYear ? ` · ${book.publicationYear}` : ''}
+                    </p>
+                  </div>
+                  <a
+                    href={book.bookUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F] hover:text-white transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Open Link</span>
+                  </a>
+                </div>
+              ))}
           </div>
         </section>
       )}
@@ -758,36 +774,53 @@ export function FileHubView({ profile }: FileHubViewProps) {
               Reference Papers
             </h2>
             <span className="text-xs font-mono text-slate-500 tabular-nums">
-              {openAlexPapers.length} {openAlexPapers.length === 1 ? 'paper' : 'papers'}
+              {openAlexPapers.filter((p) => p.linkStatus !== 'dead').length}{' '}
+              {openAlexPapers.filter((p) => p.linkStatus !== 'dead').length === 1 ? 'paper' : 'papers'}
             </span>
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
-            {openAlexPapers.map((paper) => (
-              <div
-                key={paper.id}
-                className="p-4 sm:px-6 sm:py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70 transition-colors"
-              >
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <h3 className="text-sm font-medium text-slate-900 leading-snug break-words">
-                    {paper.title}
-                  </h3>
-                  <p className="text-xs text-slate-500 truncate">
-                    {paper.authorsLabel}
-                    {paper.publicationYear ? ` · ${paper.publicationYear}` : ''}
-                  </p>
-                </div>
-                <a
-                  href={paper.landingUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F] hover:text-white transition-colors whitespace-nowrap shrink-0"
+            {openAlexPapers
+              .filter((paper) => paper.linkStatus !== 'dead')
+              .map((paper) => (
+                <div
+                  key={paper.id}
+                  className="p-4 sm:px-6 sm:py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70 transition-colors"
                 >
-                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Open Link</span>
-                </a>
-              </div>
-            ))}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-medium text-slate-900 leading-snug break-words">
+                        {paper.title}
+                      </h3>
+                      <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium border border-slate-200 bg-slate-50 text-slate-600">
+                        {paper.sourceProvider === 'semantic_scholar' ? 'Semantic Scholar' : 'OpenAlex'}
+                      </span>
+                      {paper.linkStatus === 'verified' ? (
+                        <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium border border-emerald-200 bg-emerald-50 text-emerald-800">
+                          Verified
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium border border-slate-200 bg-white text-slate-500">
+                          External
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-500 truncate">
+                      {paper.authorsLabel}
+                      {paper.publicationYear ? ` · ${paper.publicationYear}` : ''}
+                    </p>
+                  </div>
+                  <a
+                    href={paper.landingUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F] hover:text-white transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Open Link</span>
+                  </a>
+                </div>
+              ))}
           </div>
         </section>
       )}

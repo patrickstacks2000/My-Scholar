@@ -3,6 +3,7 @@ import {
   Banknote,
   BookOpen,
   CheckCircle2,
+  Clock,
   CreditCard,
   Loader2,
   Percent,
@@ -10,8 +11,9 @@ import {
   Sparkles,
   TrendingUp,
   Wallet,
+  XCircle,
 } from 'lucide-react';
-import type { AdminOverviewPayload } from '../lib/supabase';
+import type { AdminOverviewPayload, AdminPaymentRecord } from '../lib/supabase';
 import {
   buildAdminFinanceReport,
   filterAdminFinanceRows,
@@ -23,7 +25,9 @@ import { formatZmw } from '../utils/tuition';
 interface AdminFinanceTabProps {
   overview: AdminOverviewPayload;
   actingPayoutId: string | null;
+  actingPaymentId?: string | null;
   onMarkPaidOut: (ledgerId: string, nextStatus: 'paid_out' | 'ready_for_payout') => void;
+  onPaymentDecision?: (payment: AdminPaymentRecord, decision: 'approve' | 'reject') => void;
 }
 
 const SOURCE_FILTERS: Array<{ id: FinanceSourceFilter; label: string }> = [
@@ -36,10 +40,18 @@ const SOURCE_FILTERS: Array<{ id: FinanceSourceFilter; label: string }> = [
 export function AdminFinanceTab({
   overview,
   actingPayoutId,
+  actingPaymentId,
   onMarkPaidOut,
+  onPaymentDecision,
 }: AdminFinanceTabProps) {
   const [sourceFilter, setSourceFilter] = useState<FinanceSourceFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+
+  const paymentsList = overview.payments ?? [];
+  const pendingPayments = useMemo(
+    () => paymentsList.filter((p) => (p.status || 'pending').toLowerCase() === 'pending'),
+    [paymentsList]
+  );
 
   const report = useMemo(
     () =>
@@ -63,6 +75,111 @@ export function AdminFinanceTab({
 
   return (
     <div className="space-y-6" data-testid="admin-finance-tab">
+      {/* 0. Airtel Money Payment Approval Queue */}
+      <section
+        aria-label="Manual Mobile Money Payments Queue"
+        className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+        data-testid="admin-payments-queue"
+      >
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CreditCard className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+            <h3 className="font-display text-sm font-semibold text-slate-900">
+              Airtel Money Payment Approvals ({pendingPayments.length} pending)
+            </h3>
+          </div>
+          <p className="text-xs text-slate-600">
+            Verify the Airtel Money SMS Reference before approving to activate ZMW 30/mo subscriptions or Short Courses.
+          </p>
+        </div>
+
+        {paymentsList.length === 0 ? (
+          <p className="px-5 py-6 text-xs text-slate-500">
+            No mobile money payment submissions recorded yet.
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {paymentsList.slice(0, 25).map((payment) => {
+              const statusLower = String(payment.status || 'pending').toLowerCase();
+              const isPending = statusLower === 'pending';
+              const busy = actingPaymentId === payment.id;
+              const payerLabel = payment.payer
+                ? `${payment.payer.full_name || payment.payer.username} (@${payment.payer.username})`
+                : `User ${payment.user_id.slice(0, 8)}`;
+              const planLabel = payment.plan.startsWith('short_course:')
+                ? `Short Course (${payment.plan.slice('short_course:'.length).slice(0, 8)}…)`
+                : 'Unlimited Monthly (ZMW 30/mo)';
+
+              return (
+                <div
+                  key={payment.id}
+                  className={`px-5 py-3.5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 ${
+                    isPending ? 'bg-amber-50/40' : ''
+                  }`}
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-sm text-slate-900">{payerLabel}</span>
+                      <span className="font-mono text-xs font-semibold text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-2 py-0.5">
+                        Ref: {payment.payment_reference}
+                      </span>
+                      <span className="font-mono text-xs font-semibold text-slate-900">
+                        {formatZmw(payment.amount_zmw)}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                          statusLower === 'approved'
+                            ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                            : statusLower === 'rejected'
+                              ? 'bg-red-50 border border-red-200 text-red-700'
+                              : 'bg-amber-100 border border-amber-300 text-amber-900'
+                        }`}
+                      >
+                        {isPending && <Clock className="h-3 w-3" aria-hidden="true" />}
+                        <span className="capitalize">{statusLower}</span>
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600">
+                      {planLabel} · Airtel Phone: {payment.payer_phone || 'Not provided'}
+                      {payment.created_at
+                        ? ` · Submitted ${new Date(payment.created_at).toLocaleString()}`
+                        : ''}
+                    </p>
+                  </div>
+
+                  {isPending && onPaymentDecision && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onPaymentDecision(payment, 'reject')}
+                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                      >
+                        <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Reject</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onPaymentDecision(payment, 'approve')}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
+                      >
+                        {busy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>Approve &amp; Activate</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       {/* 1. Top Summary Cards (All in ZMW) */}
       <section aria-label="Platform financial summary" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-5">
@@ -196,7 +313,7 @@ export function AdminFinanceTab({
           <div className="rounded-lg border border-slate-200 bg-[#F8F9FB] p-4">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-slate-700">
-                Subscriptions (Tier 1 ZMW 25/mo &amp; Tier 2 Pro ZMW 50/mo)
+                Subscriptions (ZMW 30/mo)
               </span>
               <CreditCard className="h-3.5 w-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
             </div>
@@ -204,7 +321,8 @@ export function AdminFinanceTab({
               {formatZmw(summary.subscriptions.appEarningsZmw)}
             </p>
             <p className="mt-1 text-xs text-slate-600 tabular-nums">
-              {summary.subscriptions.tier1Count} Tier 1 · {summary.subscriptions.tier2Count} Tier 2 Pro
+              {summary.subscriptions.count} active{' '}
+              {summary.subscriptions.count === 1 ? 'subscriber' : 'subscribers'}
             </p>
           </div>
         </div>

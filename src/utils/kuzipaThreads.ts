@@ -154,3 +154,39 @@ export function formatRecentHistoryForAi(
     .slice(-maxTurns)
     .map((m) => ({ role: m.role, text: m.text }));
 }
+
+export function exportStoredThreadsForUser(userId: string): Array<{
+  thread: KuzipaThread;
+  messages: KuzipaStoredMessage[];
+}> {
+  const threads = getStoredThreads(userId);
+  return threads.map((thread) => ({
+    thread,
+    messages: getStoredMessages(userId, thread.id),
+  }));
+}
+
+export function clearStoredThreadsForUser(userId: string): void {
+  const threads = getStoredThreads(userId);
+  for (const thread of threads) {
+    const msgKey = `${MESSAGES_STORAGE_PREFIX}${userId}_${thread.id}`;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.removeItem(msgKey);
+      }
+    } catch {
+      // ignore
+    }
+    memoryStore.delete(msgKey);
+  }
+  const threadsKey = `${THREADS_STORAGE_PREFIX}${userId}`;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(threadsKey);
+    }
+  } catch {
+    // ignore
+  }
+  memoryStore.delete(threadsKey);
+}
+

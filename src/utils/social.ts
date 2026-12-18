@@ -152,3 +152,24 @@ export function validateSocialAttachment(file: File): { ok: boolean; error?: str
   return { ok: true };
 }
 
+export function orderDmParticipants(userA: string, userB: string): [string, string] {
+  return userA < userB ? [userA, userB] : [userB, userA];
+}
+
+export function validateDmMessageBody(body: string): { valid: boolean; error?: string } {
+  const trimmed = body.trim();
+  if (trimmed.length < 1) {
+    return { valid: false, error: 'Message cannot be empty.' };
+  }
+  if (trimmed.length > 2000) {
+    return { valid: false, error: 'Message cannot exceed 2,000 characters.' };
+  }
+  return { valid: true };
+}
+
+export function sanitizePeerDisplayName(peer?: { full_name?: string | null; username?: string }): string {
+  if (!peer) return 'Scholar';
+  return peer.full_name?.trim() || peer.username?.trim() || 'Scholar';
+}
+
+

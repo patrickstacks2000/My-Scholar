@@ -15,6 +15,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  checkDuplicateStudySubmission,
   createStudyResource,
   fetchInstitutionsAndPrograms,
   uploadFileToScholarFiles,
@@ -48,7 +49,9 @@ import {
   type FileHubInstitutionTag,
 } from '../utils/fileHubSearch';
 import { formatFileSize } from '../utils/kuzipa';
+import { dispatchOpenLegalDocument } from '../utils/legalDocs';
 import { extractPdfText } from '../utils/pdfExtractor';
+import { computeFilesPrimarySha256 } from '../utils/fileHash';
 
 interface ResourceUploadFormProps {
   profile: Profile;
@@ -120,6 +123,7 @@ export function ResourceUploadForm({
 
   const [submitting, setSubmitting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
+  const [confirmedRights, setConfirmedRights] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
@@ -351,11 +355,43 @@ export function ResourceUploadForm({
       return;
     }
 
+    if (!confirmedRights) {
+      setErrorMessage(
+        'Please confirm your upload rights and agree to the Copyright & Takedown Policy before submitting.'
+      );
+      return;
+    }
+
     setSubmitting(true);
     setErrorMessage(null);
-    setUploadProgress(null);
+    setUploadProgress('Computing file fingerprint (SHA-256)…');
 
     try {
+      const candidateFiles = hubType === 'file' ? selectedFiles : selectedVideoFiles;
+      const candidateFileNames = candidateFiles.map((f) => f.name);
+      const candidateUrls = hubType === 'file' ? cleanedExternalLinks : allVideoUrls;
+      const fileSha256 = await computeFilesPrimarySha256(candidateFiles);
+
+      setUploadProgress('Checking for duplicate submissions…');
+      const duplicateCheck = await checkDuplicateStudySubmission({
+        userId: profile.id,
+        courseCode,
+        fileNames: candidateFileNames,
+        urls: candidateUrls,
+        fileSha256,
+      });
+
+      if (duplicateCheck.isDuplicate) {
+        setErrorMessage(
+          duplicateCheck.reason ||
+            'This file or URL has already been submitted for this course. Duplicate uploads cannot earn +2 free days.'
+        );
+        setSubmitting(false);
+        setUploadProgress(null);
+        return;
+      }
+
+      setUploadProgress(null);
       const shortCode = originScope === 'international' ? 'INTL' : institutionTag;
       const approvalStatus: ApprovalStatus = isDirectPublisher ? 'approved' : 'pending';
 
@@ -500,6 +536,7 @@ export function ResourceUploadForm({
         rewardGranted: false,
         originScope,
         approvalStatus,
+        fileSha256,
       });
 
       const createdWithMeta: Resource = {
@@ -529,6 +566,7 @@ export function ResourceUploadForm({
       setDurationMinutes('');
       setExtractedText('');
       setExtractionNotice(null);
+      setConfirmedRights(false);
       onSuccess(createdWithMeta);
     } catch (err) {
       setErrorMessage(
@@ -1188,6 +1226,38 @@ export function ResourceUploadForm({
         </p>
       )}
 
+      <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3">
+        <label
+          htmlFor="upload-copyright-consent"
+          className="flex items-start gap-2.5 text-xs text-slate-700 leading-relaxed cursor-pointer"
+        >
+          <input
+            id="upload-copyright-consent"
+            type="checkbox"
+            checked={confirmedRights}
+            onChange={(e) => setConfirmedRights(e.target.checked)}
+            className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F] shrink-0"
+          />
+          <span>
+            I confirm that I own the rights to this material or have permission to share it for
+            educational use, that it is not a leaked live exam or pirated textbook, and I agree to
+            the{' '}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dispatchOpenLegalDocument('copyright');
+              }}
+              className="font-semibold text-[#1E3A5F] underline underline-offset-2 hover:text-[#162C49]"
+            >
+              Copyright &amp; Takedown Policy
+            </button>{' '}
+            and admin moderation.
+          </span>
+        </label>
+      </div>
+
       {/* Actions */}
       <div className="pt-2 flex items-center justify-end gap-3 border-t border-slate-200">
         {onCancel && (
@@ -1201,7 +1271,7 @@ export function ResourceUploadForm({
         )}
         <button
           type="submit"
-          disabled={submitting || extractingText}
+          disabled={submitting || extractingText || !confirmedRights}
           className="inline-flex items-center gap-2 rounded-lg bg-[#1E3A5F] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#162C49] transition-colors disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] focus-visible:ring-offset-2"
         >
           {submitting ? (

@@ -1,12 +1,11 @@
 import type { Profile } from './academic';
 
-export type SubscriptionPlanId = 'tier_1' | 'tier_2';
+export type SubscriptionPlanId = 'tier_2';
 
-export type PaymentMethodId =
-  | 'mtn_momo'
-  | 'airtel_money'
-  | 'zamtel_kwacha'
-  | 'card';
+export const MONTHLY_SUBSCRIPTION_PRICE_ZMW = 30;
+export const FREE_TRIAL_DAYS = 7;
+
+export type PaymentMethodId = 'airtel_money' | 'mtn_momo' | 'zamtel_money';
 
 export interface SubscriptionPlanOption {
   id: SubscriptionPlanId;
@@ -21,68 +20,78 @@ export interface SubscriptionPlanOption {
 
 export const SUBSCRIPTION_PLANS: SubscriptionPlanOption[] = [
   {
-    id: 'tier_1',
-    name: 'Tier 1 — Course-Aligned',
-    shortTitle: 'Tier 1',
-    priceZmw: 25,
-    billingLabel: 'ZMW 25 / month',
-    badgeLabel: 'Tier 1 · ZMW 25/mo (Course-Aligned)',
-    summary:
-      'Access to File Hub, Video Hub, and Kuzipa scoped strictly to your registered program of study.',
-    features: [
-      'Full File Hub PDFs & past papers for your degree program',
-      'Video Hub lectures & worked tutorials for your courses',
-      'Kuzipa AI study routing & Assignment Assistant guidance',
-    ],
-  },
-  {
     id: 'tier_2',
-    name: 'Tier 2 Pro — Unlimited Scholar',
-    shortTitle: 'Tier 2 Pro',
-    priceZmw: 50,
-    billingLabel: 'ZMW 50 / month',
-    badgeLabel: 'Tier 2 Pro · ZMW 50/mo (Unlimited)',
+    name: 'MyScholar Monthly Plan',
+    shortTitle: 'Monthly Plan',
+    priceZmw: MONTHLY_SUBSCRIPTION_PRICE_ZMW,
+    billingLabel: 'ZMW 30 / month',
+    badgeLabel: 'Subscribed · ZMW 30/mo',
     summary:
-      'Unrestricted access across all faculties, universities, and international resources, plus cross-course Kuzipa assistance.',
+      '7-day free trial for new scholars, then one simple ZMW 30/month plan with full access across the platform.',
     features: [
-      'Unrestricted File Hub & Video Hub across all universities & faculties',
-      'International reference materials & cross-faculty past papers',
-      'Cross-course Kuzipa AI study retrieval & Assignment Assistant',
+      'Full File Hub PDFs, textbooks, and past papers across institutions',
+      'Video Hub lectures, recorded seminars, and worked tutorials',
+      'Kuzipa AI tutor, Assignment Assistant, Quizlets & AI Exam Marking',
     ],
   },
 ];
 
-export interface PaymentMethodOption {
+export interface PaymentMethodConfig {
   id: PaymentMethodId;
+  enabled: boolean;
   label: string;
+  method: string;
+  number: string;
+  accountName: string;
   hint: string;
 }
 
-export const PAYMENT_METHODS: PaymentMethodOption[] = [
-  {
+export const PAYMENT_METHODS: Record<PaymentMethodId, PaymentMethodConfig> = {
+  airtel_money: {
+    id: 'airtel_money',
+    enabled: true,
+    label: 'Airtel Money',
+    method: 'Send Money',
+    number: '0975431580',
+    accountName: 'Patrick Mukomena',
+    hint: 'Enter your Airtel Zambia number (e.g. 0977123456 or +260977123456)',
+  },
+  mtn_momo: {
     id: 'mtn_momo',
-    label: 'MTN MoMo',
+    enabled: false,
+    label: 'MTN MoMo (Coming Soon)',
+    method: 'Send Money',
+    number: '',
+    accountName: '',
     hint: 'MTN Mobile Money (+26096 / +26076)',
   },
-  {
-    id: 'airtel_money',
-    label: 'Airtel Money',
-    hint: 'Airtel Money (+26097 / +26077)',
-  },
-  {
-    id: 'zamtel_kwacha',
-    label: 'Zamtel Kwacha',
+  zamtel_money: {
+    id: 'zamtel_money',
+    enabled: false,
+    label: 'Zamtel Kwacha (Coming Soon)',
+    method: 'Send Money',
+    number: '',
+    accountName: '',
     hint: 'Zamtel Kwacha (+26095 / +26075)',
   },
-  {
-    id: 'card',
-    label: 'Card',
-    hint: 'Visa / Mastercard debit or credit card',
-  },
-];
+};
+
+export const ENABLED_PAYMENT_METHODS: PaymentMethodConfig[] = Object.values(
+  PAYMENT_METHODS
+).filter((method) => method.enabled);
+
+export const DISABLED_PAYMENT_METHODS_NOTE =
+  'MTN MoMo & Zamtel Kwacha coming soon';
+
+export const WHATSAPP_PAYMENT_SUPPORT_NUMBER = '+260975431580';
+
+export function formatPaymentSubmittedBanner(reference: string): string {
+  const cleanRef = reference.trim();
+  return `Payment submitted (Ref: ${cleanRef}). Access activates once verified. Need help? WhatsApp ${WHATSAPP_PAYMENT_SUPPORT_NUMBER}.`;
+}
 
 export interface SubscriptionState {
-  normalizedTier: 'trial' | 'tier_1' | 'tier_2' | 'expired';
+  normalizedTier: 'trial' | 'tier_2' | 'expired';
   isTrialActive: boolean;
   hasActivePaidPlan: boolean;
   isAccessExpired: boolean;
@@ -94,8 +103,8 @@ export interface SubscriptionState {
   scopeDescription: string;
 }
 
-export function getPlanOption(planId: SubscriptionPlanId): SubscriptionPlanOption {
-  return SUBSCRIPTION_PLANS.find((p) => p.id === planId) ?? SUBSCRIPTION_PLANS[0];
+export function getPlanOption(_planId?: SubscriptionPlanId | string): SubscriptionPlanOption {
+  return SUBSCRIPTION_PLANS[0];
 }
 
 export function formatTrialRemaining(remainingMs: number): {
@@ -138,10 +147,10 @@ export function computeSubscriptionState(
       trialHoursLeft: 0,
       trialDaysLeft: 0,
       trialRemainingShort: '',
-      topBarBadgeLabel: 'Tier 2 Pro · Admin Unlimited',
-      detailLabel: 'Tier 2 Pro · Unlimited Scholar',
+      topBarBadgeLabel: 'Admin · Unlimited',
+      detailLabel: 'Admin · Unlimited Access',
       scopeDescription:
-        'Unrestricted Tier 2 Pro access across all universities, faculties, hubs, and publishing tools.',
+        'Unrestricted administrator access across all universities, faculties, hubs, and management tools.',
     };
   }
 
@@ -151,15 +160,18 @@ export function computeSubscriptionState(
   const isTrialActive =
     rawTier === 'trial' && Number.isFinite(trialEndMs) && trialEndMs > nowMs;
 
-  const isTier1 = rawTier === 'tier_1';
-  const isTier2 = rawTier === 'tier_2' || rawTier === 'tier_2_pro';
+  const isPaidTier =
+    rawTier === 'tier_1' ||
+    rawTier === 'tier_2' ||
+    rawTier === 'tier_2_pro' ||
+    rawTier === 'monthly';
   const subEndMs = profile.subscription_ends_at
     ? Date.parse(profile.subscription_ends_at)
     : NaN;
   const isSubValid =
     !profile.subscription_ends_at || (Number.isFinite(subEndMs) && subEndMs > nowMs);
 
-  const hasActivePaidPlan = (isTier1 || isTier2) && isSubValid;
+  const hasActivePaidPlan = isPaidTier && isSubValid;
   const isAccessExpired = !isTrialActive && !hasActivePaidPlan;
 
   if (isTrialActive) {
@@ -175,11 +187,11 @@ export function computeSubscriptionState(
       topBarBadgeLabel: `7-Day Trial: ${remaining.shortText}`,
       detailLabel: `7-Day Free Trial (${remaining.shortText})`,
       scopeDescription:
-        'Full 7-day trial access scoped to your registered university and degree program.',
+        'Full access during your 7-day free trial, then ZMW 30/month.',
     };
   }
 
-  if (hasActivePaidPlan && isTier2) {
+  if (hasActivePaidPlan) {
     return {
       normalizedTier: 'tier_2',
       isTrialActive: false,
@@ -188,26 +200,10 @@ export function computeSubscriptionState(
       trialHoursLeft: 0,
       trialDaysLeft: 0,
       trialRemainingShort: '',
-      topBarBadgeLabel: 'Tier 2 Pro · ZMW 50/mo (Unlimited)',
-      detailLabel: 'Tier 2 Pro · Unlimited Scholar',
+      topBarBadgeLabel: 'Subscribed · ZMW 30/mo',
+      detailLabel: 'MyScholar Monthly · ZMW 30/mo',
       scopeDescription:
-        'Unrestricted access across all faculties, universities, and international resources, plus cross-course Kuzipa assistance.',
-    };
-  }
-
-  if (hasActivePaidPlan && isTier1) {
-    return {
-      normalizedTier: 'tier_1',
-      isTrialActive: false,
-      hasActivePaidPlan: true,
-      isAccessExpired: false,
-      trialHoursLeft: 0,
-      trialDaysLeft: 0,
-      trialRemainingShort: '',
-      topBarBadgeLabel: 'Tier 1 · ZMW 25/mo (Course-Aligned)',
-      detailLabel: 'Tier 1 · Course-Aligned',
-      scopeDescription:
-        'Program-scoped access to File Hub, Video Hub, and Kuzipa AI for your degree program.',
+        'Full monthly access to File Hub, Video Hub, Quizlets, Practice Exams, and Kuzipa AI.',
     };
   }
 
@@ -220,9 +216,9 @@ export function computeSubscriptionState(
     trialDaysLeft: 0,
     trialRemainingShort: 'Ended',
     topBarBadgeLabel: 'Trial Ended',
-    detailLabel: 'Trial Ended — Plan Required',
+    detailLabel: 'Trial Ended — ZMW 30/mo Required',
     scopeDescription:
-      'Your trial or subscription period has ended. Choose Tier 1 or Tier 2 Pro to restore access.',
+      'Your 7-day free trial or subscription has ended. Pay ZMW 30/month to restore access.',
   };
 }
 
@@ -234,41 +230,65 @@ export function normalizeZambianPhoneInput(raw: string | null | undefined): stri
 
 export function validateMobileMoneyPayment(
   payerPhone: string,
-  paymentMethod: PaymentMethodId = 'mtn_momo'
+  paymentMethod: PaymentMethodId = 'airtel_money'
 ): string | null {
+  const config = PAYMENT_METHODS[paymentMethod];
+  if (!config || !config.enabled) {
+    return 'This payment method is coming soon. Please use Airtel Money.';
+  }
+
   const compactPhone = payerPhone.replace(/[\s()-]/g, '');
   if (!compactPhone) {
-    return 'Enter your Zambian mobile number (e.g. +260977123456).';
+    return 'Enter your Airtel Money phone number (e.g. 0977123456 or +260977123456).';
   }
 
-  const validZambianMobile = /^(\+?260\d{9}|0[579]\d{8})$/.test(compactPhone);
-  const validGeneralPhone = /^\+?\d{9,15}$/.test(compactPhone);
-
-  if (paymentMethod !== 'card' && !validZambianMobile) {
-    return 'Enter a valid Zambian mobile money number (e.g. +260977123456 or 0977123456).';
-  }
-
-  if (paymentMethod === 'card' && !validGeneralPhone) {
-    return 'Enter a valid billing phone number (e.g. +260977123456).';
+  const validZambianMobile = /^(\+?260[579]\d{8}|0[579]\d{8})$/.test(compactPhone);
+  if (!validZambianMobile) {
+    return 'Enter a valid Zambian Airtel phone number (e.g. 0977123456 or +260977123456).';
   }
 
   return null;
+}
+
+export function validatePaymentReference(paymentReference: string): string | null {
+  const trimmed = paymentReference.trim();
+  if (!trimmed) {
+    return 'Enter the Transaction Reference / SMS ID from your Airtel Money confirmation SMS.';
+  }
+  if (trimmed.length < 4) {
+    return 'Transaction Reference / SMS ID must be at least 4 characters.';
+  }
+  return null;
+}
+
+export function validateCheckoutPaymentInput(params: {
+  paymentMethod: PaymentMethodId | null | undefined;
+  payerPhone: string;
+  paymentReference: string;
+}): string | null {
+  if (!params.paymentMethod || !PAYMENT_METHODS[params.paymentMethod]?.enabled) {
+    return 'Select an available payment method (Airtel Money).';
+  }
+
+  const phoneErr = validateMobileMoneyPayment(params.payerPhone, params.paymentMethod);
+  if (phoneErr) return phoneErr;
+
+  return validatePaymentReference(params.paymentReference);
 }
 
 export function validateUpgradePaymentInput(params: {
   plan: SubscriptionPlanId | null | undefined;
   paymentMethod: PaymentMethodId | null | undefined;
   payerPhone: string;
+  paymentReference?: string;
 }): string | null {
-  if (params.plan !== 'tier_1' && params.plan !== 'tier_2') {
+  if (params.plan !== 'tier_2') {
     return 'Select a subscription plan.';
   }
-  if (
-    !params.paymentMethod ||
-    !PAYMENT_METHODS.some((m) => m.id === params.paymentMethod)
-  ) {
-    return 'Select a payment method.';
-  }
 
-  return validateMobileMoneyPayment(params.payerPhone, params.paymentMethod);
+  return validateCheckoutPaymentInput({
+    paymentMethod: params.paymentMethod,
+    payerPhone: params.payerPhone,
+    paymentReference: params.paymentReference ?? '',
+  });
 }

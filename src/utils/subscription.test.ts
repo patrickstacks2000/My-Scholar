@@ -2,7 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeSubscriptionState,
+  DISABLED_PAYMENT_METHODS_NOTE,
+  ENABLED_PAYMENT_METHODS,
+  formatPaymentSubmittedBanner,
   getPlanOption,
+  PAYMENT_METHODS,
+  validateCheckoutPaymentInput,
   validateUpgradePaymentInput,
 } from './subscription';
 
@@ -62,11 +67,11 @@ test('computeSubscriptionState flags expired trial or missing trial_ends_at as e
   assert.equal(missingTrialEnd.isAccessExpired, true);
 });
 
-test('computeSubscriptionState handles active and expired Tier 1 and Tier 2 Pro plans', () => {
+test('computeSubscriptionState handles active and expired ZMW 30/mo subscription plans', () => {
   const nextMonth = new Date(NOW + 30 * 86_400_000).toISOString();
   const lastWeek = new Date(NOW - 7 * 86_400_000).toISOString();
 
-  const tier1 = computeSubscriptionState(
+  const legacyTier1 = computeSubscriptionState(
     {
       subscription_tier: 'tier_1',
       trial_ends_at: null,
@@ -74,11 +79,12 @@ test('computeSubscriptionState handles active and expired Tier 1 and Tier 2 Pro 
     },
     NOW
   );
-  assert.equal(tier1.hasActivePaidPlan, true);
-  assert.equal(tier1.isAccessExpired, false);
-  assert.equal(tier1.topBarBadgeLabel, 'Tier 1 · ZMW 25/mo (Course-Aligned)');
+  assert.equal(legacyTier1.hasActivePaidPlan, true);
+  assert.equal(legacyTier1.isAccessExpired, false);
+  assert.equal(legacyTier1.normalizedTier, 'tier_2');
+  assert.equal(legacyTier1.topBarBadgeLabel, 'Subscribed · ZMW 30/mo');
 
-  const tier2NoExpiry = computeSubscriptionState(
+  const monthlyNoExpiry = computeSubscriptionState(
     {
       subscription_tier: 'tier_2',
       trial_ends_at: null,
@@ -86,21 +92,21 @@ test('computeSubscriptionState handles active and expired Tier 1 and Tier 2 Pro 
     },
     NOW
   );
-  assert.equal(tier2NoExpiry.hasActivePaidPlan, true);
-  assert.equal(tier2NoExpiry.isAccessExpired, false);
-  assert.equal(tier2NoExpiry.topBarBadgeLabel, 'Tier 2 Pro · ZMW 50/mo (Unlimited)');
+  assert.equal(monthlyNoExpiry.hasActivePaidPlan, true);
+  assert.equal(monthlyNoExpiry.isAccessExpired, false);
+  assert.equal(monthlyNoExpiry.topBarBadgeLabel, 'Subscribed · ZMW 30/mo');
 
-  const tier1Expired = computeSubscriptionState(
+  const monthlyExpired = computeSubscriptionState(
     {
-      subscription_tier: 'tier_1',
+      subscription_tier: 'tier_2',
       trial_ends_at: null,
       subscription_ends_at: lastWeek,
     },
     NOW
   );
-  assert.equal(tier1Expired.hasActivePaidPlan, false);
-  assert.equal(tier1Expired.isAccessExpired, true);
-  assert.equal(tier1Expired.topBarBadgeLabel, 'Trial Ended');
+  assert.equal(monthlyExpired.hasActivePaidPlan, false);
+  assert.equal(monthlyExpired.isAccessExpired, true);
+  assert.equal(monthlyExpired.topBarBadgeLabel, 'Trial Ended');
 
   const adminUnlimited = computeSubscriptionState(
     {
@@ -114,42 +120,74 @@ test('computeSubscriptionState handles active and expired Tier 1 and Tier 2 Pro 
   assert.equal(adminUnlimited.normalizedTier, 'tier_2');
   assert.equal(adminUnlimited.hasActivePaidPlan, true);
   assert.equal(adminUnlimited.isAccessExpired, false);
-  assert.equal(adminUnlimited.topBarBadgeLabel, 'Tier 2 Pro · Admin Unlimited');
+  assert.equal(adminUnlimited.topBarBadgeLabel, 'Admin · Unlimited');
 });
 
-test('plan pricing and mobile money validation behave strictly', () => {
-  assert.equal(getPlanOption('tier_1').priceZmw, 25);
-  assert.equal(getPlanOption('tier_2').priceZmw, 50);
+test('PAYMENT_METHODS exposes Airtel Money Send Money only and marks MTN/Zamtel coming soon', () => {
+  assert.equal(PAYMENT_METHODS.airtel_money.enabled, true);
+  assert.equal(PAYMENT_METHODS.airtel_money.label, 'Airtel Money');
+  assert.equal(PAYMENT_METHODS.airtel_money.method, 'Send Money');
+  assert.equal(PAYMENT_METHODS.airtel_money.number, '0975431580');
+  assert.equal(PAYMENT_METHODS.airtel_money.accountName, 'Patrick Mukomena');
+
+  assert.equal(PAYMENT_METHODS.mtn_momo.enabled, false);
+  assert.equal(PAYMENT_METHODS.mtn_momo.label, 'MTN MoMo (Coming Soon)');
+  assert.equal(PAYMENT_METHODS.zamtel_money.enabled, false);
+  assert.equal(PAYMENT_METHODS.zamtel_money.label, 'Zamtel Kwacha (Coming Soon)');
+
+  assert.equal(ENABLED_PAYMENT_METHODS.length, 1);
+  assert.equal(ENABLED_PAYMENT_METHODS[0].id, 'airtel_money');
+  assert.equal(DISABLED_PAYMENT_METHODS_NOTE, 'MTN MoMo & Zamtel Kwacha coming soon');
+
+  assert.equal(
+    formatPaymentSubmittedBanner('PP261218.0914.A12345'),
+    'Payment submitted (Ref: PP261218.0914.A12345). Access activates once verified. Need help? WhatsApp +260975431580.'
+  );
+});
+
+test('plan pricing and Airtel Money validation require enabled provider, valid phone, and transaction reference', () => {
+  assert.equal(getPlanOption('tier_2').priceZmw, 30);
 
   assert.equal(
     validateUpgradePaymentInput({
       plan: 'tier_2',
-      paymentMethod: 'mtn_momo',
-      payerPhone: '+260966112233',
-    }),
-    null
-  );
-  assert.equal(
-    validateUpgradePaymentInput({
-      plan: 'tier_1',
       paymentMethod: 'airtel_money',
       payerPhone: '0977112233',
+      paymentReference: 'MP261218.1200.Z98765',
     }),
     null
   );
   assert.notEqual(
     validateUpgradePaymentInput({
-      plan: 'tier_1',
-      paymentMethod: 'zamtel_kwacha',
-      payerPhone: '+260',
+      plan: 'tier_2',
+      paymentMethod: 'airtel_money',
+      payerPhone: '0977112233',
+      paymentReference: '',
     }),
     null
   );
-  assert.equal(
+  assert.notEqual(
     validateUpgradePaymentInput({
       plan: 'tier_2',
-      paymentMethod: 'card',
-      payerPhone: '+260977123456',
+      paymentMethod: 'mtn_momo',
+      payerPhone: '+260966112233',
+      paymentReference: 'MOMO1234',
+    }),
+    null
+  );
+  assert.notEqual(
+    validateCheckoutPaymentInput({
+      paymentMethod: 'zamtel_money',
+      payerPhone: '+260955112233',
+      paymentReference: 'ZAM1234',
+    }),
+    null
+  );
+  assert.notEqual(
+    validateCheckoutPaymentInput({
+      paymentMethod: 'airtel_money',
+      payerPhone: '+260',
+      paymentReference: 'AIR12345',
     }),
     null
   );

@@ -19,6 +19,10 @@ import {
   type PaymentMethodId,
   type SubscriptionPlanId,
 } from '../utils/subscription';
+import {
+  buildAccountDeletionMailtoUrl,
+  setStoredMarketingOptIn,
+} from '../utils/legalDocs';
 import type {
   CommissionLedgerEntry,
   LecturerCourse,
@@ -62,6 +66,14 @@ import {
   type GeminiErrorCode,
 } from '../utils/geminiRetry';
 import type { GoogleSearchHubContext, GroundingSource } from '../utils/grounding';
+import {
+  STARTER_PRACTICE_EXAMS,
+  STARTER_QUIZLETS,
+  STARTER_SHORT_COURSES,
+  mergeWithStarterSeed,
+} from '../utils/starterSeed';
+import { findDuplicateUploadMatch } from '../utils/uploadDedupe';
+import { exportStoredThreadsForUser } from '../utils/kuzipaThreads';
 
 const SUPABASE_URL = 'https://vppnkktmckbnjehzpnbq.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_H6276gzvVlT9h9usoyk4sA_iv4weIPd';
@@ -102,6 +114,7 @@ export async function signUpWithAccount(params: {
   isSelfEmployed: boolean;
   password: string;
   role: UserRole;
+  marketingOptIn?: boolean;
 }): Promise<SignUpAccountResult> {
   const cleanUsername = normalizeUsername(params.username);
   const cleanEmail = params.email.trim().toLowerCase();
@@ -109,6 +122,7 @@ export async function signUpWithAccount(params: {
   const cleanInstitutionName = params.isSelfEmployed
     ? 'Self-Employed'
     : params.institutionName.trim();
+  const marketingOptIn = Boolean(params.marketingOptIn);
 
   if (cleanUsername === 'admin') {
     throw new Error('The username "Admin" is reserved. Please choose another username.');
@@ -132,6 +146,7 @@ export async function signUpWithAccount(params: {
         full_name: cleanFullName,
         role: params.role,
         institution_name: cleanInstitutionName,
+        marketing_opt_in: marketingOptIn,
       },
     },
   });
@@ -166,6 +181,9 @@ export async function signUpWithAccount(params: {
     );
   }
 
+  setStoredMarketingOptIn(user.id, marketingOptIn);
+  setStoredMarketingOptIn(cleanEmail, marketingOptIn);
+
   let hasSession = Boolean(data.session);
   if (!hasSession) {
     const signInAttempt = await supabase.auth.signInWithPassword({
@@ -193,7 +211,7 @@ export async function signUpWithAccount(params: {
   }
 
   const verificationStatus = params.role === 'lecturer' ? 'pending' : 'approved';
-  const profilePayload = {
+  const baseProfilePayload = {
     id: user.id,
     username: cleanUsername,
     email: cleanEmail,
@@ -209,33 +227,55 @@ export async function signUpWithAccount(params: {
     is_suspended: false,
   };
 
-  const { data: insertedProfile, error: insertError } = await supabase
+  let { data: insertedProfile, error: insertError } = await supabase
     .from('profiles')
-    .insert(profilePayload)
+    .insert({ ...baseProfilePayload, marketing_opt_in: marketingOptIn })
     .select('*')
     .single();
+
+  if (insertError && isMissingMarketingColumnError(insertError)) {
+    const retry = await supabase
+      .from('profiles')
+      .insert(baseProfilePayload)
+      .select('*')
+      .single();
+    insertedProfile = retry.data;
+    insertError = retry.error;
+  }
 
   if (insertError) {
     if (insertError.code === '23505') {
       const existingById = await fetchProfile(user.id);
       if (existingById) {
-        const { data: updatedProfile, error: updateError } = await supabase
+        const baseUpdate = {
+          username: cleanUsername,
+          email: cleanEmail,
+          correspondence_email: existingById.correspondence_email || cleanEmail,
+          full_name: existingById.full_name || cleanFullName,
+          institution_id:
+            existingById.institution_id ?? (params.isSelfEmployed ? null : params.institutionId || null),
+          institution_name: existingById.institution_name || cleanInstitutionName || null,
+          is_self_employed: existingById.is_self_employed ?? Boolean(params.isSelfEmployed),
+          role: params.role,
+          verification_status: verificationStatus,
+        };
+        let { data: updatedProfile, error: updateError } = await supabase
           .from('profiles')
-          .update({
-            username: cleanUsername,
-            email: cleanEmail,
-            correspondence_email: existingById.correspondence_email || cleanEmail,
-            full_name: existingById.full_name || cleanFullName,
-            institution_id:
-              existingById.institution_id ?? (params.isSelfEmployed ? null : params.institutionId || null),
-            institution_name: existingById.institution_name || cleanInstitutionName || null,
-            is_self_employed: existingById.is_self_employed ?? Boolean(params.isSelfEmployed),
-            role: params.role,
-            verification_status: verificationStatus,
-          })
+          .update({ ...baseUpdate, marketing_opt_in: marketingOptIn })
           .eq('id', user.id)
           .select('*')
           .single();
+
+        if (updateError && isMissingMarketingColumnError(updateError)) {
+          const retryUpdate = await supabase
+            .from('profiles')
+            .update(baseUpdate)
+            .eq('id', user.id)
+            .select('*')
+            .single();
+          updatedProfile = retryUpdate.data;
+          updateError = retryUpdate.error;
+        }
 
         if (updateError || !updatedProfile) {
           throw new Error(updateError?.message || insertError.message);
@@ -243,7 +283,11 @@ export async function signUpWithAccount(params: {
         return {
           status: 'authenticated',
           userId: user.id,
-          profile: updatedProfile as Profile,
+          profile: {
+            ...(updatedProfile as Profile),
+            marketing_opt_in:
+              (updatedProfile as Profile).marketing_opt_in ?? marketingOptIn,
+          },
         };
       }
       throw new Error(
@@ -256,7 +300,11 @@ export async function signUpWithAccount(params: {
   return {
     status: 'authenticated',
     userId: user.id,
-    profile: insertedProfile as Profile,
+    profile: {
+      ...(insertedProfile as Profile),
+      marketing_opt_in:
+        (insertedProfile as Profile).marketing_opt_in ?? marketingOptIn,
+    },
   };
 }
 
@@ -518,6 +566,13 @@ export async function uploadLecturerCredentialDoc(params: {
   };
 }
 
+function isMissingMarketingColumnError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  if (err.code === '42703' || err.code === 'PGRST204') return true;
+  const msg = (err.message ?? '').toLowerCase();
+  return msg.includes('marketing_opt_in') || msg.includes('schema cache');
+}
+
 export async function saveOnboardingProfile(params: {
   userId: string;
   role: UserRole;
@@ -533,8 +588,10 @@ export async function saveOnboardingProfile(params: {
   yearsOfExperience?: number | null;
   qualificationDocUrl?: string | null;
   qualificationDocName?: string | null;
+  marketingOptIn?: boolean;
+  whatsappOptIn?: boolean;
 }): Promise<Profile> {
-  const updatePayload: Record<string, unknown> = {
+  const basePayload: Record<string, unknown> = {
     full_name: params.fullName.trim(),
     correspondence_email: params.correspondenceEmail.trim(),
     phone_number: params.phoneNumber.trim(),
@@ -549,36 +606,70 @@ export async function saveOnboardingProfile(params: {
   };
 
   if (params.role === 'lecturer') {
-    updatePayload.qualifications = (params.qualifications ?? '').trim();
-    updatePayload.years_of_experience =
+    basePayload.qualifications = (params.qualifications ?? '').trim();
+    basePayload.years_of_experience =
       params.yearsOfExperience !== undefined && params.yearsOfExperience !== null
         ? params.yearsOfExperience
         : null;
     if (params.qualificationDocUrl) {
-      updatePayload.qualification_doc_url = params.qualificationDocUrl;
-      updatePayload.qualification_doc_name = params.qualificationDocName ?? null;
+      basePayload.qualification_doc_url = params.qualificationDocUrl;
+      basePayload.qualification_doc_name = params.qualificationDocName ?? null;
     }
   }
 
-  const { data, error } = await supabase
+  const updatePayload: Record<string, unknown> = { ...basePayload };
+  if (typeof params.marketingOptIn === 'boolean') {
+    updatePayload.marketing_opt_in = params.marketingOptIn;
+    setStoredMarketingOptIn(params.userId, params.marketingOptIn);
+    if (params.correspondenceEmail.trim()) {
+      setStoredMarketingOptIn(params.correspondenceEmail.trim(), params.marketingOptIn);
+    }
+    try {
+      await supabase.auth.updateUser({
+        data: { marketing_opt_in: params.marketingOptIn },
+      });
+    } catch {
+      // Non-fatal metadata update
+    }
+  }
+  if (typeof params.whatsappOptIn === 'boolean') {
+    updatePayload.whatsapp_reminders_opt_in = params.whatsappOptIn;
+  }
+
+  let { data, error } = await supabase
     .from('profiles')
     .update(updatePayload)
     .eq('id', params.userId)
     .select('*')
     .single();
 
+  if (error && isMissingMarketingColumnError(error) && 'marketing_opt_in' in updatePayload) {
+    const retry = await supabase
+      .from('profiles')
+      .update(basePayload)
+      .eq('id', params.userId)
+      .select('*')
+      .single();
+    data = retry.data;
+    error = retry.error;
+  }
+
   if (error || !data) {
     throw new Error(error?.message || 'Failed to save onboarding details.');
   }
 
-  return data as Profile;
+  const updated = data as Profile;
+  if (typeof params.marketingOptIn === 'boolean' && updated.marketing_opt_in === undefined) {
+    updated.marketing_opt_in = params.marketingOptIn;
+  }
+  return updated;
 }
 
 const RESOURCE_SELECT_LEGACY =
   'id, title, hub_type, category, course_code, academic_year, media_url, video_url, playlist_items_json, thumbnail_url, duration_seconds, extracted_text, attachments_json, external_url, uploaded_by, contributor_id, origin_scope, approval_status, is_demo, program_id, institution_id, created_at';
 
 const RESOURCE_SELECT_FULL =
-  `${RESOURCE_SELECT_LEGACY}, submitted_by_user_id, submitted_by_role, reward_granted`;
+  `${RESOURCE_SELECT_LEGACY}, submitted_by_user_id, submitted_by_role, reward_granted, file_sha256`;
 
 function isMissingResourceTrackingColumnError(err: { code?: string; message?: string } | null): boolean {
   if (!err) return false;
@@ -588,6 +679,7 @@ function isMissingResourceTrackingColumnError(err: { code?: string; message?: st
     msg.includes('submitted_by_user_id') ||
     msg.includes('submitted_by_role') ||
     msg.includes('reward_granted') ||
+    msg.includes('file_sha256') ||
     msg.includes('schema cache')
   );
 }
@@ -683,6 +775,40 @@ export async function fetchMyContributedResources(
   }
 
   return ((data ?? []) as unknown as Resource[]).filter((r) => r.is_demo !== true);
+}
+
+export async function checkDuplicateStudySubmission(params: {
+  userId: string;
+  courseCode: string;
+  fileNames?: string[];
+  urls?: string[];
+  fileSha256?: string | null;
+}): Promise<{ isDuplicate: boolean; reason: string | null }> {
+  const [accessibleRes, myRes] = await Promise.all([
+    fetchAllAccessibleResources().catch(() => [] as Resource[]),
+    fetchMyContributedResources(params.userId).catch(() => [] as Resource[]),
+  ]);
+
+  const byId = new Map<string, Resource>();
+  for (const r of [...accessibleRes, ...myRes]) {
+    if (r && r.id && r.approval_status !== 'rejected') {
+      byId.set(r.id, r);
+    }
+  }
+
+  const dup = findDuplicateUploadMatch(
+    {
+      courseCode: params.courseCode,
+      fileNames: params.fileNames,
+      urls: params.urls,
+      fileSha256: params.fileSha256 ?? null,
+    },
+    Array.from(byId.values())
+  );
+  return {
+    isDuplicate: Boolean(dup),
+    reason: dup?.detail ?? null,
+  };
 }
 
 export interface FlaggedVideoReport {
@@ -815,6 +941,7 @@ export async function createStudyResource(params: {
   rewardGranted?: boolean;
   originScope?: OriginScope;
   approvalStatus?: ApprovalStatus;
+  fileSha256?: string | null;
 }): Promise<Resource> {
   const safeUserId =
     params.uploadedBy && params.uploadedBy !== ADMIN_SESSION_PROFILE_ID
@@ -830,6 +957,9 @@ export async function createStudyResource(params: {
       : safeContributorId;
   const safeSubmittedByRole =
     params.submittedByRole ?? (params.approvalStatus === 'pending' ? 'student' : null);
+
+  const rawHash = (params.fileSha256 ?? '').trim().toLowerCase();
+  const cleanFileSha256 = /^[a-f0-9]{64}$/.test(rawHash) ? rawHash : null;
 
   const resolvedMediaUrl =
     params.mediaUrl?.trim() ||
@@ -872,6 +1002,7 @@ export async function createStudyResource(params: {
     submitted_by_user_id: safeSubmittedByUserId,
     submitted_by_role: safeSubmittedByRole,
     reward_granted: params.rewardGranted === true ? true : false,
+    ...(cleanFileSha256 ? { file_sha256: cleanFileSha256 } : {}),
   };
 
   let { data, error } = await supabase
@@ -890,7 +1021,17 @@ export async function createStudyResource(params: {
     error = fallback.error;
   }
 
+  if (
+    error &&
+    (error.code === '23505' || (error.message ?? '').toLowerCase().includes('duplicate'))
+  ) {
+    throw new Error(
+      'This exact file has already been submitted to My Scholar. Duplicate uploads cannot earn +2 free days.'
+    );
+  }
+
   if (error || !data) {
+    let serverConflictMessage: string | null = null;
     try {
       const token = await getSupabaseAccessToken();
       const serverRes = await fetch('/api/resources', {
@@ -902,15 +1043,21 @@ export async function createStudyResource(params: {
         body: JSON.stringify(fullPayload),
       });
 
-      if (serverRes.ok) {
-        const resJson = (await serverRes.json()) as { resource?: Resource };
-        if (resJson.resource) {
-          data = resJson.resource as typeof data;
-          error = null;
-        }
+      const resJson = (await serverRes.json().catch(() => ({}))) as {
+        resource?: Resource;
+        error?: string;
+      };
+      if (serverRes.ok && resJson.resource) {
+        data = resJson.resource as typeof data;
+        error = null;
+      } else if (serverRes.status === 409 && resJson.error) {
+        serverConflictMessage = resJson.error;
       }
     } catch {
       // ignore server fetch errors and fall through
+    }
+    if (serverConflictMessage) {
+      throw new Error(serverConflictMessage);
     }
   }
 
@@ -923,6 +1070,7 @@ export async function createStudyResource(params: {
     ...created,
     submitted_by_user_id: created.submitted_by_user_id ?? safeSubmittedByUserId,
     submitted_by_role: created.submitted_by_role ?? safeSubmittedByRole,
+    file_sha256: created.file_sha256 ?? cleanFileSha256,
     reward_granted:
       typeof created.reward_granted === 'boolean'
         ? created.reward_granted
@@ -1237,53 +1385,109 @@ export async function searchWithGoogleGrounding(params: {
   }
 }
 
-export async function upgradeSubscriptionViaPayment(params: {
+function isMissingProviderColumnError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  if (err.code === '42703' || err.code === 'PGRST204') return true;
+  const msg = (err.message ?? '').toLowerCase();
+  return msg.includes('provider') || msg.includes('schema cache');
+}
+
+export async function submitManualCheckoutPayment(params: {
   userId: string;
-  plan: SubscriptionPlanId;
+  plan: string;
+  amountZmw: number;
   paymentMethod: PaymentMethodId;
   payerPhone: string;
-  paymentReference?: string;
-}): Promise<{ paymentId: string; profile: Profile }> {
-  const planOption = getPlanOption(params.plan);
+  paymentReference: string;
+}): Promise<{ paymentId: string; paymentReference: string }> {
+  const cleanPhone = params.payerPhone.trim();
+  const cleanRef = params.paymentReference.trim();
 
-  const { data: insertedPayment, error: insertError } = await supabase
+  if (!cleanRef) {
+    throw new Error('Transaction Reference / SMS ID is required.');
+  }
+
+  // Soft uniqueness check before insert when RLS allows reading own/matching references
+  const { data: existingRef } = await supabase
+    .from('payments')
+    .select('id')
+    .ilike('payment_reference', cleanRef)
+    .limit(1)
+    .maybeSingle();
+
+  if (existingRef?.id) {
+    throw new Error(
+      `Transaction Reference "${cleanRef}" has already been submitted. Please check your SMS or contact WhatsApp +260975431580.`
+    );
+  }
+
+  const basePayload = {
+    user_id: params.userId,
+    plan: params.plan,
+    amount_zmw: params.amountZmw,
+    payment_method: params.paymentMethod,
+    payer_phone: cleanPhone,
+    payment_reference: cleanRef,
+    status: 'pending',
+  };
+
+  let { data: insertedPayment, error: insertError } = await supabase
     .from('payments')
     .insert({
-      user_id: params.userId,
-      plan: planOption.id,
-      amount_zmw: planOption.priceZmw,
-      payment_method: params.paymentMethod,
-      payer_phone: params.payerPhone.trim(),
-      payment_reference: params.paymentReference?.trim() || null,
-      status: 'pending',
+      ...basePayload,
+      provider: params.paymentMethod,
     })
     .select('id')
     .single();
 
+  if (insertError && isMissingProviderColumnError(insertError)) {
+    const retry = await supabase
+      .from('payments')
+      .insert(basePayload)
+      .select('id')
+      .single();
+    insertedPayment = retry.data;
+    insertError = retry.error;
+  }
+
   if (insertError || !insertedPayment) {
+    if (insertError?.code === '23505') {
+      throw new Error(
+        `Transaction Reference "${cleanRef}" has already been submitted. Please check your SMS or contact WhatsApp +260975431580.`
+      );
+    }
     throw new Error(
       insertError?.message || 'Unable to record payment request. Please try again.'
     );
   }
 
-  const { error: rpcError } = await supabase.rpc('activate_subscription_from_payment', {
-    p_payment_id: insertedPayment.id,
-  });
-
-  if (rpcError) {
-    throw new Error(
-      rpcError.message || 'Payment recorded, but subscription activation failed.'
-    );
-  }
-
-  const updatedProfile = await fetchProfile(params.userId);
-  if (!updatedProfile) {
-    throw new Error('Subscription activated, but unable to reload profile.');
-  }
-
   return {
     paymentId: insertedPayment.id,
-    profile: updatedProfile,
+    paymentReference: cleanRef,
+  };
+}
+
+export async function upgradeSubscriptionViaPayment(params: {
+  userId: string;
+  plan: SubscriptionPlanId;
+  paymentMethod: PaymentMethodId;
+  payerPhone: string;
+  paymentReference: string;
+}): Promise<{ paymentId: string; paymentReference: string; status: 'pending' }> {
+  const planOption = getPlanOption(params.plan);
+  const submitted = await submitManualCheckoutPayment({
+    userId: params.userId,
+    plan: planOption.id,
+    amountZmw: planOption.priceZmw,
+    paymentMethod: params.paymentMethod,
+    payerPhone: params.payerPhone,
+    paymentReference: params.paymentReference,
+  });
+
+  return {
+    paymentId: submitted.paymentId,
+    paymentReference: submitted.paymentReference,
+    status: 'pending',
   };
 }
 
@@ -1599,15 +1803,38 @@ export async function completeTuitionBookingAndRecordCommission(
 }
 
 export async function fetchQuizlets(): Promise<Quizlet[]> {
-  const { data, error } = await supabase
-    .from('quizlets')
-    .select('id, title, course_code, topic, program_id, institution_id, questions_json, created_at')
-    .order('created_at', { ascending: false });
+  const [quizRes, starterRes] = await Promise.all([
+    supabase
+      .from('quizlets')
+      .select('id, title, course_code, topic, program_id, institution_id, questions_json, created_at')
+      .order('created_at', { ascending: false }),
+    supabase
+      .from('starter_sets')
+      .select('id, title, course_code, topic, questions_json, created_at')
+      .eq('set_type', 'quizlet')
+      .order('created_at', { ascending: false }),
+  ]);
 
-  if (error) {
-    throw new Error(`Failed to load quizlets: ${error.message}`);
+  const dbStarterQuizlets: Quizlet[] =
+    !starterRes.error && Array.isArray(starterRes.data)
+      ? starterRes.data.map((row) => ({
+          id: String(row.id),
+          title: String(row.title ?? 'Starter Quizlet'),
+          course_code: String(row.course_code ?? 'GENERAL').toUpperCase(),
+          topic: typeof row.topic === 'string' ? row.topic : null,
+          program_id: null,
+          institution_id: null,
+          questions_json: row.questions_json ?? [],
+          created_at: String(row.created_at ?? new Date().toISOString()),
+        }))
+      : [];
+
+  const combinedStarter = [...dbStarterQuizlets, ...STARTER_QUIZLETS];
+
+  if (quizRes.error) {
+    return combinedStarter;
   }
-  return (data ?? []) as Quizlet[];
+  return mergeWithStarterSeed((quizRes.data ?? []) as Quizlet[], combinedStarter);
 }
 
 export async function generateQuizlet(params: {
@@ -1731,17 +1958,41 @@ export async function generatePracticeExam(params: {
 }
 
 export async function fetchPracticeExams(): Promise<PracticeExam[]> {
-  const { data, error } = await supabase
-    .from('practice_exams')
-    .select(
-      'id, title, course_code, academic_year, duration_mins, program_id, institution_id, questions_json, created_at'
-    )
-    .order('created_at', { ascending: false });
+  const [examRes, starterRes] = await Promise.all([
+    supabase
+      .from('practice_exams')
+      .select(
+        'id, title, course_code, academic_year, duration_mins, program_id, institution_id, questions_json, created_at'
+      )
+      .order('created_at', { ascending: false }),
+    supabase
+      .from('starter_sets')
+      .select('id, title, course_code, academic_year, duration_mins, questions_json, created_at')
+      .eq('set_type', 'practice_exam')
+      .order('created_at', { ascending: false }),
+  ]);
 
-  if (error) {
-    throw new Error(`Failed to load practice exams: ${error.message}`);
+  const dbStarterExams: PracticeExam[] =
+    !starterRes.error && Array.isArray(starterRes.data)
+      ? starterRes.data.map((row) => ({
+          id: String(row.id),
+          title: String(row.title ?? 'Starter Practice Exam'),
+          course_code: String(row.course_code ?? 'GENERAL').toUpperCase(),
+          academic_year: typeof row.academic_year === 'number' ? row.academic_year : null,
+          duration_mins: typeof row.duration_mins === 'number' ? row.duration_mins : 30,
+          program_id: null,
+          institution_id: null,
+          questions_json: row.questions_json ?? [],
+          created_at: String(row.created_at ?? new Date().toISOString()),
+        }))
+      : [];
+
+  const combinedStarter = [...dbStarterExams, ...STARTER_PRACTICE_EXAMS];
+
+  if (examRes.error) {
+    return combinedStarter;
   }
-  return (data ?? []) as PracticeExam[];
+  return mergeWithStarterSeed((examRes.data ?? []) as PracticeExam[], combinedStarter);
 }
 
 export async function fetchPracticeAttempts(userId: string): Promise<PracticeAttempt[]> {
@@ -2091,9 +2342,9 @@ export async function fetchShortCourses(): Promise<ShortCourse[]> {
     .order('created_at', { ascending: false });
 
   if (error) {
-    throw new Error(`Failed to load short courses: ${error.message}`);
+    return STARTER_SHORT_COURSES;
   }
-  return (data ?? []) as ShortCourse[];
+  return mergeWithStarterSeed((data ?? []) as ShortCourse[], STARTER_SHORT_COURSES);
 }
 
 export async function fetchMyShortCourseEnrollments(
@@ -2197,6 +2448,27 @@ export interface AdminResourceRow extends Resource {
   } | null;
 }
 
+export interface AdminPaymentRecord {
+  id: string;
+  user_id: string;
+  plan: string;
+  amount_zmw: number;
+  provider?: string | null;
+  payment_method?: string | null;
+  payer_phone?: string | null;
+  payment_reference: string;
+  status: 'pending' | 'approved' | 'rejected' | string;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  created_at?: string | null;
+  payer?: {
+    id: string;
+    username: string;
+    full_name: string | null;
+    email?: string | null;
+  } | null;
+}
+
 export interface AdminOverviewPayload {
   usingServiceRole: boolean;
   counts: {
@@ -2205,6 +2477,7 @@ export interface AdminOverviewPayload {
     approvedLecturers: number;
     pendingLecturersCount: number;
     pendingContributionsCount?: number;
+    pendingPaymentsCount?: number;
     suspendedUsersCount: number;
     totalBookings: number;
     totalShortCourses: number;
@@ -2215,6 +2488,7 @@ export interface AdminOverviewPayload {
   pendingLecturers: Profile[];
   resources?: AdminResourceRow[];
   socialPosts?: SocialPost[];
+  payments?: AdminPaymentRecord[];
   finance?: {
     adminTransactions: RawAdminFinancialTransaction[];
     commissionLedger: AdminCommissionLedgerRow[];
@@ -2298,7 +2572,7 @@ export async function updateUserAccessByAdmin(
   adminToken: string,
   userId: string,
   payload: {
-    subscription_tier?: 'trial' | 'tier_1' | 'tier_2';
+    subscription_tier?: 'trial' | 'tier_2';
     role?: UserRole;
   }
 ): Promise<Profile> {
@@ -2505,6 +2779,60 @@ export async function markCommissionPaidOut(
     throw new Error(data.error || 'Unable to update commission payout status.');
   }
   return data.entry;
+}
+
+export async function decidePaymentByAdmin(
+  adminToken: string,
+  paymentId: string,
+  decision: 'approve' | 'reject'
+): Promise<{ payment: AdminPaymentRecord; updatedProfile: Profile | null }> {
+  const res = await fetch(`/api/admin/payments/${encodeURIComponent(paymentId)}/decision`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ decision }),
+  });
+  const data = (await res.json()) as {
+    payment?: AdminPaymentRecord;
+    updatedProfile?: Profile | null;
+    error?: string;
+  };
+  if (!res.ok || !data.payment) {
+    throw new Error(data.error || 'Unable to process payment decision.');
+  }
+  return {
+    payment: data.payment,
+    updatedProfile: data.updatedProfile ?? null,
+  };
+}
+
+export async function extendUserSubscriptionByAdmin(
+  adminToken: string,
+  userId: string,
+  days: number
+): Promise<{ profile: Profile; daysExtended: number }> {
+  const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}/extend-subscription`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ days }),
+  });
+  const data = (await res.json()) as {
+    profile?: Profile;
+    daysExtended?: number;
+    error?: string;
+  };
+  if (!res.ok || !data.profile) {
+    throw new Error(data.error || 'Unable to extend user subscription.');
+  }
+  return {
+    profile: data.profile,
+    daysExtended: typeof data.daysExtended === 'number' ? data.daysExtended : days,
+  };
 }
 
 const FEATURED_ITEMS_STORAGE_KEY = 'myscholar_featured_content_ids';
@@ -3053,9 +3381,393 @@ export async function leaveStudyGroup(groupId: string, userId: string): Promise<
   }
 }
 
+export async function exportOwnAccountData(profile: Profile): Promise<Record<string, unknown>> {
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+
+  const localKuzipaThreads = exportStoredThreadsForUser(profile.id);
+
+  if (session?.access_token) {
+    try {
+      const res = await fetch('/api/account/export', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+        },
+      });
+      if (res.ok) {
+        const serverData = (await res.json()) as {
+          records?: Record<string, unknown>;
+          [key: string]: unknown;
+        };
+        return {
+          ...serverData,
+          records: {
+            ...(serverData.records ?? {}),
+            kuzipaThreadsLocal: localKuzipaThreads,
+          },
+        };
+      }
+    } catch {
+      // fall through to direct user-scoped Supabase RLS queries
+    }
+  }
+
+  const [
+    attempts,
+    enrollments,
+    countdowns,
+    contributions,
+  ] = await Promise.all([
+    fetchPracticeAttempts(profile.id).catch(() => []),
+    fetchMyShortCourseEnrollments(profile.id).catch(() => []),
+    fetchExamCountdowns(profile.id).catch(() => []),
+    fetchMyContributedResources(profile.id).catch(() => []),
+  ]);
+
+  return {
+    exportedAt: new Date().toISOString(),
+    platform: 'My Scholar (Lusaka, Zambia)',
+    legalBasis: 'Zambia Data Protection Act No. 3 of 2021 — Right of Access',
+    user: {
+      id: profile.id,
+      username: profile.username,
+      email: profile.email || profile.correspondence_email || null,
+    },
+    records: {
+      profile,
+      practiceAttempts: attempts,
+      shortCourseEnrollments: enrollments,
+      examCountdowns: countdowns,
+      contributions,
+      kuzipaThreadsLocal: localKuzipaThreads,
+    },
+  };
+}
+
+export async function requestOwnAccountDeletion(params: {
+  userId: string;
+  username?: string | null;
+  email?: string | null;
+  fullName?: string | null;
+  password?: string;
+}): Promise<{
+  deletedImmediately: boolean;
+  message: string;
+  mailtoUrl: string;
+}> {
+  const mailtoUrl = buildAccountDeletionMailtoUrl({
+    userId: params.userId,
+    username: params.username,
+    email: params.email,
+    fullName: params.fullName,
+  });
+
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+
+  if (!session?.access_token) {
+    return {
+      deletedImmediately: false,
+      message:
+        'Automated instant deletion is unavailable for this session. Send your pre-filled deletion request to axiomyouthfoundation@gmail.com and it will be processed within 21 days.',
+      mailtoUrl,
+    };
+  }
+
+  const res = await fetch('/api/account/delete', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${session.access_token}`,
+    },
+    body: JSON.stringify({
+      password: params.password?.trim() ? params.password : undefined,
+      username: params.username ?? undefined,
+    }),
+  });
+
+  const payload = (await res.json().catch(() => ({}))) as {
+    status?: string;
+    message?: string;
+    error?: string;
+  };
+
+  if (res.status === 503 || payload.status === 'manual_required') {
+    return {
+      deletedImmediately: false,
+      message:
+        payload.message ||
+        payload.error ||
+        'Automated instant deletion is unavailable right now. Send your pre-filled deletion request to axiomyouthfoundation@gmail.com and it will be processed within 21 days.',
+      mailtoUrl,
+    };
+  }
+
+  if (!res.ok) {
+    throw new Error(payload.error || 'Unable to process account deletion request.');
+  }
+
+  if (payload.status === 'deleted') {
+    await supabase.auth.signOut().catch(() => undefined);
+    return {
+      deletedImmediately: true,
+      message:
+        payload.message ||
+        'Your My Scholar account and personal data have been permanently deleted.',
+      mailtoUrl,
+    };
+  }
+
+  return {
+    deletedImmediately: false,
+    message:
+      payload.message ||
+      'Your account deletion request is ready to send to axiomyouthfoundation@gmail.com. Requests are processed within 21 days under Zambia’s Data Protection Act.',
+    mailtoUrl,
+  };
+}
+
 export async function signOutUser(): Promise<void> {
   const { error } = await supabase.auth.signOut();
   if (error) {
     throw new Error(error.message);
   }
 }
+
+export async function fetchExamDraft(): Promise<unknown> {
+  const token = await getSupabaseAccessToken();
+  if (!token) return null;
+  try {
+    const res = await fetch('/api/exam-draft', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { draft?: unknown };
+    return data.draft ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveExamDraft(draft: unknown): Promise<void> {
+  const token = await getSupabaseAccessToken();
+  if (!token) return;
+  try {
+    await fetch('/api/exam-draft', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ draft }),
+    });
+  } catch {
+    // Non-fatal background save
+  }
+}
+
+export async function fetchLecturerPayoutClaims(): Promise<Array<Record<string, unknown>>> {
+  const token = await getSupabaseAccessToken();
+  if (!token) return [];
+  try {
+    const res = await fetch('/api/lecturer/payout-claims', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { claims?: Array<Record<string, unknown>> };
+    return Array.isArray(data.claims) ? data.claims : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function submitLecturerPayoutClaim(params: {
+  amountZmw: number;
+  mobileMoneyNumber: string;
+  notes?: string;
+}): Promise<Record<string, unknown>> {
+  const token = await getSupabaseAccessToken();
+  if (!token) {
+    throw new Error('Authentication required.');
+  }
+  const res = await fetch('/api/lecturer/payout-claims', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json().catch(() => ({}))) as { claim?: Record<string, unknown>; error?: string };
+  if (!res.ok || !data.claim) {
+    throw new Error(data.error || 'Unable to submit payout claim.');
+  }
+  return data.claim;
+}
+
+export async function decidePayoutClaimByAdmin(
+  adminToken: string,
+  claimId: string,
+  decision: 'approved' | 'paid' | 'rejected'
+): Promise<Record<string, unknown>> {
+  const res = await fetch(`/api/admin/payout-claims/${encodeURIComponent(claimId)}/decision`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ decision }),
+  });
+  const data = (await res.json().catch(() => ({}))) as { claim?: Record<string, unknown>; error?: string };
+  if (!res.ok || !data.claim) {
+    throw new Error(data.error || 'Unable to update payout claim decision.');
+  }
+  return data.claim;
+}
+
+export interface DmPeerProfile {
+  id: string;
+  username: string;
+  full_name: string | null;
+  role: string;
+  program_id?: string | null;
+  year_of_study?: number | null;
+  institution_name?: string | null;
+  lecturer_verified?: boolean;
+}
+
+export interface DmThread {
+  id: string;
+  user_a: string;
+  user_b: string;
+  peer: DmPeerProfile;
+  last_message_text: string | null;
+  last_message_at: string | null;
+  unread_count: number;
+  is_blocked: boolean;
+  updated_at: string;
+}
+
+export interface DmMessage {
+  id: string;
+  thread_id: string;
+  sender_id: string;
+  recipient_id: string;
+  body: string;
+  read_at: string | null;
+  created_at: string;
+}
+
+export async function fetchDmThreads(): Promise<DmThread[]> {
+  const token = await getSupabaseAccessToken();
+  if (!token) return [];
+  try {
+    const res = await fetch('/api/dm/threads', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { threads?: DmThread[] };
+    return Array.isArray(data.threads) ? data.threads : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function createOrOpenDmThread(targetUserId: string): Promise<DmThread> {
+  const token = await getSupabaseAccessToken();
+  if (!token) throw new Error('Authentication required.');
+  const res = await fetch('/api/dm/threads', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ targetUserId }),
+  });
+  const data = (await res.json().catch(() => ({}))) as { thread?: DmThread; error?: string };
+  if (!res.ok || !data.thread) {
+    throw new Error(data.error || 'Unable to open direct message thread.');
+  }
+  return data.thread;
+}
+
+export async function fetchDmMessages(threadId: string): Promise<DmMessage[]> {
+  const token = await getSupabaseAccessToken();
+  if (!token) return [];
+  try {
+    const res = await fetch(`/api/dm/threads/${encodeURIComponent(threadId)}/messages`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { messages?: DmMessage[] };
+    return Array.isArray(data.messages) ? data.messages : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function sendDmMessage(threadId: string, body: string): Promise<DmMessage> {
+  const token = await getSupabaseAccessToken();
+  if (!token) throw new Error('Authentication required.');
+  const res = await fetch(`/api/dm/threads/${encodeURIComponent(threadId)}/messages`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ body }),
+  });
+  const data = (await res.json().catch(() => ({}))) as { message?: DmMessage; error?: string; retryAfterSeconds?: number };
+  if (!res.ok || !data.message) {
+    throw new Error(data.error || 'Failed to send message.');
+  }
+  return data.message;
+}
+
+export async function markDmThreadRead(threadId: string): Promise<void> {
+  const token = await getSupabaseAccessToken();
+  if (!token) return;
+  try {
+    await fetch(`/api/dm/threads/${encodeURIComponent(threadId)}/read`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  } catch {
+    // Non-blocking
+  }
+}
+
+export async function blockDmUser(targetUserId: string, reason?: string): Promise<void> {
+  const token = await getSupabaseAccessToken();
+  if (!token) throw new Error('Authentication required.');
+  const res = await fetch('/api/dm/blocks', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ targetUserId, reason }),
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || 'Failed to block user.');
+  }
+}
+
+export async function unblockDmUser(targetUserId: string): Promise<void> {
+  const token = await getSupabaseAccessToken();
+  if (!token) throw new Error('Authentication required.');
+  const res = await fetch(`/api/dm/blocks/${encodeURIComponent(targetUserId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || 'Failed to unblock user.');
+  }
+}
+
+

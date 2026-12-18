@@ -13,6 +13,10 @@ import {
   classifyFileHubContentType,
   deriveLinkDisplayName,
   FILE_HUB_INSTITUTION_FILTERS,
+  clearFileHubSearchCaches,
+  fetchOpenAlexPapers,
+  fetchOpenLibraryBooks,
+  FILE_HUB_CACHE_TTL_MS,
   filterFileHubResources,
   filterVideoHubResources,
   findInstitutionIdForTag,
@@ -28,6 +32,62 @@ import {
   sanitizeSearchKeywords,
   validateExternalPdfLinks,
 } from './fileHubSearch';
+
+test('fetchOpenAlexPapers and fetchOpenLibraryBooks reuse 5-minute client cache cleanly', async () => {
+  assert.equal(FILE_HUB_CACHE_TTL_MS, 5 * 60_000);
+  clearFileHubSearchCaches();
+
+  let fetchCalls = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    fetchCalls += 1;
+    const url = String(input);
+    if (url.includes('openalex.org')) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              id: 'https://openalex.org/W4242',
+              title: 'Cached Macroeconomics Work',
+              publication_year: 2025,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        docs: [
+          {
+            key: '/works/OL4242W',
+            title: 'Cached Textbook',
+            author_name: ['Author A'],
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const oaFirst = await fetchOpenAlexPapers({ query: 'macroeconomics', courseCode: 'EC201' });
+    const oaSecond = await fetchOpenAlexPapers({ query: 'macroeconomics', courseCode: 'EC201' });
+    assert.equal(oaFirst.papers.length, 1);
+    assert.equal(oaSecond.papers[0].title, 'Cached Macroeconomics Work');
+    assert.equal(fetchCalls, 1);
+
+    const olFirst = await fetchOpenLibraryBooks({ query: 'macroeconomics' });
+    const olSecond = await fetchOpenLibraryBooks({ query: 'macroeconomics' });
+    assert.equal(olFirst.books.length, 1);
+    assert.equal(olSecond.books[0].title, 'Cached Textbook');
+    assert.equal(fetchCalls, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearFileHubSearchCaches();
+  }
+});
+
 
 const MOCK_INSTITUTIONS: Institution[] = [
   { id: 'inst-unza', name: 'University of Zambia', short_code: 'UNZA' },

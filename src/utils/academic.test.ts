@@ -379,7 +379,7 @@ test('filterResources filters by search (including extracted_text), category, an
 });
 
 test('getTierDisplayInfo and getEmbeddableVideoInfo map correctly', () => {
-  assert.equal(getTierDisplayInfo('tier_1').isPro, false);
+  assert.equal(getTierDisplayInfo('trial').isPro, false);
   assert.equal(getTierDisplayInfo('tier_2_pro').isPro, true);
   assert.deepEqual(getEmbeddableVideoInfo('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), {
     kind: 'youtube',

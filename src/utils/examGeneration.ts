@@ -1,4 +1,4 @@
-import type { PracticeExamQuestion, QuizletQuestion, ShortAnswerAiFeedback } from './examFolder';
+import type { PracticeExamQuestion, QuizletQuestion, ShortAnswerAiFeedback } from './examFolder.ts';
 
 export interface GenerateQuizletInput {
   topic: string;
@@ -76,6 +76,33 @@ export function cleanMarkdownArtifacts(text: string): string {
     .replace(/^#{1,6}\s*/gm, '') // Remove heading hashes
     .replace(/(^|\s)#{1,6}(?=\s|$)/g, '$1')
     .trim();
+}
+
+export function sanitizeGeneratedTitle(
+  rawTitle: string | null | undefined,
+  courseCode: string,
+  topic: string,
+  suffix: string
+): string {
+  const cleaned = cleanMarkdownArtifacts(rawTitle ?? '').replace(/^["']|["']$/g, '').trim();
+  const normalized = cleaned.toLowerCase();
+  if (
+    !cleaned ||
+    normalized === 'topic' ||
+    normalized === 'title' ||
+    normalized === 'quizlet' ||
+    normalized === 'practice exam' ||
+    normalized === 'untitled' ||
+    cleaned.length < 4
+  ) {
+    const safeCourse = (courseCode || 'GENERAL').trim().toUpperCase();
+    const cleanTopic =
+      (topic || '').trim().toLowerCase() === 'topic' || !(topic || '').trim()
+        ? 'Core Revision'
+        : topic.trim();
+    return `${safeCourse}: ${cleanTopic} ${suffix}`;
+  }
+  return cleaned;
 }
 
 export function parseJsonFromAiResponse(raw: string): unknown {
@@ -269,7 +296,11 @@ export async function generateQuizletFast(
   input: GenerateQuizletInput
 ): Promise<GeneratedQuizletResult> {
   const courseCode = (input.courseCode || 'GENERAL').trim().toUpperCase();
-  const topic = (input.topic || 'Core University Study Concepts').trim();
+  const rawTopicInput = (input.topic || '').trim();
+  const topic =
+    !rawTopicInput || rawTopicInput.toLowerCase() === 'topic'
+      ? 'Core University Study Concepts'
+      : rawTopicInput;
 
   const systemPrompt = [
     'You are Kuzipa, an expert university curriculum generator for My Scholar in Zambia.',
@@ -319,7 +350,7 @@ export async function generateQuizletFast(
 
         if (questions.length >= 3) {
           return {
-            title: parsed.title?.trim() || `${courseCode}: ${topic} Quizlet`,
+            title: sanitizeGeneratedTitle(parsed.title, courseCode, topic, 'Quizlet'),
             courseCode,
             topic,
             questions,
@@ -370,7 +401,7 @@ export async function generateQuizletFast(
 
         if (questions.length >= 3) {
           return {
-            title: parsed.title?.trim() || `${courseCode}: ${topic} Quizlet`,
+            title: sanitizeGeneratedTitle(parsed.title, courseCode, topic, 'Quizlet'),
             courseCode,
             topic,
             questions,
@@ -457,7 +488,11 @@ export async function generatePracticeExamFast(
   input: GeneratePracticeExamInput
 ): Promise<GeneratedPracticeExamResult> {
   const courseCode = (input.courseCode || 'GENERAL').trim().toUpperCase();
-  const topic = (input.topic || 'University Exam Topics').trim();
+  const rawTopicInput = (input.topic || '').trim();
+  const topic =
+    !rawTopicInput || rawTopicInput.toLowerCase() === 'topic'
+      ? 'University Exam Topics'
+      : rawTopicInput;
   const academicYear = new Date().getFullYear();
 
   const systemPrompt = [
@@ -538,7 +573,7 @@ export async function generatePracticeExamFast(
 
         if (questions.length >= 3) {
           return {
-            title: parsed.title?.trim() || `${courseCode}: ${topic} Practice Exam`,
+            title: sanitizeGeneratedTitle(parsed.title, courseCode, topic, 'Practice Exam'),
             courseCode,
             topic,
             academicYear,
@@ -613,7 +648,7 @@ export async function generatePracticeExamFast(
 
         if (questions.length >= 3) {
           return {
-            title: parsed.title?.trim() || `${courseCode}: ${topic} Practice Exam`,
+            title: sanitizeGeneratedTitle(parsed.title, courseCode, topic, 'Practice Exam'),
             courseCode,
             topic,
             academicYear,

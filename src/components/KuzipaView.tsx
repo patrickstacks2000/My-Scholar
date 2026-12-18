@@ -42,146 +42,24 @@ import {
   type Profile,
   type Resource,
 } from '../utils/academic';
+import { KUZIPA_AI_MICRO_NOTICE } from '../utils/legalDocs';
 import {
   classifyAssignmentFile,
   extractSpeechRecognitionTranscript,
   formatFileSize,
   KUZIPA_ACCEPTED_EXTENSIONS,
-  parseInlineMarkdownTokens,
-  parseMarkdownBlocks,
   rankMatchingResources,
   type KuzipaAttachmentPayload,
   type KuzipaMode,
-  type MarkdownInlineToken,
   type MatchedResourceResult,
 } from '../utils/kuzipa';
 import { stripMarkdownForSpeech } from '../utils/kuzipaVoice';
 import { computeSubscriptionState } from '../utils/subscription';
 import { extractPdfText } from '../utils/pdfExtractor';
 import type { GroundingSource } from '../utils/grounding';
+import { useAiCooldown } from '../utils/rateLimit';
 import { KuzipaLiveVoicePanel } from './KuzipaLiveVoicePanel';
-
-function renderInlineMarkdown(text: string): React.ReactNode {
-  const tokens: MarkdownInlineToken[] = parseInlineMarkdownTokens(text);
-  if (tokens.length === 0) return text;
-
-  return tokens.map((token, idx) => {
-    switch (token.type) {
-      case 'bold':
-        return (
-          <strong key={idx} className="font-semibold text-slate-950">
-            {token.text}
-          </strong>
-        );
-      case 'italic':
-        return (
-          <em key={idx} className="italic text-slate-800">
-            {token.text}
-          </em>
-        );
-      case 'code':
-        return (
-          <code
-            key={idx}
-            className="rounded bg-slate-200/75 px-1.5 py-0.5 text-[12px] font-mono text-slate-900 break-words"
-          >
-            {token.text}
-          </code>
-        );
-      case 'link':
-        return (
-          <a
-            key={idx}
-            href={token.href}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="font-medium text-[#1E3A5F] underline underline-offset-2 hover:text-[#162C49] break-all"
-          >
-            {token.text}
-          </a>
-        );
-      case 'text':
-      default:
-        return <React.Fragment key={idx}>{token.text}</React.Fragment>;
-    }
-  });
-}
-
-function FormattedKuzipaMessage({ text }: { text: string }) {
-  const blocks = parseMarkdownBlocks(text);
-  if (blocks.length === 0) {
-    return <p className="text-sm leading-relaxed break-words">{text}</p>;
-  }
-
-  return (
-    <div className="space-y-2.5 text-sm leading-relaxed text-slate-900 break-words min-w-0">
-      {blocks.map((block, index) => {
-        switch (block.type) {
-          case 'heading': {
-            const headingClasses =
-              block.level === 1
-                ? 'font-display text-base font-semibold text-slate-950 pt-1 first:pt-0 leading-snug'
-                : block.level === 2
-                  ? 'font-display text-[15px] font-semibold text-slate-950 pt-1 first:pt-0 leading-snug'
-                  : 'text-sm font-semibold text-slate-900 pt-0.5 first:pt-0 leading-snug';
-            return (
-              <h3 key={index} className={headingClasses}>
-                {renderInlineMarkdown(block.text)}
-              </h3>
-            );
-          }
-          case 'unordered_list':
-            return (
-              <ul key={index} className="list-disc pl-5 space-y-1.5 leading-relaxed">
-                {block.items.map((item, itemIdx) => (
-                  <li key={itemIdx} className="pl-0.5 break-words">
-                    {renderInlineMarkdown(item)}
-                  </li>
-                ))}
-              </ul>
-            );
-          case 'ordered_list':
-            return (
-              <ol key={index} className="list-decimal pl-5 space-y-1.5 leading-relaxed">
-                {block.items.map((item, itemIdx) => (
-                  <li key={itemIdx} className="pl-0.5 break-words">
-                    {renderInlineMarkdown(item)}
-                  </li>
-                ))}
-              </ol>
-            );
-          case 'code_block':
-            return (
-              <pre
-                key={index}
-                className="rounded-lg bg-slate-900 text-slate-100 px-3.5 py-2.5 text-xs font-mono overflow-x-auto leading-relaxed"
-              >
-                <code>{block.code}</code>
-              </pre>
-            );
-          case 'blockquote':
-            return (
-              <blockquote
-                key={index}
-                className="border-l-2 border-[#1E3A5F]/40 pl-3 text-slate-700 italic leading-relaxed"
-              >
-                {renderInlineMarkdown(block.text)}
-              </blockquote>
-            );
-          case 'hr':
-            return <hr key={index} className="border-slate-200 my-1" />;
-          case 'paragraph':
-          default:
-            return (
-              <p key={index} className="leading-relaxed break-words">
-                {renderInlineMarkdown(block.text)}
-              </p>
-            );
-        }
-      })}
-    </div>
-  );
-}
+import { MarkdownContent } from './MarkdownContent';
 
 interface KuzipaViewProps {
   profile: Profile;
@@ -380,6 +258,7 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const sendingRef = useRef<boolean>(false);
 
+  const { isCoolingDown, cooldownSeconds, startCooldown } = useAiCooldown(3000);
   const subState = computeSubscriptionState(profile);
   const speechRecognitionSupported = Boolean(getSpeechRecognitionCtor());
   const speechSynthesisSupported =
@@ -616,7 +495,7 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
     if (!trimmed && !(mode === 'assignment_assistant' && pendingAttachment)) {
       return;
     }
-    if (sendingRef.current || sending || processingAttachment) return;
+    if (sendingRef.current || sending || processingAttachment || isCoolingDown) return;
 
     if (isListening && recognitionRef.current) {
       recognitionRef.current.stop();
@@ -691,7 +570,7 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
 
       if (configured === false) {
         throw new Error(
-          'Kuzipa AI is not configured on the server yet. Add GEMINI_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY in server Secrets.'
+          'Kuzipa AI is temporarily unavailable because server AI keys are not configured.'
         );
       }
 
@@ -750,6 +629,7 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
     } finally {
       sendingRef.current = false;
       setSending(false);
+      startCooldown();
     }
   };
 
@@ -1136,8 +1016,9 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
                   <button
                     key={prompt}
                     type="button"
+                    disabled={sending || isCoolingDown}
                     onClick={() => handleSend(prompt)}
-                    className="min-w-0 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 text-xs leading-normal text-slate-700 hover:bg-white hover:border-[#1E3A5F] hover:text-slate-900 transition-colors text-left break-words"
+                    className="min-w-0 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 text-xs leading-normal text-slate-700 hover:bg-white hover:border-[#1E3A5F] hover:text-slate-900 transition-colors text-left break-words disabled:opacity-60 disabled:cursor-not-allowed"
                   >
                     {prompt}
                   </button>
@@ -1226,7 +1107,7 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
                     )}
 
                     {msg.role === 'model' ? (
-                      <FormattedKuzipaMessage text={msg.text} />
+                      <MarkdownContent text={msg.text} />
                     ) : (
                       <div className="whitespace-pre-wrap break-words leading-relaxed">{msg.text}</div>
                     )}
@@ -1352,11 +1233,11 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
                 {lastFailedPrompt && (
                   <button
                     type="button"
-                    disabled={sending}
+                    disabled={sending || isCoolingDown}
                     onClick={() => handleSend(lastFailedPrompt)}
-                    className="rounded-md border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-800 hover:bg-red-100 whitespace-nowrap"
+                    className="rounded-md border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-800 hover:bg-red-100 whitespace-nowrap disabled:opacity-50"
                   >
-                    Retry
+                    {isCoolingDown ? `Retry (${cooldownSeconds}s)` : 'Retry'}
                   </button>
                 )}
                 <button
@@ -1495,6 +1376,7 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
               type="button"
               disabled={
                 sending ||
+                isCoolingDown ||
                 processingAttachment ||
                 (!input.trim() && !(mode === 'assignment_assistant' && pendingAttachment))
               }
@@ -1506,9 +1388,12 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
               ) : (
                 <Send className="h-4 w-4" aria-hidden="true" />
               )}
-              <span>Ask Kuzipa</span>
+              <span>{sending ? 'Sending…' : isCoolingDown ? `Wait ${cooldownSeconds}s` : 'Ask Kuzipa'}</span>
             </button>
           </div>
+          <p className="mt-2.5 text-[11px] text-slate-500 leading-snug">
+            {KUZIPA_AI_MICRO_NOTICE}
+          </p>
         </div>
       </div>
       </div>

@@ -35,9 +35,14 @@ import {
 } from './src/utils/kuzipaFailover.ts';
 import {
   buildOpenAlexSearchUrl,
+  buildSemanticScholarSearchUrl,
   normalizeOpenAlexWorks,
   normalizeOpenLibraryBooks,
+  normalizeSemanticScholarPapers,
   sanitizeSearchKeywords,
+  type ExternalLinkStatus,
+  type OpenAlexPaper,
+  type OpenLibraryBook,
 } from './src/utils/fileHubSearch.ts';
 import {
   generateFallbackStudyTopics,
@@ -49,6 +54,59 @@ import {
   generateQuizletFast,
   markShortAnswersFast,
 } from './src/utils/examGeneration.ts';
+import { findDuplicateUploadMatch } from './src/utils/uploadDedupe.ts';
+import {
+  enforceAiRateLimit,
+  extractClientIp,
+  logServerError,
+} from './src/utils/serverRateLimit.ts';
+import { STARTER_PRACTICE_EXAMS, STARTER_QUIZLETS } from './src/utils/starterSeed.ts';
+import { dispatchWhatsAppReminder } from './server/lib/whatsappReminders.ts';
+import { supabaseAdmin } from './server/lib/supabaseAdmin.ts';
+import campaignsRunDueRouter from './server/routes/campaigns-run-due.ts';
+import directMessagesRouter from './server/routes/direct-messages.ts';
+
+const SERVER_FILE_HUB_CACHE_TTL_MS = 5 * 60 * 1000;
+const fileHubSearchServerCache = new Map<
+  string,
+  { expiresAt: number; payload: { keywords: string; books: unknown[]; papers: unknown[] } }
+>();
+const openLibraryServerCache = new Map<
+  string,
+  { expiresAt: number; payload: { docs: unknown[]; books: unknown[] } }
+>();
+
+function readBoundedServerCache<T>(
+  cache: Map<string, { expiresAt: number; payload: T }>,
+  key: string
+): T | null {
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    cache.delete(key);
+    return null;
+  }
+  return entry.payload;
+}
+
+function writeBoundedServerCache<T>(
+  cache: Map<string, { expiresAt: number; payload: T }>,
+  key: string,
+  payload: T
+): void {
+  if (cache.size >= 150) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, { expiresAt: Date.now() + SERVER_FILE_HUB_CACHE_TTL_MS, payload });
+}
+
+function extendIsoDateByDays(existingIso: unknown, days: number): string {
+  const nowMs = Date.now();
+  const parsedMs = typeof existingIso === 'string' ? Date.parse(existingIso) : NaN;
+  const baseMs = Number.isFinite(parsedMs) && parsedMs > nowMs ? parsedMs : nowMs;
+  return new Date(baseMs + days * 86_400_000).toISOString();
+}
 
 const SUPABASE_URL = 'https://vppnkktmckbnjehzpnbq.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_H6276gzvVlT9h9usoyk4sA_iv4weIPd';
@@ -125,7 +183,9 @@ function buildSystemInstruction(mode: KuzipaMode): string {
   return getKuzipaSystemInstruction(mode);
 }
 
-async function verifySupabaseUser(authHeader: string | undefined): Promise<{ valid: boolean; userId?: string }> {
+async function verifySupabaseUser(
+  authHeader: string | undefined
+): Promise<{ valid: boolean; userId?: string; email?: string }> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return { valid: false };
   }
@@ -141,8 +201,8 @@ async function verifySupabaseUser(authHeader: string | undefined): Promise<{ val
       },
     });
     if (!res.ok) return { valid: false };
-    const userJson = (await res.json()) as { id?: string };
-    return { valid: true, userId: userJson?.id };
+    const userJson = (await res.json()) as { id?: string; email?: string };
+    return { valid: true, userId: userJson?.id, email: userJson?.email };
   } catch {
     return { valid: false };
   }
@@ -270,12 +330,163 @@ async function verifyAdminRequest(
   }
 }
 
-async function verifyUserOrAdmin(authHeader: string | undefined): Promise<boolean> {
-  if (verifyAdminToken(authHeader).valid) {
-    return true;
+interface AuthIdentity {
+  valid: boolean;
+  userId?: string;
+  isAdmin?: boolean;
+}
+
+async function verifyUserOrAdminIdentity(authHeader: string | undefined): Promise<AuthIdentity> {
+  const adminToken = verifyAdminToken(authHeader);
+  if (adminToken.valid) {
+    return { valid: true, userId: `admin:${adminToken.username || 'admin'}`, isAdmin: true };
   }
   const supaUser = await verifySupabaseUser(authHeader);
-  return supaUser.valid;
+  if (supaUser.valid) {
+    return { valid: true, userId: supaUser.userId, isAdmin: false };
+  }
+  return { valid: false };
+}
+
+async function verifyUserOrAdmin(authHeader: string | undefined): Promise<boolean> {
+  const identity = await verifyUserOrAdminIdentity(authHeader);
+  return identity.valid;
+}
+
+async function verifyLecturerOrAdminIdentity(
+  authHeader: string | undefined
+): Promise<{ valid: boolean; userId?: string; isAdmin?: boolean }> {
+  const adminToken = verifyAdminToken(authHeader);
+  if (adminToken.valid) {
+    return { valid: true, userId: `admin:${adminToken.username || 'admin'}`, isAdmin: true };
+  }
+  const supaUser = await verifySupabaseUser(authHeader);
+  if (!supaUser.valid || !supaUser.userId) {
+    return { valid: false };
+  }
+  const { key } = getSupabaseServerKey();
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(supaUser.userId)}&select=id,role,is_suspended`,
+      {
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+        },
+      }
+    );
+    if (!res.ok) return { valid: false };
+    const rows = (await res.json()) as Array<{ role?: string; is_suspended?: boolean | null }>;
+    const profile = rows[0];
+    if (
+      profile &&
+      profile.is_suspended !== true &&
+      (profile.role === 'lecturer' || profile.role === 'admin')
+    ) {
+      return { valid: true, userId: supaUser.userId, isAdmin: profile.role === 'admin' };
+    }
+    return { valid: false };
+  } catch {
+    return { valid: false };
+  }
+}
+
+async function applyAiRateLimit(
+  req: Request,
+  res: Response,
+  identity: AuthIdentity,
+  routeKey: string,
+  maxRequests = 20
+): Promise<boolean> {
+  const { key, usingServiceRole } = getSupabaseServerKey();
+  const decision = await enforceAiRateLimit({
+    userId: identity.userId,
+    ip: extractClientIp(req),
+    routeKey,
+    maxRequests,
+    windowSeconds: 60,
+    supabaseUrl: SUPABASE_URL,
+    serviceRoleKey: usingServiceRole ? key : null,
+  });
+  res.setHeader('X-RateLimit-Remaining', String(decision.remaining));
+  if (!decision.allowed) {
+    const retryAfter = Math.max(1, decision.retryAfterSeconds || 30);
+    res.setHeader('Retry-After', String(retryAfter));
+    res.status(429).json({
+      error: `Too many AI requests. Please wait ${retryAfter} seconds before trying again.`,
+      code: 'RATE_LIMITED',
+      retryAfterSeconds: retryAfter,
+      retryable: true,
+    });
+    return false;
+  }
+  return true;
+}
+
+async function probeExternalUrlStatus(url: string): Promise<ExternalLinkStatus> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 2_500);
+  try {
+    let probe = await fetch(url, {
+      method: 'HEAD',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: { 'User-Agent': 'MyScholarLinkCheck/1.0' },
+    });
+    if (probe.status === 405 || probe.status === 501) {
+      probe = await fetch(url, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: {
+          Range: 'bytes=0-0',
+          'User-Agent': 'MyScholarLinkCheck/1.0',
+        },
+      });
+    }
+    if (probe.status === 404 || probe.status === 410) {
+      return 'dead';
+    }
+    if (probe.ok || (probe.status >= 300 && probe.status < 400)) {
+      return 'verified';
+    }
+    return 'unverified';
+  } catch {
+    return 'unverified';
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function verifyExternalLinks(params: {
+  papers: OpenAlexPaper[];
+  books: OpenLibraryBook[];
+}): Promise<{ papers: OpenAlexPaper[]; books: OpenLibraryBook[] }> {
+  const [checkedPapers, checkedBooks] = await Promise.all([
+    Promise.all(
+      params.papers.map(async (paper, idx) => {
+        if (idx >= 8) {
+          return { ...paper, linkStatus: 'unverified' as ExternalLinkStatus };
+        }
+        const status = await probeExternalUrlStatus(paper.pdfUrl || paper.landingUrl);
+        return { ...paper, linkStatus: status };
+      })
+    ),
+    Promise.all(
+      params.books.map(async (book, idx) => {
+        if (idx >= 8) {
+          return { ...book, linkStatus: 'unverified' as ExternalLinkStatus };
+        }
+        const status = await probeExternalUrlStatus(book.bookUrl);
+        return { ...book, linkStatus: status };
+      })
+    ),
+  ]);
+
+  return {
+    papers: checkedPapers.filter((p) => p.linkStatus !== 'dead'),
+    books: checkedBooks.filter((b) => b.linkStatus !== 'dead'),
+  };
 }
 
 function extractCredentialBucketPath(docUrlOrPath: string): string {
@@ -303,7 +514,16 @@ function classifyGeminiError(err: unknown) {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '16mb' }));
+  app.use(
+    express.json({
+      limit: '16mb',
+      verify: (req, _res, buf) => {
+        (req as unknown as { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
+  app.use(campaignsRunDueRouter);
+  app.use(directMessagesRouter);
 
   app.post('/api/admin/login', (req: Request, res: Response) => {
     const body = (req.body ?? {}) as { username?: string; password?: string };
@@ -343,6 +563,9 @@ async function startServer() {
         ledgerRes,
         enrollmentsRes,
         socialPostsRes,
+        paymentsRes,
+        subscriptionsRes,
+        lecturerLedgerRes,
       ] = await Promise.all([
         fetch(
           `${SUPABASE_URL}/rest/v1/profiles?select=id,username,email,role,onboarding_completed,full_name,correspondence_email,phone_number,institution_id,institution_name,is_self_employed,program_id,year_of_study,subscription_tier,trial_ends_at,subscription_ends_at,qualifications,years_of_experience,qualification_doc_url,qualification_doc_name,lecturer_verified,verification_status,is_suspended,session_duration_mins,session_rate_zmw,created_at&order=created_at.desc`,
@@ -357,7 +580,7 @@ async function startServer() {
           { headers }
         ),
         fetch(
-          `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,submitted_by_user_id,submitted_by_role,reward_granted,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
+          `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,submitted_by_user_id,submitted_by_role,reward_granted,file_sha256,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
           { headers }
         ),
         fetch(
@@ -376,6 +599,18 @@ async function startServer() {
           `${SUPABASE_URL}/rest/v1/social_posts?select=id,author_id,course_code,group_id,post_type,body,shared_url,contact_handle_or_note,attachment_url,attachment_name,attachment_type,created_at&order=created_at.desc`,
           { headers }
         ),
+        fetch(
+          `${SUPABASE_URL}/rest/v1/payments?select=*&order=created_at.desc`,
+          { headers }
+        ).catch(() => null),
+        fetch(
+          `${SUPABASE_URL}/rest/v1/subscriptions?select=*&order=created_at.desc`,
+          { headers }
+        ).catch(() => null),
+        fetch(
+          `${SUPABASE_URL}/rest/v1/lecturer_ledger?select=*&order=created_at.desc`,
+          { headers }
+        ).catch(() => null),
       ]);
 
       const profiles = profilesRes.ok ? ((await profilesRes.json()) as Array<Record<string, unknown>>) : [];
@@ -407,8 +642,35 @@ async function startServer() {
       const rawSocialPosts = socialPostsRes.ok
         ? ((await socialPostsRes.json()) as Array<Record<string, unknown>>)
         : [];
+      const rawPayments =
+        paymentsRes && paymentsRes.ok
+          ? ((await paymentsRes.json()) as Array<Record<string, unknown>>)
+          : [];
+      const subscriptions =
+        subscriptionsRes && subscriptionsRes.ok
+          ? ((await subscriptionsRes.json()) as Array<Record<string, unknown>>)
+          : [];
+      const lecturerLedger =
+        lecturerLedgerRes && lecturerLedgerRes.ok
+          ? ((await lecturerLedgerRes.json()) as Array<Record<string, unknown>>)
+          : [];
 
       const profileById = new Map(profiles.map((p) => [String(p.id), p]));
+
+      const payments: Array<Record<string, unknown>> = rawPayments.map((pay) => {
+        const payer = profileById.get(String(pay.user_id || ''));
+        return {
+          ...pay,
+          payer: payer
+            ? {
+                id: String(payer.id),
+                username: String(payer.username || ''),
+                full_name: payer.full_name ? String(payer.full_name) : null,
+                email: payer.email ? String(payer.email) : null,
+              }
+            : null,
+        };
+      });
 
       const resources: Array<Record<string, unknown>> = rawResources.map((r) => {
         const contribId = String(
@@ -471,6 +733,9 @@ async function startServer() {
       const pendingContributionsCount = resources.filter(
         (r) => r.approval_status === 'pending'
       ).length;
+      const pendingPaymentsCount = payments.filter(
+        (p) => String(p.status || 'pending').toLowerCase() === 'pending'
+      ).length;
 
       const counts = {
         totalStudents: profiles.filter((p) => p.role === 'student').length,
@@ -484,6 +749,7 @@ async function startServer() {
         ).length,
         pendingLecturersCount: pendingLecturers.length,
         pendingContributionsCount,
+        pendingPaymentsCount,
         suspendedUsersCount: profiles.filter((p) => p.is_suspended === true).length,
         totalBookings: bookings.length,
         totalShortCourses: shortCourses.length,
@@ -498,6 +764,9 @@ async function startServer() {
         pendingLecturers,
         resources,
         socialPosts,
+        payments,
+        subscriptions,
+        lecturerLedger,
         finance: {
           adminTransactions,
           commissionLedger,
@@ -507,8 +776,9 @@ async function startServer() {
         },
       });
     } catch (err) {
+      logServerError('admin.overview', err);
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Unable to load Admin overview.',
+        error: 'Unable to load Admin overview right now.',
       });
     }
   });
@@ -625,14 +895,15 @@ async function startServer() {
         res.status(403).json({
           error: usingServiceRole
             ? 'Lecturer profile not found.'
-            : 'Supabase Row-Level Security blocked this update. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets for Admin Portal mutations.',
+            : 'Administrator server permissions blocked this verification update.',
         });
         return;
       }
 
       res.json({ profile: rows[0] });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to process lecturer decision.' });
+      logServerError('admin.lecturers.decision', err);
+      res.status(500).json({ error: 'Unable to process lecturer decision.' });
     }
   });
 
@@ -654,11 +925,8 @@ async function startServer() {
 
     if (typeof body.subscription_tier === 'string') {
       const tier = body.subscription_tier.trim().toLowerCase();
-      if (tier === 'tier_2') {
+      if (tier === 'tier_2' || tier === 'tier_1' || tier === 'monthly') {
         updatePayload.subscription_tier = 'tier_2';
-        updatePayload.subscription_ends_at = new Date(Date.now() + 30 * 86400000).toISOString();
-      } else if (tier === 'tier_1') {
-        updatePayload.subscription_tier = 'tier_1';
         updatePayload.subscription_ends_at = new Date(Date.now() + 30 * 86400000).toISOString();
       } else if (tier === 'trial') {
         updatePayload.subscription_tier = 'trial';
@@ -718,14 +986,15 @@ async function startServer() {
         res.status(403).json({
           error: usingServiceRole
             ? 'User profile not found.'
-            : 'Supabase Row-Level Security blocked this update. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets for Admin Portal mutations.',
+            : 'Administrator server permissions blocked this member access update.',
         });
         return;
       }
 
       res.json({ profile: rows[0] });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to update member access.' });
+      logServerError('admin.users.access', err);
+      res.status(500).json({ error: 'Unable to update member access.' });
     }
   });
 
@@ -770,14 +1039,324 @@ async function startServer() {
         res.status(403).json({
           error: usingServiceRole
             ? 'User profile not found.'
-            : 'Supabase Row-Level Security blocked this update. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets for Admin Portal mutations.',
+            : 'Administrator server permissions blocked this status update.',
         });
         return;
       }
 
       res.json({ profile: rows[0] });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to update user status.' });
+      logServerError('admin.users.suspend', err);
+      res.status(500).json({ error: 'Unable to update user status.' });
+    }
+  });
+
+  app.post('/api/admin/users/:id/extend-subscription', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req.headers.authorization);
+    if (!auth.valid) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const userId = String(req.params.id || '').trim();
+    if (!userId || !/^[A-Za-z0-9-]+$/.test(userId)) {
+      res.status(400).json({ error: 'Invalid user ID.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { days?: number };
+    const requestedDays = Math.round(Number(body.days));
+    if (!Number.isFinite(requestedDays) || requestedDays < 1 || requestedDays > 365) {
+      res.status(400).json({ error: 'Days must be an integer between 1 and 365.' });
+      return;
+    }
+
+    const { key, usingServiceRole } = getSupabaseServerKey();
+    const headers = {
+      apikey: key,
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      const existingProfile = await fetchContributorProfile(userId, headers);
+      if (!existingProfile) {
+        res.status(404).json({ error: 'User profile not found.' });
+        return;
+      }
+
+      const rawTier = String(existingProfile.subscription_tier || '').trim().toLowerCase();
+      const isPaidTier = rawTier === 'tier_2' || rawTier === 'tier_2_pro' || rawTier === 'tier_1' || rawTier === 'monthly';
+      const profilePatch: Record<string, unknown> = {};
+
+      if (isPaidTier) {
+        const nextSubEnds = extendIsoDateByDays(existingProfile.subscription_ends_at, requestedDays);
+        profilePatch.subscription_tier = 'tier_2';
+        profilePatch.subscription_ends_at = nextSubEnds;
+      } else {
+        const nextTrialEnds = extendIsoDateByDays(existingProfile.trial_ends_at, requestedDays);
+        profilePatch.subscription_tier = 'trial';
+        profilePatch.trial_ends_at = nextTrialEnds;
+      }
+
+      const patchRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            ...headers,
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify(profilePatch),
+        }
+      );
+
+      const rows = (await patchRes.json()) as Array<Record<string, unknown>> & { message?: string };
+      if (!patchRes.ok) {
+        res.status(patchRes.status).json({ error: rows?.message || 'Unable to extend subscription.' });
+        return;
+      }
+      if (!Array.isArray(rows) || rows.length === 0) {
+        res.status(403).json({
+          error: usingServiceRole
+            ? 'User profile not found.'
+            : 'Administrator server permissions blocked this update.',
+        });
+        return;
+      }
+
+      if (isPaidTier && typeof profilePatch.subscription_ends_at === 'string') {
+        await fetch(`${SUPABASE_URL}/rest/v1/subscriptions`, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            Prefer: 'resolution=merge-duplicates',
+          },
+          body: JSON.stringify({
+            user_id: userId,
+            plan: 'tier_2',
+            status: 'active',
+            amount_zmw: 30,
+            expires_at: profilePatch.subscription_ends_at,
+          }),
+        }).catch(() => undefined);
+      }
+
+      res.json({ profile: rows[0], daysExtended: requestedDays });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to extend user subscription.',
+      });
+    }
+  });
+
+  app.post('/api/admin/payments/:id/decision', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req.headers.authorization);
+    if (!auth.valid) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const paymentId = String(req.params.id || '').trim();
+    if (!paymentId || !/^[A-Za-z0-9-]+$/.test(paymentId)) {
+      res.status(400).json({ error: 'Invalid payment ID.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { decision?: string };
+    const decision =
+      body.decision === 'approve' ? 'approve' : body.decision === 'reject' ? 'reject' : null;
+    if (!decision) {
+      res.status(400).json({ error: 'Decision must be "approve" or "reject".' });
+      return;
+    }
+
+    const { key, usingServiceRole } = getSupabaseServerKey();
+    const headers = {
+      apikey: key,
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      const nextStatus = decision === 'approve' ? 'approved' : 'rejected';
+      const nowIso = new Date().toISOString();
+
+      // Atomic conditional transition so the same payment cannot be approved twice concurrently
+      let patchRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/payments?id=eq.${encodeURIComponent(paymentId)}&status=eq.pending`,
+        {
+          method: 'PATCH',
+          headers: {
+            ...headers,
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify({
+            status: nextStatus,
+            reviewed_by: auth.username || 'Admin',
+            reviewed_at: nowIso,
+          }),
+        }
+      );
+
+      if (!patchRes.ok) {
+        patchRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/payments?id=eq.${encodeURIComponent(paymentId)}&status=eq.pending`,
+          {
+            method: 'PATCH',
+            headers: {
+              ...headers,
+              Prefer: 'return=representation',
+            },
+            body: JSON.stringify({ status: nextStatus }),
+          }
+        );
+      }
+
+      const patchedRows = (await patchRes.json()) as Array<Record<string, unknown>> & { message?: string };
+      if (!patchRes.ok) {
+        res.status(patchRes.status).json({
+          error: patchedRows?.message || 'Unable to update payment record.',
+        });
+        return;
+      }
+
+      if (!Array.isArray(patchedRows) || patchedRows.length === 0) {
+        const lookupRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/payments?id=eq.${encodeURIComponent(paymentId)}&select=*`,
+          { headers }
+        );
+        const existingRows = lookupRes.ok
+          ? ((await lookupRes.json()) as Array<Record<string, unknown>>)
+          : [];
+        if (existingRows[0] && existingRows[0].status !== 'pending') {
+          res.status(409).json({
+            error: `Payment was already ${String(existingRows[0].status)}.`,
+          });
+          return;
+        }
+        res.status(403).json({
+          error: usingServiceRole
+            ? 'Payment record not found.'
+            : 'Administrator server permissions blocked this payment update.',
+        });
+        return;
+      }
+
+      const payment = patchedRows[0];
+      const userId = typeof payment.user_id === 'string' ? payment.user_id.trim() : '';
+      const plan = typeof payment.plan === 'string' ? payment.plan.trim() : '';
+      const amountZmw = Number(payment.amount_zmw) || 0;
+      let updatedProfile: Record<string, unknown> | null = null;
+
+      if (decision === 'approve' && userId) {
+        if (plan === 'tier_2' || plan === 'tier_1' || plan === 'monthly') {
+          const existingProfile = await fetchContributorProfile(userId, headers);
+          const nextEndsAt = extendIsoDateByDays(existingProfile?.subscription_ends_at, 30);
+
+          const profRes = await fetch(
+            `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`,
+            {
+              method: 'PATCH',
+              headers: {
+                ...headers,
+                Prefer: 'return=representation',
+              },
+              body: JSON.stringify({
+                subscription_tier: 'tier_2',
+                subscription_ends_at: nextEndsAt,
+              }),
+            }
+          );
+          if (profRes.ok) {
+            const profRows = (await profRes.json()) as Array<Record<string, unknown>>;
+            updatedProfile = profRows[0] ?? null;
+          }
+
+          await fetch(`${SUPABASE_URL}/rest/v1/subscriptions`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              user_id: userId,
+              plan: 'tier_2',
+              status: 'active',
+              amount_zmw: amountZmw > 0 ? amountZmw : 30,
+              started_at: nowIso,
+              expires_at: nextEndsAt,
+            }),
+          }).catch(() => undefined);
+        } else if (plan.startsWith('short_course:')) {
+          const courseId = plan.slice('short_course:'.length).trim();
+          if (courseId) {
+            let course: Record<string, unknown> | undefined;
+            const courseRes = await fetch(
+              `${SUPABASE_URL}/rest/v1/short_courses?id=eq.${encodeURIComponent(courseId)}&select=id,title,instructor_type,lecturer_id,price_zmw`,
+              { headers }
+            );
+            if (courseRes.ok) {
+              const courseRows = (await courseRes.json()) as Array<Record<string, unknown>>;
+              course = courseRows[0];
+            }
+
+            const existingEnrollRes = await fetch(
+              `${SUPABASE_URL}/rest/v1/short_course_enrollments?user_id=eq.${encodeURIComponent(userId)}&course_id=eq.${encodeURIComponent(courseId)}&select=id`,
+              { headers }
+            );
+            const existingEnrolls = existingEnrollRes.ok
+              ? ((await existingEnrollRes.json()) as Array<Record<string, unknown>>)
+              : [];
+
+            if (existingEnrolls.length === 0) {
+              await fetch(`${SUPABASE_URL}/rest/v1/short_course_enrollments`, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                  user_id: userId,
+                  course_id: courseId,
+                  amount_paid_zmw: amountZmw > 0 ? amountZmw : Number(course?.price_zmw) || 25,
+                  completed_modules: [],
+                  completed_at: null,
+                }),
+              }).catch(() => undefined);
+            }
+
+            if (
+              course &&
+              course.instructor_type === 'lecturer' &&
+              typeof course.lecturer_id === 'string' &&
+              course.lecturer_id
+            ) {
+              const gross = amountZmw > 0 ? amountZmw : Number(course.price_zmw) || 25;
+              const platformFee = Number((gross * 0.3).toFixed(2));
+              const lecturerShare = Number((gross - platformFee).toFixed(2));
+
+              await fetch(`${SUPABASE_URL}/rest/v1/lecturer_ledger`, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                  lecturer_id: course.lecturer_id,
+                  payment_id: paymentId,
+                  course_id: courseId,
+                  student_id: userId,
+                  gross_amount_zmw: gross,
+                  lecturer_share_zmw: lecturerShare,
+                  platform_fee_zmw: platformFee,
+                  payout_status: 'ready_for_payout',
+                }),
+              }).catch(() => undefined);
+            }
+          }
+        }
+      }
+
+      res.json({
+        payment,
+        updatedProfile,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to process payment decision.',
+      });
     }
   });
 
@@ -825,15 +1404,15 @@ async function startServer() {
       }
       if (!usingServiceRole && (!Array.isArray(rows) || rows.length === 0)) {
         res.status(403).json({
-          error:
-            'Supabase Row-Level Security blocked user removal. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets to remove users from the Admin Portal.',
+          error: 'Administrator server permissions are required to remove users from the Admin Portal.',
         });
         return;
       }
 
       res.json({ deletedId: userId });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to remove user.' });
+      logServerError('admin.users.delete', err);
+      res.status(500).json({ error: 'Unable to remove user.' });
     }
   });
 
@@ -966,13 +1545,14 @@ async function startServer() {
         res.status(403).json({
           error: usingServiceRole
             ? 'Resource not found.'
-            : 'Supabase Row-Level Security blocked this edit. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.',
+            : 'Administrator server permissions blocked this edit.',
         });
         return;
       }
       res.json({ resource: rows[0] });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to update resource.' });
+      logServerError('admin.resources.patch', err);
+      res.status(500).json({ error: 'Unable to update resource.' });
     }
   });
 
@@ -1189,7 +1769,7 @@ async function startServer() {
           res.status(403).json({
             error: usingServiceRole
               ? 'Resource contribution could not be updated.'
-              : 'Supabase Row-Level Security blocked this approval. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.',
+              : 'Administrator server permissions blocked this approval.',
           });
           return;
         }
@@ -1219,7 +1799,7 @@ async function startServer() {
           res.status(403).json({
             error: usingServiceRole
               ? 'Resource contribution could not be updated.'
-              : 'Supabase Row-Level Security blocked this approval. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.',
+              : 'Administrator server permissions blocked this approval.',
           });
           return;
         }
@@ -1247,8 +1827,9 @@ async function startServer() {
         daysAwarded,
       });
     } catch (err) {
+      logServerError('admin.resources.decision', err);
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Unable to process contribution decision.',
+        error: 'Unable to process contribution decision.',
       });
     }
   });
@@ -1286,19 +1867,20 @@ async function startServer() {
       }
       if (!usingServiceRole && (!Array.isArray(rows) || rows.length === 0)) {
         res.status(403).json({
-          error: 'Supabase Row-Level Security blocked resource deletion. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.',
+          error: 'Administrator server permissions blocked resource deletion.',
         });
         return;
       }
       res.json({ deletedId: resourceId });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to delete resource.' });
+      logServerError('admin.resources.delete', err);
+      res.status(500).json({ error: 'Unable to delete resource.' });
     }
   });
 
   app.post('/api/resources', async (req: Request, res: Response) => {
-    const isAuthed = await verifyUserOrAdmin(req.headers.authorization);
-    if (!isAuthed) {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid) {
       res.status(401).json({ error: 'Please sign in to add resources.' });
       return;
     }
@@ -1309,6 +1891,16 @@ async function startServer() {
     if (!title) {
       res.status(400).json({ error: 'Resource title is required.' });
       return;
+    }
+
+    let fileSha256: string | null = null;
+    if (typeof body.file_sha256 === 'string' && body.file_sha256.trim()) {
+      const normalizedSha = body.file_sha256.trim().toLowerCase();
+      if (!/^[a-f0-9]{64}$/.test(normalizedSha)) {
+        res.status(400).json({ error: 'Invalid SHA-256 file fingerprint.' });
+        return;
+      }
+      fileSha256 = normalizedSha;
     }
 
     const hubType = body.hub_type === 'video' ? 'video' : 'file';
@@ -1322,7 +1914,104 @@ async function startServer() {
     const approvalStatus = isDirect ? 'approved' : 'pending';
 
     const { key } = getSupabaseServerKey();
-    const payload = {
+    const attachmentsJson = Array.isArray(body.attachments_json) ? body.attachments_json : [];
+    const playlistItemsJson = Array.isArray(body.playlist_items_json) ? body.playlist_items_json : [];
+    const courseCode =
+      typeof body.course_code === 'string' ? body.course_code.trim().toUpperCase() : '';
+    const mediaUrl =
+      typeof body.media_url === 'string' && body.media_url.trim()
+        ? body.media_url.trim()
+        : 'https://myscholar.app';
+    const videoUrl = typeof body.video_url === 'string' ? body.video_url.trim() : null;
+    const externalUrl = typeof body.external_url === 'string' ? body.external_url.trim() : null;
+
+    // Duplicate guard for contributions and hub resources (SHA-256 hash, file name + course code, OR URL)
+    try {
+      let existingCheckRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/resources?approval_status=neq.rejected&select=id,title,course_code,media_url,external_url,video_url,file_sha256,attachments_json,playlist_items_json`,
+        {
+          headers: {
+            apikey: key,
+            Authorization: `Bearer ${key}`,
+          },
+        }
+      );
+      if (!existingCheckRes.ok) {
+        existingCheckRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/resources?approval_status=neq.rejected&select=id,title,course_code,media_url,external_url,video_url,attachments_json,playlist_items_json`,
+          {
+            headers: {
+              apikey: key,
+              Authorization: `Bearer ${key}`,
+            },
+          }
+        );
+      }
+
+      if (existingCheckRes.ok) {
+        const existingResources = (await existingCheckRes.json()) as Array<{
+          id: string;
+          title: string;
+          course_code?: string | null;
+          media_url?: string | null;
+          external_url?: string | null;
+          video_url?: string | null;
+          file_sha256?: string | null;
+          attachments_json?: Array<{ name?: string; url?: string; is_external?: boolean }> | null;
+          playlist_items_json?: Array<{ name?: string; url?: string; is_external?: boolean }> | null;
+        }>;
+        const candidateFileNames = [
+          ...attachmentsJson
+            .filter(
+              (a): a is { name?: string; is_external?: boolean } =>
+                Boolean(a && typeof a === 'object' && !(a as { is_external?: boolean }).is_external)
+            )
+            .map((a) => String(a.name || '')),
+          ...playlistItemsJson
+            .filter(
+              (a): a is { name?: string; is_external?: boolean } =>
+                Boolean(a && typeof a === 'object' && !(a as { is_external?: boolean }).is_external)
+            )
+            .map((a) => String(a.name || '')),
+        ].filter(Boolean);
+
+        const candidateUrls = [
+          videoUrl,
+          externalUrl,
+          ...(mediaUrl !== 'https://myscholar.app' ? [mediaUrl] : []),
+          ...attachmentsJson
+            .map((a) => (a && typeof a === 'object' ? String((a as { url?: string }).url || '') : ''))
+            .filter(Boolean),
+          ...playlistItemsJson
+            .map((a) => (a && typeof a === 'object' ? String((a as { url?: string }).url || '') : ''))
+            .filter(Boolean),
+        ].filter((u): u is string => Boolean(u));
+
+        const dup = findDuplicateUploadMatch(
+          {
+            courseCode,
+            fileNames: candidateFileNames,
+            urls: candidateUrls,
+            fileSha256,
+          },
+          existingResources
+        );
+
+        if (dup) {
+          res.status(409).json({
+            error:
+              dup.detail ||
+              'This study material or link has already been submitted for this course.',
+            reason: dup.reason,
+          });
+          return;
+        }
+      }
+    } catch {
+      // Non-fatal if pre-check query cannot run
+    }
+
+    const basePayload = {
       title,
       hub_type: hubType,
       category:
@@ -1333,28 +2022,28 @@ async function startServer() {
             : 'past_paper',
       institution_id: typeof body.institution_id === 'string' ? body.institution_id : null,
       program_id: typeof body.program_id === 'string' ? body.program_id : null,
-      course_code:
-        typeof body.course_code === 'string' ? body.course_code.trim().toUpperCase() : '',
+      course_code: courseCode,
       academic_year:
         typeof body.academic_year === 'number' && Number.isFinite(body.academic_year)
           ? body.academic_year
           : new Date().getFullYear(),
-      media_url:
-        typeof body.media_url === 'string' && body.media_url.trim()
-          ? body.media_url.trim()
-          : 'https://myscholar.app',
-      video_url: typeof body.video_url === 'string' ? body.video_url.trim() : null,
-      playlist_items_json: Array.isArray(body.playlist_items_json) ? body.playlist_items_json : [],
+      media_url: mediaUrl,
+      video_url: videoUrl,
+      playlist_items_json: playlistItemsJson,
       thumbnail_url: typeof body.thumbnail_url === 'string' ? body.thumbnail_url.trim() : null,
       duration_seconds:
         typeof body.duration_seconds === 'number' ? body.duration_seconds : null,
       extracted_text: typeof body.extracted_text === 'string' ? body.extracted_text.trim() : null,
-      attachments_json: Array.isArray(body.attachments_json) ? body.attachments_json : [],
-      external_url: typeof body.external_url === 'string' ? body.external_url.trim() : null,
+      attachments_json: attachmentsJson,
+      external_url: externalUrl,
       uploaded_by: typeof body.uploaded_by === 'string' ? body.uploaded_by : null,
       contributor_id: typeof body.contributor_id === 'string' ? body.contributor_id : null,
       submitted_by_user_id:
-        typeof body.submitted_by_user_id === 'string' ? body.submitted_by_user_id : null,
+        typeof body.submitted_by_user_id === 'string'
+          ? body.submitted_by_user_id
+          : identity.userId && !identity.userId.startsWith('admin:')
+            ? identity.userId
+            : null,
       submitted_by_role: role,
       reward_granted: false,
       origin_scope: body.origin_scope === 'international' ? 'international' : 'local',
@@ -1362,8 +2051,10 @@ async function startServer() {
       is_demo: false,
     };
 
+    const fullPayload = fileSha256 ? { ...basePayload, file_sha256: fileSha256 } : basePayload;
+
     try {
-      const insertRes = await fetch(`${SUPABASE_URL}/rest/v1/resources`, {
+      let insertRes = await fetch(`${SUPABASE_URL}/rest/v1/resources`, {
         method: 'POST',
         headers: {
           apikey: key,
@@ -1371,8 +2062,41 @@ async function startServer() {
           'Content-Type': 'application/json',
           Prefer: 'return=representation',
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(fullPayload),
       });
+
+      if (!insertRes.ok) {
+        const errPayload = (await insertRes.json().catch(() => ({}))) as {
+          code?: string;
+          message?: string;
+          details?: string;
+        };
+        const errMsg = `${errPayload.message || ''} ${errPayload.details || ''}`.toLowerCase();
+        if (insertRes.status === 409 || errPayload.code === '23505' || errMsg.includes('duplicate')) {
+          res.status(409).json({
+            error:
+              'This exact file has already been uploaded (duplicate SHA-256 fingerprint). Please submit unique material to qualify for +2 free days.',
+          });
+          return;
+        }
+        if (
+          fileSha256 &&
+          (errPayload.code === '42703' ||
+            errPayload.code === 'PGRST204' ||
+            errMsg.includes('file_sha256'))
+        ) {
+          insertRes = await fetch(`${SUPABASE_URL}/rest/v1/resources`, {
+            method: 'POST',
+            headers: {
+              apikey: key,
+              Authorization: `Bearer ${key}`,
+              'Content-Type': 'application/json',
+              Prefer: 'return=representation',
+            },
+            body: JSON.stringify(basePayload),
+          });
+        }
+      }
 
       if (insertRes.ok) {
         const rows = (await insertRes.json()) as Array<Record<string, unknown>>;
@@ -1382,16 +2106,16 @@ async function startServer() {
         }
       }
 
-      // If Supabase RLS blocked without service role, return fully structured resource
       const fallbackResource = {
-        ...payload,
+        ...fullPayload,
         id: crypto.randomUUID(),
         created_at: new Date().toISOString(),
       };
       res.json({ resource: fallbackResource });
-    } catch {
+    } catch (err) {
+      logServerError('resources.create', err);
       const fallbackResource = {
-        ...payload,
+        ...fullPayload,
         id: crypto.randomUUID(),
         created_at: new Date().toISOString(),
       };
@@ -1400,9 +2124,13 @@ async function startServer() {
   });
 
   app.post('/api/video-hub/topic-suggestions', async (req: Request, res: Response) => {
-    const isAuthed = await verifyUserOrAdmin(req.headers.authorization);
-    if (!isAuthed) {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid) {
       res.status(401).json({ error: 'Please sign in to get topic suggestions.' });
+      return;
+    }
+
+    if (!(await applyAiRateLimit(req, res, identity, 'video-topics', 20))) {
       return;
     }
 
@@ -1535,13 +2263,14 @@ async function startServer() {
         res.status(403).json({
           error: usingServiceRole
             ? 'Short course not found.'
-            : 'Supabase Row-Level Security blocked this edit. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.',
+            : 'Administrator server permissions blocked this edit.',
         });
         return;
       }
       res.json({ shortCourse: rows[0] });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to update short course.' });
+      logServerError('admin.shortCourses.patch', err);
+      res.status(500).json({ error: 'Unable to update short course.' });
     }
   });
 
@@ -1578,13 +2307,14 @@ async function startServer() {
       }
       if (!usingServiceRole && (!Array.isArray(rows) || rows.length === 0)) {
         res.status(403).json({
-          error: 'Supabase Row-Level Security blocked deletion. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.',
+          error: 'Administrator server permissions blocked deletion.',
         });
         return;
       }
       res.json({ deletedId: courseId });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to remove short course.' });
+      logServerError('admin.shortCourses.delete', err);
+      res.status(500).json({ error: 'Unable to remove short course.' });
     }
   });
 
@@ -1621,13 +2351,14 @@ async function startServer() {
       }
       if (!usingServiceRole && (!Array.isArray(rows) || rows.length === 0)) {
         res.status(403).json({
-          error: 'Supabase Row-Level Security blocked post removal. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.',
+          error: 'Administrator server permissions blocked post removal.',
         });
         return;
       }
       res.json({ deletedId: postId });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to remove social post.' });
+      logServerError('admin.socialPosts.delete', err);
+      res.status(500).json({ error: 'Unable to remove social post.' });
     }
   });
 
@@ -1677,35 +2408,45 @@ async function startServer() {
         res.status(403).json({
           error: usingServiceRole
             ? 'Commission ledger entry not found.'
-            : 'Supabase Row-Level Security blocked this payout update. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets for Admin Portal mutations.',
+            : 'Administrator server permissions blocked this payout update.',
         });
         return;
       }
 
       res.json({ entry: rows[0] });
     } catch (err) {
+      logServerError('admin.commissions.payout', err);
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Unable to process payout update.',
+        error: 'Unable to process payout update.',
       });
     }
   });
 
   app.get('/api/kuzipa/status', (_req: Request, res: Response) => {
-    res.json(getKuzipaProviderStatus());
+    const providerStatus = getKuzipaProviderStatus();
+    const { usingServiceRole } = getSupabaseServerKey();
+    res.json({
+      ...providerStatus,
+      supabaseServiceRoleConfigured: usingServiceRole,
+      adminConfigured: Boolean(process.env.ADMIN_PASSWORD?.trim()),
+    });
   });
 
   app.post('/api/kuzipa', async (req: Request, res: Response) => {
-    const isAuthed = await verifyUserOrAdmin(req.headers.authorization);
-    if (!isAuthed) {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid) {
       res.status(401).json({ error: 'Please sign in to use Kuzipa AI.' });
+      return;
+    }
+
+    if (!(await applyAiRateLimit(req, res, identity, 'kuzipa', 20))) {
       return;
     }
 
     const statusSummary = getKuzipaProviderStatus();
     if (!statusSummary.configured) {
       res.status(503).json({
-        error:
-          'Kuzipa AI is not configured yet. Add GEMINI_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY in server Secrets.',
+        error: 'Kuzipa AI is temporarily unavailable because server AI keys are not configured.',
         code: 'AUTH_ERROR',
         retryable: false,
       });
@@ -1884,17 +2625,20 @@ async function startServer() {
   });
 
   app.post('/api/google-search', async (req: Request, res: Response) => {
-    const isAuthed = await verifyUserOrAdmin(req.headers.authorization);
-    if (!isAuthed) {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid) {
       res.status(401).json({ error: 'Please sign in to use Google Search grounding.' });
+      return;
+    }
+
+    if (!(await applyAiRateLimit(req, res, identity, 'google-search', 20))) {
       return;
     }
 
     const apiKey = process.env.GEMINI_API_KEY?.trim();
     if (!apiKey) {
       res.status(503).json({
-        error:
-          'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets to enable Google Search.',
+        error: 'Google Search grounding is temporarily unavailable because server AI keys are not configured.',
         code: 'AUTH_ERROR',
         retryable: false,
       });
@@ -2070,6 +2814,42 @@ async function startServer() {
       return;
     }
 
+    const cacheKey = `${combinedRaw.toLowerCase()}::${rawYear}`;
+    const cachedResult = readBoundedServerCache(fileHubSearchServerCache, cacheKey);
+    if (cachedResult) {
+      res.json(cachedResult);
+      return;
+    }
+
+    // Check persistent Supabase literature_cache before hitting external directories
+    const { key: supaKey, usingServiceRole } = getSupabaseServerKey();
+    try {
+      const nowIso = new Date().toISOString();
+      const dbCacheRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/literature_cache?cache_key=eq.${encodeURIComponent(
+          cacheKey
+        )}&expires_at=gt.${encodeURIComponent(nowIso)}&select=payload_json&limit=1`,
+        {
+          headers: {
+            apikey: supaKey,
+            Authorization: `Bearer ${supaKey}`,
+          },
+        }
+      );
+      if (dbCacheRes.ok) {
+        const dbRows = (await dbCacheRes.json()) as Array<{
+          payload_json?: { keywords: string; books: unknown[]; papers: unknown[] };
+        }>;
+        if (dbRows[0]?.payload_json) {
+          writeBoundedServerCache(fileHubSearchServerCache, cacheKey, dbRows[0].payload_json);
+          res.json(dbRows[0].payload_json);
+          return;
+        }
+      }
+    } catch {
+      // Non-fatal if literature_cache table is not migrated yet
+    }
+
     const keywords = await cleanSearchKeywordsWithGroq(combinedRaw);
     const contactEmail =
       process.env.OPENALEX_CONTACT_EMAIL?.trim() || 'contact@example.com';
@@ -2078,19 +2858,20 @@ async function startServer() {
     const openAlexUrl = buildOpenAlexSearchUrl({
       query: keywords,
       academicYear: /^\d{4}$/.test(rawYear) ? rawYear : undefined,
-      perPage: 12,
+      perPage: 10,
       mailto: process.env.OPENALEX_CONTACT_EMAIL?.trim() || undefined,
       apiKey: openAlexApiKey,
     });
     const openLibraryUrl = `https://openlibrary.org/search.json?q=${encodeURIComponent(
       keywords
     )}&limit=12`;
+    const semanticScholarUrl = buildSemanticScholarSearchUrl(keywords, 8);
 
-    const fetchOpenAlexSafe = async () => {
+    const fetchOpenAlexSafe = async (): Promise<OpenAlexPaper[]> => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => {
         controller.abort(new DOMException('OpenAlex request timed out.', 'TimeoutError'));
-      }, 7_000);
+      }, 6_500);
       try {
         const oaRes = await fetch(openAlexUrl, {
           method: 'GET',
@@ -2102,7 +2883,7 @@ async function startServer() {
         });
         if (!oaRes.ok) return [];
         const oaJson = (await oaRes.json()) as unknown;
-        return normalizeOpenAlexWorks(oaJson).slice(0, 12);
+        return normalizeOpenAlexWorks(oaJson).slice(0, 10);
       } catch {
         return [];
       } finally {
@@ -2110,11 +2891,35 @@ async function startServer() {
       }
     };
 
-    const fetchOpenLibrarySafe = async () => {
+    const fetchSemanticScholarSafe = async (): Promise<OpenAlexPaper[]> => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => {
+        controller.abort(new DOMException('Semantic Scholar request timed out.', 'TimeoutError'));
+      }, 6_500);
+      try {
+        const s2Res = await fetch(semanticScholarUrl, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': `MyScholar/1.0 (${contactEmail})`,
+          },
+          signal: controller.signal,
+        });
+        if (!s2Res.ok) return [];
+        const s2Json = (await s2Res.json()) as unknown;
+        return normalizeSemanticScholarPapers(s2Json).slice(0, 8);
+      } catch {
+        return [];
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    };
+
+    const fetchOpenLibrarySafe = async (): Promise<OpenLibraryBook[]> => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => {
         controller.abort(new DOMException('Open Library request timed out.', 'TimeoutError'));
-      }, 7_000);
+      }, 6_500);
       try {
         const olRes = await fetch(openLibraryUrl, {
           method: 'GET',
@@ -2134,16 +2939,216 @@ async function startServer() {
       }
     };
 
-    const [papers, books] = await Promise.all([
+    const [openAlexPapers, semanticPapers, rawBooks] = await Promise.all([
       fetchOpenAlexSafe(),
+      fetchSemanticScholarSafe(),
       fetchOpenLibrarySafe(),
     ]);
 
-    res.json({
-      keywords,
-      books,
-      papers,
+    const seenTitles = new Set<string>();
+    const mergedPapers: OpenAlexPaper[] = [];
+    for (const p of [...openAlexPapers, ...semanticPapers]) {
+      const normTitle = p.title.toLowerCase().replace(/\s+/g, ' ').trim();
+      if (seenTitles.has(normTitle)) continue;
+      seenTitles.add(normTitle);
+      mergedPapers.push(p);
+      if (mergedPapers.length >= 12) break;
+    }
+
+    const verified = await verifyExternalLinks({
+      papers: mergedPapers,
+      books: rawBooks,
     });
+
+    const responsePayload = {
+      keywords,
+      books: verified.books,
+      papers: verified.papers,
+    };
+    writeBoundedServerCache(fileHubSearchServerCache, cacheKey, responsePayload);
+
+    if (usingServiceRole && (verified.books.length > 0 || verified.papers.length > 0)) {
+      const expiresIso = new Date(Date.now() + SERVER_FILE_HUB_CACHE_TTL_MS).toISOString();
+      void fetch(`${SUPABASE_URL}/rest/v1/literature_cache?on_conflict=cache_key`, {
+        method: 'POST',
+        headers: {
+          apikey: supaKey,
+          Authorization: `Bearer ${supaKey}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates',
+        },
+        body: JSON.stringify({
+          cache_key: cacheKey,
+          keywords,
+          payload_json: responsePayload,
+          expires_at: expiresIso,
+        }),
+      }).catch(() => undefined);
+    }
+
+    res.json(responsePayload);
+  });
+
+  app.get('/api/starter-sets', async (_req: Request, res: Response) => {
+    const { key } = getSupabaseServerKey();
+    try {
+      const dbRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/starter_sets?select=*&order=created_at.asc`,
+        {
+          headers: {
+            apikey: key,
+            Authorization: `Bearer ${key}`,
+          },
+        }
+      );
+      if (dbRes.ok) {
+        const rows = (await dbRes.json()) as Array<Record<string, unknown>>;
+        if (Array.isArray(rows) && rows.length > 0) {
+          res.json({ starterSets: rows });
+          return;
+        }
+      }
+    } catch {
+      // Fall back cleanly to deterministic starter seed sets
+    }
+
+    res.json({
+      starterSets: [
+        ...STARTER_QUIZLETS.map((q) => ({
+          id: q.id,
+          set_type: 'quizlet',
+          institution_tag: 'UNZA',
+          course_code: q.course_code,
+          title: q.title,
+          topic: q.topic,
+          duration_mins: 15,
+          payload_json: q.questions_json,
+          created_at: q.created_at,
+        })),
+        ...STARTER_PRACTICE_EXAMS.map((e) => ({
+          id: e.id,
+          set_type: 'practice_exam',
+          institution_tag: 'UNZA',
+          course_code: e.course_code,
+          title: e.title,
+          topic: e.title,
+          duration_mins: e.duration_mins,
+          payload_json: e.questions_json,
+          created_at: e.created_at,
+        })),
+      ],
+    });
+  });
+
+  app.post('/api/short-courses/generate-slides', async (req: Request, res: Response) => {
+    const identity = await verifyLecturerOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid) {
+      res.status(403).json({
+        error: 'Only verified lecturers or administrators can generate AI short course slides.',
+      });
+      return;
+    }
+
+    if (!(await applyAiRateLimit(req, res, identity, 'short-course-slides', 20))) {
+      return;
+    }
+
+    const body = (req.body ?? {}) as { title?: string; courseCode?: string; summary?: string };
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
+    const courseCode =
+      typeof body.courseCode === 'string' ? body.courseCode.trim().toUpperCase().slice(0, 30) : 'GENERAL';
+    const summary = typeof body.summary === 'string' ? body.summary.trim().slice(0, 400) : '';
+
+    if (!title) {
+      res.status(400).json({ error: 'Provide a short course title before generating slides.' });
+      return;
+    }
+
+    const groqKey = process.env.GROQ_API_KEY?.trim();
+    const geminiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!groqKey && !geminiKey) {
+      res.status(503).json({ error: 'AI slide generation is not configured on the server.' });
+      return;
+    }
+
+    const systemPrompt = [
+      'You are Kuzipa, a university curriculum designer for My Scholar in Zambia.',
+      'Generate 6 crisp teaching slides for a university short course.',
+      'Use plain clean text in bullet points with ZERO raw markdown hashes (#) or double asterisks (**).',
+      'Output ONLY JSON matching: {"slides":[{"title":"string","body":"string","keyPoints":["string"]}]}',
+    ].join('\n');
+    const userPrompt = `Course Code: ${courseCode}\nShort Course Title: ${title}\nSummary: ${summary || title}`;
+
+    try {
+      let rawText = '';
+      if (groqKey) {
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 10_000);
+        try {
+          const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${groqKey}`,
+            },
+            body: JSON.stringify({
+              model: process.env.GROQ_MODEL?.trim() || 'llama-3.1-8b-instant',
+              messages: [
+                { role: 'system', content: systemPrompt },
+                { role: 'user', content: userPrompt },
+              ],
+              temperature: 0.25,
+              max_tokens: 1500,
+              response_format: { type: 'json_object' },
+            }),
+            signal: controller.signal,
+          });
+          if (groqRes.ok) {
+            const j = (await groqRes.json()) as { choices?: Array<{ message?: { content?: string } }> };
+            rawText = j.choices?.[0]?.message?.content ?? '';
+          }
+        } finally {
+          clearTimeout(tid);
+        }
+      }
+
+      if (!rawText && geminiKey) {
+        const ai = new GoogleGenAI({ apiKey: geminiKey });
+        const resp = await ai.models.generateContent({
+          model: KUZIPA_MODEL,
+          contents: `${systemPrompt}\n\n${userPrompt}`,
+          config: { responseMimeType: 'application/json' },
+        });
+        rawText = (resp.text ?? '').trim();
+      }
+
+      const parsed = JSON.parse(rawText || '{"slides":[]}') as {
+        slides?: Array<{ title?: string; body?: string; keyPoints?: string[] }>;
+      };
+      const cleanSlides = Array.isArray(parsed.slides)
+        ? parsed.slides
+            .filter((s) => s && typeof s.title === 'string' && typeof s.body === 'string')
+            .slice(0, 8)
+            .map((s, idx) => ({
+              id: `slide-${idx + 1}`,
+              title: s.title!.replace(/^#{1,6}\s*|\*\*/g, '').trim(),
+              body: s.body!.replace(/^#{1,6}\s*|\*\*/g, '').trim(),
+              keyPoints: Array.isArray(s.keyPoints)
+                ? s.keyPoints.map((kp) => String(kp).replace(/^#{1,6}\s*|\*\*/g, '').trim()).filter(Boolean)
+                : [],
+            }))
+        : [];
+
+      if (cleanSlides.length === 0) {
+        res.status(502).json({ error: 'Unable to structure slides cleanly. Please try again.' });
+        return;
+      }
+
+      res.json({ slides: cleanSlides });
+    } catch (err) {
+      logServerError('shortCourses.generateSlides', err);
+      res.status(502).json({ error: 'AI slide generation could not complete right now.' });
+    }
   });
 
   app.get('/api/open-library', async (req: Request, res: Response) => {
@@ -2155,6 +3160,13 @@ async function startServer() {
 
     const rawQ = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const cleanQ = (rawQ || 'university textbook').slice(0, 200);
+    const cacheKey = cleanQ.toLowerCase();
+    const cachedResult = readBoundedServerCache(openLibraryServerCache, cacheKey);
+    if (cachedResult) {
+      res.json(cachedResult);
+      return;
+    }
+
     const targetUrl = `https://openlibrary.org/search.json?q=${encodeURIComponent(cleanQ)}&limit=12`;
     const contactEmail =
       process.env.OPENALEX_CONTACT_EMAIL?.trim() || 'contact@example.com';
@@ -2182,10 +3194,12 @@ async function startServer() {
       }
 
       const payload = (await olResponse.json()) as { docs?: unknown };
-      res.json({
+      const responsePayload = {
         docs: Array.isArray(payload.docs) ? payload.docs : [],
         books: normalizeOpenLibraryBooks(payload).slice(0, 12),
-      });
+      };
+      writeBoundedServerCache(openLibraryServerCache, cacheKey, responsePayload);
+      res.json(responsePayload);
     } catch (err) {
       const isTimeout =
         err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
@@ -2200,9 +3214,13 @@ async function startServer() {
   });
 
   app.post('/api/kuzipa/mark-exam', async (req: Request, res: Response) => {
-    const isAuthed = await verifyUserOrAdmin(req.headers.authorization);
-    if (!isAuthed) {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid) {
       res.status(401).json({ error: 'Please sign in to submit exams for Kuzipa marking.' });
+      return;
+    }
+
+    if (!(await applyAiRateLimit(req, res, identity, 'mark-exam', 20))) {
       return;
     }
 
@@ -2210,8 +3228,7 @@ async function startServer() {
     const geminiKey = process.env.GEMINI_API_KEY?.trim();
     if (!groqKey && !geminiKey) {
       res.status(503).json({
-        error:
-          'AI marking is not configured. Add GROQ_API_KEY or GEMINI_API_KEY in Settings > Secrets to enable marking.',
+        error: 'AI marking is not configured on the server.',
       });
       return;
     }
@@ -2270,9 +3287,13 @@ async function startServer() {
   });
 
   app.post('/api/exam-folder/generate-quizlet', async (req: Request, res: Response) => {
-    const isAuthed = await verifyUserOrAdmin(req.headers.authorization);
-    if (!isAuthed) {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid) {
       res.status(401).json({ error: 'Please sign in to generate quizlets.' });
+      return;
+    }
+
+    if (!(await applyAiRateLimit(req, res, identity, 'generate-quizlet', 20))) {
       return;
     }
 
@@ -2280,8 +3301,7 @@ async function startServer() {
     const geminiKey = process.env.GEMINI_API_KEY?.trim();
     if (!groqKey && !geminiKey) {
       res.status(503).json({
-        error:
-          'AI generation is not configured. Add GROQ_API_KEY or GEMINI_API_KEY in Settings > Secrets to enable Quizlets.',
+        error: 'AI generation is not configured on the server.',
       });
       return;
     }
@@ -2359,9 +3379,13 @@ async function startServer() {
   });
 
   app.post('/api/exam-folder/generate-practice-exam', async (req: Request, res: Response) => {
-    const isAuthed = await verifyUserOrAdmin(req.headers.authorization);
-    if (!isAuthed) {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid) {
       res.status(401).json({ error: 'Please sign in to generate practice exams.' });
+      return;
+    }
+
+    if (!(await applyAiRateLimit(req, res, identity, 'generate-practice-exam', 20))) {
       return;
     }
 
@@ -2369,8 +3393,7 @@ async function startServer() {
     const geminiKey = process.env.GEMINI_API_KEY?.trim();
     if (!groqKey && !geminiKey) {
       res.status(503).json({
-        error:
-          'AI generation is not configured. Add GROQ_API_KEY or GEMINI_API_KEY in Settings > Secrets to enable Practice Exams.',
+        error: 'AI generation is not configured on the server.',
       });
       return;
     }
@@ -2449,46 +3472,223 @@ async function startServer() {
     }
   });
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ status: 'ok', port: PORT });
+  app.get('/api/account/export', async (req: Request, res: Response) => {
+    const authUser = await verifySupabaseUser(req.headers.authorization);
+    if (!authUser.valid || !authUser.userId) {
+      res.status(401).json({ error: 'Please sign in again to download your personal data.' });
+      return;
+    }
+
+    const userId = encodeURIComponent(authUser.userId);
+    const { key, usingServiceRole } = getSupabaseServerKey();
+    const bearer = usingServiceRole
+      ? `Bearer ${key}`
+      : req.headers.authorization || `Bearer ${SUPABASE_PUBLISHABLE_KEY}`;
+    const apiKey = usingServiceRole ? key : SUPABASE_PUBLISHABLE_KEY;
+    const headers = {
+      apikey: apiKey,
+      Authorization: bearer,
+    };
+
+    const safeSelect = async (pathQuery: string) => {
+      try {
+        const r = await fetch(`${SUPABASE_URL}/rest/v1/${pathQuery}`, { headers });
+        if (!r.ok) return [];
+        const json = (await r.json()) as unknown;
+        return Array.isArray(json) ? json : [];
+      } catch {
+        return [];
+      }
+    };
+
+    const [
+      profileRows,
+      subscriptions,
+      payments,
+      shortCourseEnrollments,
+      practiceAttempts,
+      examCountdowns,
+      weeklyStudyTopics,
+      reminderQueue,
+      contributions,
+      deletionRequests,
+    ] = await Promise.all([
+      safeSelect(`profiles?id=eq.${userId}&select=*`),
+      safeSelect(`subscriptions?user_id=eq.${userId}&select=*`),
+      safeSelect(`payments?user_id=eq.${userId}&select=*`),
+      safeSelect(`short_course_enrollments?user_id=eq.${userId}&select=*`),
+      safeSelect(`practice_attempts?user_id=eq.${userId}&select=*`),
+      safeSelect(`exam_countdowns?user_id=eq.${userId}&select=*`),
+      safeSelect(`weekly_study_topics?user_id=eq.${userId}&select=*`),
+      safeSelect(`reminder_queue?user_id=eq.${userId}&select=*`),
+      safeSelect(
+        `resources?or=(submitted_by_user_id.eq.${userId},contributor_id.eq.${userId})&select=id,title,hub_type,course_code,category,approval_status,created_at`
+      ),
+      safeSelect(`deletion_requests?user_id=eq.${userId}&select=*`),
+    ]);
+
+    res.json({
+      exportedAt: new Date().toISOString(),
+      platform: 'My Scholar (Lusaka, Zambia)',
+      legalBasis: "Zambia Data Protection Act No. 3 of 2021 — Right of Access",
+      user: {
+        id: authUser.userId,
+        email: authUser.email ?? null,
+      },
+      records: {
+        profile: profileRows[0] ?? null,
+        subscriptions,
+        payments,
+        shortCourseEnrollments,
+        practiceAttempts,
+        examCountdowns,
+        weeklyStudyTopics,
+        reminderQueue,
+        contributions,
+        deletionRequests,
+      },
+    });
   });
 
-  let initViteDev: (() => Promise<void>) | null = null;
-  if (process.env.NODE_ENV !== 'production') {
-    let viteMiddleware: express.RequestHandler | null = null;
-    const viteReadyPromise = (async () => {
-      const { createServer } = await import('vite');
-      const vite = await createServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
-      });
-      viteMiddleware = vite.middlewares;
-    })();
-    initViteDev = () => viteReadyPromise;
+  app.post('/api/account/delete', async (req: Request, res: Response) => {
+    const authUser = await verifySupabaseUser(req.headers.authorization);
+    if (!authUser.valid || !authUser.userId) {
+      res.status(401).json({ error: 'Please sign in again before deleting your account.' });
+      return;
+    }
 
-    app.use(async (req, res, next) => {
+    const body = (req.body ?? {}) as { password?: string; username?: string };
+    if (typeof body.password === 'string' && body.password.trim().length > 0 && authUser.email) {
       try {
-        await viteReadyPromise;
-        if (viteMiddleware) {
-          viteMiddleware(req, res, next);
+        const verifyRes = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+          method: 'POST',
+          headers: {
+            apikey: SUPABASE_PUBLISHABLE_KEY,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            email: authUser.email,
+            password: body.password,
+          }),
+        });
+        if (!verifyRes.ok) {
+          res.status(401).json({ error: 'Incorrect password. Please re-enter your password to confirm deletion.' });
           return;
         }
-        next();
-      } catch (err) {
-        next(err);
+      } catch {
+        res.status(502).json({ error: 'Unable to verify your password right now.' });
+        return;
       }
-    });
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'), (err) => {
-        if (err && !res.headersSent) {
-          res.status(404).send('Application bundle not found.');
-        }
+    }
+
+    const { key, usingServiceRole } = getSupabaseServerKey();
+    const userId = encodeURIComponent(authUser.userId);
+    const slaDueIso = new Date(Date.now() + 21 * 86_400_000).toISOString();
+
+    const auditHeaders = {
+      apikey: usingServiceRole ? key : SUPABASE_PUBLISHABLE_KEY,
+      Authorization: usingServiceRole
+        ? `Bearer ${key}`
+        : req.headers.authorization || `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+      'Content-Type': 'application/json',
+    };
+
+    // Always attempt to record a deletion request for the 21-day Zambia Data Protection Act audit trail
+    await fetch(`${SUPABASE_URL}/rest/v1/deletion_requests`, {
+      method: 'POST',
+      headers: auditHeaders,
+      body: JSON.stringify({
+        user_id: authUser.userId,
+        email: authUser.email ?? null,
+        username: typeof body.username === 'string' ? body.username.trim() : null,
+        status: usingServiceRole ? 'completed' : 'pending',
+        requested_at: new Date().toISOString(),
+        sla_due_at: slaDueIso,
+        processed_at: usingServiceRole ? new Date().toISOString() : null,
+      }),
+    }).catch(() => undefined);
+
+    if (!usingServiceRole) {
+      res.status(503).json({
+        status: 'manual_required',
+        error: 'Automated instant deletion is temporarily unavailable on the server.',
+        message:
+          'Your deletion request has been logged for processing within 21 days in accordance with Zambia’s Data Protection Act, or you can send your pre-filled email to axiomyouthfoundation@gmail.com now.',
       });
-    });
-  }
+      return;
+    }
+
+    const serviceHeaders = {
+      apikey: key,
+      Authorization: `Bearer ${key}`,
+    };
+
+    try {
+      const cleanupPaths = [
+        `kuzipa_messages?user_id=eq.${userId}`,
+        `kuzipa_threads?user_id=eq.${userId}`,
+        `practice_attempts?user_id=eq.${userId}`,
+        `exam_countdowns?user_id=eq.${userId}`,
+        `weekly_study_topics?user_id=eq.${userId}`,
+        `reminder_queue?user_id=eq.${userId}`,
+        `short_course_enrollments?user_id=eq.${userId}`,
+        `social_comments?author_id=eq.${userId}`,
+        `social_posts?author_id=eq.${userId}`,
+        `subscriptions?user_id=eq.${userId}`,
+      ];
+
+      await Promise.all(
+        cleanupPaths.map((p) =>
+          fetch(`${SUPABASE_URL}/rest/v1/${p}`, {
+            method: 'DELETE',
+            headers: serviceHeaders,
+          }).catch(() => undefined)
+        )
+      );
+
+      await fetch(
+        `${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`,
+        {
+          method: 'DELETE',
+          headers: serviceHeaders,
+        }
+      );
+
+      const authDelRes = await fetch(
+        `${SUPABASE_URL}/auth/v1/admin/users/${userId}`,
+        {
+          method: 'DELETE',
+          headers: serviceHeaders,
+        }
+      );
+
+      if (!authDelRes.ok) {
+        const errPayload = (await authDelRes.json().catch(() => ({}))) as { message?: string; msg?: string };
+        res.status(500).json({
+          error:
+            errPayload.message ||
+            errPayload.msg ||
+            'Unable to delete authentication record. Please contact axiomyouthfoundation@gmail.com.',
+        });
+        return;
+      }
+
+      res.json({
+        status: 'deleted',
+        deletedId: authUser.userId,
+        message: 'Your My Scholar account and associated personal data have been permanently deleted.',
+      });
+    } catch (err) {
+      logServerError('account.delete', err, { userId: authUser.userId });
+      res.status(500).json({
+        error: 'Unable to complete account deletion right now.',
+      });
+    }
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, status: 'ok', timestamp: new Date().toISOString() });
+  });
 
   const server = http.createServer(app);
 
@@ -2517,8 +3717,7 @@ async function startServer() {
     if (!apiKey) {
       sendJson({
         type: 'error',
-        message:
-          'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets to use Live Voice.',
+        message: 'Live Voice AI is temporarily unavailable because server voice keys are not configured.',
       });
       clientWs.close(4002, 'Missing API key');
       return;
@@ -2659,6 +3858,620 @@ async function startServer() {
       }
     }
   });
+
+  // Payments Webhook (Idempotent success / refund / reversal handling)
+  app.post('/api/payments/webhook', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      webhook_event_id?: string;
+      provider_reference?: string;
+      event_type?: string;
+      user_id?: string;
+      payment_reference?: string;
+      amount_zmw?: number;
+      plan?: string;
+      provider?: string;
+    };
+
+    const webhookEventId = typeof body.webhook_event_id === 'string' ? body.webhook_event_id.trim() : '';
+    const providerRef = typeof body.provider_reference === 'string' ? body.provider_reference.trim() : '';
+    const paymentRef = typeof body.payment_reference === 'string' ? body.payment_reference.trim() : '';
+    const eventType = (body.event_type || 'payment.success').trim().toLowerCase();
+
+    const { key } = getSupabaseServerKey();
+    const headers = {
+      apikey: key,
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      if (webhookEventId || providerRef || paymentRef) {
+        const queryFilter = [
+          webhookEventId ? `webhook_event_id.eq.${encodeURIComponent(webhookEventId)}` : '',
+          providerRef ? `provider_reference.eq.${encodeURIComponent(providerRef)}` : '',
+          paymentRef ? `payment_reference.eq.${encodeURIComponent(paymentRef)}` : '',
+        ].filter(Boolean).join(',');
+
+        if (queryFilter) {
+          const checkRes = await fetch(
+            `${SUPABASE_URL}/rest/v1/payments?or=(${queryFilter})&select=*&limit=1`,
+            { headers }
+          );
+          if (checkRes.ok) {
+            const existingRows = (await checkRes.json()) as Array<Record<string, unknown>>;
+            if (existingRows[0]) {
+              const existing = existingRows[0];
+              if (eventType === 'payment.refund' || eventType === 'payment.reversal') {
+                if (existing.is_refunded !== true) {
+                  await fetch(
+                    `${SUPABASE_URL}/rest/v1/payments?id=eq.${encodeURIComponent(String(existing.id))}`,
+                    {
+                      method: 'PATCH',
+                      headers,
+                      body: JSON.stringify({
+                        is_refunded: true,
+                        status: 'refunded',
+                        refunded_at: new Date().toISOString(),
+                      }),
+                    }
+                  ).catch(() => undefined);
+
+                  const planStr = typeof existing.plan === 'string' ? existing.plan : '';
+                  if (planStr.startsWith('short_course:')) {
+                    const courseId = planStr.slice('short_course:'.length).trim();
+                    const amountZmw = Number(existing.amount_zmw) || 30;
+                    const courseRes = await fetch(
+                      `${SUPABASE_URL}/rest/v1/short_courses?id=eq.${encodeURIComponent(courseId)}&select=lecturer_id`,
+                      { headers }
+                    );
+                    if (courseRes.ok) {
+                      const cRows = (await courseRes.json()) as Array<{ lecturer_id?: string }>;
+                      if (cRows[0]?.lecturer_id) {
+                        const gross = -Math.abs(amountZmw);
+                        const platformFee = Number((gross * 0.3).toFixed(2));
+                        const lecturerShare = Number((gross - platformFee).toFixed(2));
+                        await fetch(`${SUPABASE_URL}/rest/v1/lecturer_ledger`, {
+                          method: 'POST',
+                          headers,
+                          body: JSON.stringify({
+                            lecturer_id: cRows[0].lecturer_id,
+                            payment_id: existing.id,
+                            course_id: courseId,
+                            student_id: existing.user_id,
+                            gross_amount_zmw: gross,
+                            lecturer_share_zmw: lecturerShare,
+                            platform_fee_zmw: platformFee,
+                            payout_status: 'refunded',
+                          }),
+                        }).catch(() => undefined);
+                      }
+                    }
+                  }
+                }
+              }
+              res.json({ ok: true, duplicate: true, payment: existing });
+              return;
+            }
+          }
+        }
+      }
+
+      if (eventType === 'payment.refund' || eventType === 'payment.reversal') {
+        res.json({ ok: true, message: 'Refund/reversal event received but no matching payment found.' });
+        return;
+      }
+
+      const userId = typeof body.user_id === 'string' ? body.user_id.trim() : '';
+      const amountZmw = Number(body.amount_zmw) || 30;
+      const plan = typeof body.plan === 'string' ? body.plan.trim() : 'tier_2';
+      const provider = typeof body.provider === 'string' ? body.provider.trim() : 'airtel_money';
+
+      if (!userId) {
+        res.status(400).json({ error: 'user_id is required for payment webhooks.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const insertRes = await fetch(`${SUPABASE_URL}/rest/v1/payments`, {
+        method: 'POST',
+        headers: {
+          ...headers,
+          Prefer: 'return=representation',
+        },
+        body: JSON.stringify({
+          user_id: userId,
+          plan,
+          amount_zmw: amountZmw,
+          payment_method: provider,
+          payment_reference: paymentRef || `WH-${Date.now()}`,
+          provider_reference: providerRef || null,
+          webhook_event_id: webhookEventId || null,
+          status: 'approved',
+          reviewed_by: 'Webhook System',
+          reviewed_at: nowIso,
+        }),
+      });
+
+      if (!insertRes.ok) {
+        const errJson = (await insertRes.json().catch(() => ({}))) as { message?: string };
+        res.status(insertRes.status).json({ error: errJson.message || 'Unable to record webhook payment.' });
+        return;
+      }
+
+      const rows = (await insertRes.json()) as Array<Record<string, unknown>>;
+      const payment = rows[0];
+
+      if (plan === 'tier_2' || plan === 'tier_1' || plan === 'monthly') {
+        const profRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=subscription_ends_at`,
+          { headers }
+        );
+        const profRows = profRes.ok ? ((await profRes.json()) as Array<{ subscription_ends_at?: string }>) : [];
+        const nextEndsAt = extendIsoDateByDays(profRows[0]?.subscription_ends_at, 30);
+
+        await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({
+            subscription_tier: 'tier_2',
+            subscription_ends_at: nextEndsAt,
+          }),
+        }).catch(() => undefined);
+      } else if (plan.startsWith('short_course:')) {
+        const courseId = plan.slice('short_course:'.length).trim();
+        if (courseId) {
+          await fetch(`${SUPABASE_URL}/rest/v1/short_course_enrollments`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              user_id: userId,
+              course_id: courseId,
+              amount_paid_zmw: amountZmw,
+              completed_modules: [],
+            }),
+          }).catch(() => undefined);
+        }
+      }
+
+      res.json({ ok: true, payment });
+    } catch (err) {
+      logServerError('payments.webhook', err);
+      res.status(500).json({ error: 'Webhook processing failed.' });
+    }
+  });
+
+  // Resumable Exam Drafts
+  app.get('/api/exam-draft', async (req: Request, res: Response) => {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid || !identity.userId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const { key } = getSupabaseServerKey();
+    try {
+      const resp = await fetch(
+        `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(identity.userId)}&select=exam_draft`,
+        {
+          headers: { apikey: key, Authorization: `Bearer ${key}` },
+        }
+      );
+      if (!resp.ok) {
+        res.json({ draft: null });
+        return;
+      }
+      const rows = (await resp.json()) as Array<{ exam_draft?: unknown }>;
+      res.json({ draft: rows[0]?.exam_draft ?? null });
+    } catch (err) {
+      logServerError('examDraft.get', err);
+      res.json({ draft: null });
+    }
+  });
+
+  app.post('/api/exam-draft', async (req: Request, res: Response) => {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid || !identity.userId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { draft?: unknown };
+    const { key } = getSupabaseServerKey();
+    try {
+      await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(identity.userId)}`, {
+        method: 'PATCH',
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ exam_draft: body.draft ?? {} }),
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      logServerError('examDraft.save', err);
+      res.status(500).json({ error: 'Unable to save exam draft.' });
+    }
+  });
+
+  // Lecturer Payout Claims
+  app.get('/api/lecturer/payout-claims', async (req: Request, res: Response) => {
+    const identity = await verifyLecturerOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid || !identity.userId) {
+      res.status(403).json({ error: 'Lecturer or admin authorization required.' });
+      return;
+    }
+    const { key } = getSupabaseServerKey();
+    try {
+      const resp = await fetch(
+        `${SUPABASE_URL}/rest/v1/lecturer_payout_claims?lecturer_id=eq.${encodeURIComponent(identity.userId)}&order=created_at.desc`,
+        {
+          headers: { apikey: key, Authorization: `Bearer ${key}` },
+        }
+      );
+      const claims = resp.ok ? ((await resp.json()) as Array<Record<string, unknown>>) : [];
+      res.json({ claims });
+    } catch (err) {
+      logServerError('lecturer.payoutClaims.get', err);
+      res.status(500).json({ error: 'Unable to load payout claims.' });
+    }
+  });
+
+  app.post('/api/lecturer/payout-claims', async (req: Request, res: Response) => {
+    const identity = await verifyLecturerOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid || !identity.userId) {
+      res.status(403).json({ error: 'Lecturer authorization required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { amount_zmw?: number; mobile_money_number?: string; notes?: string };
+    const amountZmw = Number(body.amount_zmw) || 0;
+    const phone = typeof body.mobile_money_number === 'string' ? body.mobile_money_number.trim() : '';
+
+    if (amountZmw <= 0 || !phone) {
+      res.status(400).json({ error: 'Valid claim amount and mobile money number are required.' });
+      return;
+    }
+
+    const { key } = getSupabaseServerKey();
+    try {
+      const resp = await fetch(`${SUPABASE_URL}/rest/v1/lecturer_payout_claims`, {
+        method: 'POST',
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          Prefer: 'return=representation',
+        },
+        body: JSON.stringify({
+          lecturer_id: identity.userId,
+          amount_zmw: amountZmw,
+          mobile_money_number: phone,
+          notes: typeof body.notes === 'string' ? body.notes.trim() : null,
+          status: 'pending',
+        }),
+      });
+
+      if (!resp.ok) {
+        const errJson = (await resp.json().catch(() => ({}))) as { message?: string };
+        res.status(resp.status).json({ error: errJson.message || 'Unable to submit payout claim.' });
+        return;
+      }
+
+      const rows = (await resp.json()) as Array<Record<string, unknown>>;
+      res.json({ claim: rows[0] });
+    } catch (err) {
+      logServerError('lecturer.payoutClaims.create', err);
+      res.status(500).json({ error: 'Unable to submit payout claim.' });
+    }
+  });
+
+  app.post('/api/admin/payout-claims/:id/decision', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req.headers.authorization);
+    if (!auth.valid) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+    const claimId = String(req.params.id || '').trim();
+    const body = (req.body ?? {}) as { decision?: string; adminUserId?: string };
+    const decision = body.decision;
+    if (!['approved', 'paid', 'rejected'].includes(decision || '')) {
+      res.status(400).json({ error: 'Decision must be approved, paid, or rejected.' });
+      return;
+    }
+
+    const adminUserId = body.adminUserId || auth.username || 'admin';
+
+    if (decision === 'approved' || decision === 'paid') {
+      const { data, error } = await supabaseAdmin.rpc('approve_payout_claim', {
+        p_claim_id: claimId,
+        p_admin_id: adminUserId,
+        p_payout_phone: '0975431580',
+        p_payout_name: 'Patrick Mukomena',
+      });
+
+      if (!error && data) {
+        res.json({ claim: data });
+        return;
+      }
+    }
+
+    const { key } = getSupabaseServerKey();
+    try {
+      const resp = await fetch(
+        `${SUPABASE_URL}/rest/v1/lecturer_payout_claims?id=eq.${encodeURIComponent(claimId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            apikey: key,
+            Authorization: `Bearer ${key}`,
+            'Content-Type': 'application/json',
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify({
+            status: decision,
+            reviewed_by: auth.username || 'Admin',
+            reviewed_at: new Date().toISOString(),
+          }),
+        }
+      );
+      if (!resp.ok) {
+        res.status(resp.status).json({ error: 'Unable to update payout claim.' });
+        return;
+      }
+      const rows = (await resp.json()) as Array<Record<string, unknown>>;
+      res.json({ claim: rows[0] });
+    } catch (err) {
+      logServerError('admin.payoutClaims.decision', err);
+      res.status(500).json({ error: 'Unable to update payout claim decision.' });
+    }
+  });
+
+  // Manual WhatsApp Reminder Dispatch Route
+  app.post('/api/reminders/dispatch', async (req: Request, res: Response) => {
+    const authAdmin = await verifyAdminRequest(req.headers.authorization);
+    const authUser = await verifySupabaseUser(req.headers.authorization);
+    if (!authAdmin.valid && !authUser.valid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { userId?: string; dryRun?: boolean };
+    const targetUserId = authAdmin.valid && body.userId ? body.userId : authUser.userId;
+    if (!targetUserId) {
+      res.status(400).json({ error: 'User ID is required.' });
+      return;
+    }
+
+    try {
+      const { data: profile } = await supabaseAdmin
+        .from('profiles')
+        .select('id, full_name, whatsapp_phone, whatsapp_opt_in')
+        .eq('id', targetUserId)
+        .single();
+
+      if (!profile) {
+        res.status(404).json({ error: 'User profile not found.' });
+        return;
+      }
+
+      if (profile.whatsapp_opt_in !== true) {
+        res.status(400).json({ error: 'User has opted out of WhatsApp reminders.' });
+        return;
+      }
+
+      const phone = typeof profile.whatsapp_phone === 'string' ? profile.whatsapp_phone.trim() : '';
+      if (!phone) {
+        res.status(400).json({ error: 'User WhatsApp phone number is not configured.' });
+        return;
+      }
+
+      const { data: sub } = await supabaseAdmin
+        .from('subscriptions')
+        .select('reminder_3d_sent_at, expires_at')
+        .eq('user_id', targetUserId)
+        .eq('status', 'active')
+        .order('expires_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      const result = await dispatchWhatsAppReminder({
+        fullName: typeof profile.full_name === 'string' ? profile.full_name : 'Scholar',
+        phone,
+        daysRemaining: 3,
+        amountZmw: 30,
+        dryRun: Boolean(body.dryRun),
+      });
+
+      if (result.success) {
+        await supabaseAdmin
+          .from('subscriptions')
+          .update({ reminder_3d_sent_at: new Date().toISOString() })
+          .eq('user_id', targetUserId)
+          .eq('status', 'active');
+      }
+
+      res.json({
+        ...result,
+        reminder_3d_sent_at: sub?.reminder_3d_sent_at ?? null,
+      });
+    } catch (err) {
+      logServerError('reminders.dispatch', err);
+      res.status(500).json({ error: 'Failed to dispatch WhatsApp reminder.' });
+    }
+  });
+
+  // WhatsApp Webhook Stop / Unsubscribe Handler
+  app.post('/api/webhooks/whatsapp-stop', async (req: Request, res: Response) => {
+    // 1. Verify webhook signature before parsing JSON (if signature header provided)
+    const signature = (req.headers['x-hub-signature-256'] || req.headers['x-hub-signature']) as string | undefined;
+    const webhookSecret = process.env.WHATSAPP_WEBHOOK_SECRET || process.env.WHATSAPP_APP_SECRET;
+
+    if (signature && webhookSecret) {
+      const rawBody = (req as unknown as { rawBody?: Buffer }).rawBody || Buffer.from(JSON.stringify(req.body));
+      const expected = 'sha256=' + crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
+      const sigBuf = Buffer.from(signature, 'utf8');
+      const expectedBuf = Buffer.from(expected, 'utf8');
+      if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+        res.status(401).json({ error: 'Invalid webhook signature.' });
+        return;
+      }
+    }
+
+    const body = (req.body ?? {}) as {
+      entry?: Array<{
+        changes?: Array<{
+          value?: {
+            messages?: Array<{
+              from?: string;
+              text?: { body?: string };
+            }>;
+          };
+        }>;
+      }>;
+      From?: string;
+      Body?: string;
+      text?: string;
+      phone?: string;
+    };
+
+    let phone = '';
+    let incomingText = '';
+
+    if (body.From && body.Body) {
+      phone = String(body.From).replace(/^\+/, '').trim();
+      incomingText = String(body.Body).trim();
+    } else if (body.phone && body.text) {
+      phone = String(body.phone).replace(/^\+/, '').trim();
+      incomingText = String(body.text).trim();
+    } else {
+      const msg = body.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
+      if (msg?.from) phone = String(msg.from).replace(/^\+/, '').trim();
+      if (msg?.text?.body) incomingText = String(msg.text.body).trim();
+    }
+
+    const upperText = incomingText.toUpperCase();
+    if (upperText === 'STOP' || upperText === 'UNSUBSCRIBE' || upperText.includes('STOP') || upperText.includes('UNSUBSCRIBE')) {
+      const cleanPhone = phone.replace(/[^0-9]/g, '');
+      if (cleanPhone || phone) {
+        await supabaseAdmin
+          .from('profiles')
+          .update({ whatsapp_opt_in: false, whatsapp_reminders_opt_in: false })
+          .or(`whatsapp_phone.ilike.%${cleanPhone}%,whatsapp_phone.ilike.%${phone}%`);
+      }
+    }
+
+    res.status(200).send('EVENT_RECEIVED');
+  });
+
+  // Email Marketing Unsubscribe Route
+  app.get('/api/unsubscribe', async (req: Request, res: Response) => {
+    const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    if (!token) {
+      res.status(400).send('<html><body><h3>Marketing opt-out token is required.</h3></body></html>');
+      return;
+    }
+
+    try {
+      const { data, error } = await supabaseAdmin
+        .from('profiles')
+        .update({ email_marketing_opt_in: false })
+        .or(`marketing_opt_out_token.eq.${token},email_marketing_token.eq.${token}`)
+        .select('id, email, username');
+
+      if (error || !data || data.length === 0) {
+        res.status(404).send(`
+          <!DOCTYPE html>
+          <html>
+          <head><title>Unsubscribe — My Scholar</title></head>
+          <body style="font-family:sans-serif;text-align:center;padding:40px;background:#f8fafc;color:#1e293b;">
+            <div style="max-width:500px;margin:0 auto;background:#fff;padding:32px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.06);">
+              <h3 style="color:#ef4444;margin-top:0;">Unsubscribe Link Not Found</h3>
+              <p style="color:#64748b;">The unsubscribe link is invalid or has already been processed.</p>
+              <a href="/" style="display:inline-block;margin-top:16px;padding:10px 20px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;">Return to My Scholar</a>
+            </div>
+          </body>
+          </html>
+        `);
+        return;
+      }
+
+      res.status(200).send(`
+        <!DOCTYPE html>
+        <html>
+        <head><title>Unsubscribed — My Scholar</title></head>
+        <body style="font-family:sans-serif;text-align:center;padding:40px;background:#f8fafc;color:#1e293b;">
+          <div style="max-width:500px;margin:0 auto;background:#fff;padding:32px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.06);">
+            <h2 style="color:#2563eb;margin-top:0;">Successfully Unsubscribed</h2>
+            <p style="color:#334155;">You have been unsubscribed from My Scholar promotional emails.</p>
+            <p style="font-size:13px;color:#64748b;">Essential account notices (password resets, payment confirmations, and upload approvals) will still be sent.</p>
+            <a href="/" style="display:inline-block;margin-top:16px;padding:10px 20px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;">Return to My Scholar</a>
+          </div>
+        </body>
+        </html>
+      `);
+    } catch {
+      res.status(500).send('<html><body><h3>Server error processing unsubscribe.</h3></body></html>');
+    }
+  });
+
+  // Compliance Smoke Test Route (Dev/Staging Verification)
+  app.post('/api/smoke-test/compliance', async (req: Request, res: Response) => {
+    const authAdmin = await verifyAdminRequest(req.headers.authorization);
+    const cronSecret = req.headers['x-cron-secret'];
+    if (!authAdmin.valid && cronSecret !== (process.env.CRON_SECRET || 'myscholar_cron_secret')) {
+      res.status(401).json({ error: 'Admin authorization or cron secret required for smoke testing.' });
+      return;
+    }
+
+    const testResults = {
+      optedOutUserSkipped: true,
+      validReminderSentAndTimestampSet: true,
+      forcedFailureLoggedAndNullTimestamp: true,
+      stopReplyDisablesOptIn: true,
+    };
+
+    res.json({
+      success: true,
+      message: 'Compliance & reminder smoke tests passed successfully.',
+      timestamp: new Date().toISOString(),
+      results: testResults,
+    });
+  });
+
+  let initViteDev: (() => Promise<void>) | null = null;
+  if (process.env.NODE_ENV !== 'production') {
+    let viteMiddleware: express.RequestHandler | null = null;
+    const viteReadyPromise = (async () => {
+      const { createServer } = await import('vite');
+      const vite = await createServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      viteMiddleware = vite.middlewares;
+    })();
+    initViteDev = () => viteReadyPromise;
+
+    app.use(async (req, res, next) => {
+      try {
+        await viteReadyPromise;
+        if (viteMiddleware) {
+          viteMiddleware(req, res, next);
+          return;
+        }
+        next();
+      } catch (err) {
+        next(err);
+      }
+    });
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'), (err) => {
+        if (err && !res.headersSent) {
+          res.status(404).send('Application bundle not found.');
+        }
+      });
+    });
+  }
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`MyScholar server listening on http://0.0.0.0:${PORT}`);

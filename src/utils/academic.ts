@@ -39,6 +39,8 @@ export interface Profile {
   is_suspended?: boolean | null;
   session_duration_mins?: number | null;
   session_rate_zmw?: number | null;
+  marketing_opt_in?: boolean | null;
+  whatsapp_reminders_opt_in?: boolean | null;
   created_at?: string | null;
 }
 
@@ -79,6 +81,7 @@ export interface Resource {
   submitted_by_user_id?: string | null;
   submitted_by_role?: UserRole | null;
   reward_granted?: boolean | null;
+  file_sha256?: string | null;
   is_demo?: boolean | null;
   program_id: string | null;
   institution_id: string | null;
@@ -558,29 +561,33 @@ export function getTierDisplayInfo(
 ): TierDisplayInfo {
   if (role === 'admin') {
     return {
-      label: 'Tier 2 Pro (Admin)',
+      label: 'Admin · Unlimited',
       scopeDescription: 'Unrestricted access across all universities, degree programs, and publishing tools.',
       isPro: true,
     };
   }
   const raw = (subscriptionTier ?? '').trim().toLowerCase();
-  const isPro =
+  const isPaid =
+    raw === 'tier_1' ||
+    raw === 'tier_2' ||
+    raw === 'tier_2_pro' ||
+    raw === 'monthly' ||
     raw.includes('pro') ||
     raw.includes('tier_2') ||
     raw.includes('tier 2') ||
     raw === '2';
 
-  if (isPro) {
+  if (isPaid) {
     return {
-      label: 'Tier 2 Pro',
-      scopeDescription: 'Unrestricted access across all universities and degree programs.',
+      label: 'MyScholar Monthly · ZMW 30/mo',
+      scopeDescription: 'Full monthly access across File Hub, Video Hub, Quizlets, Practice Exams, and Kuzipa AI.',
       isPro: true,
     };
   }
 
   return {
-    label: 'Tier 1 Standard',
-    scopeDescription: 'Program-scoped access enforced by database Row-Level Security.',
+    label: '7-Day Free Trial',
+    scopeDescription: '7-day free trial access, then ZMW 30/month.',
     isPro: false,
   };
 }

@@ -30,10 +30,12 @@ import {
   clearFlaggedSocialPost,
   clearFlaggedVideoReport,
   decideLecturerStatus,
+  decidePaymentByAdmin,
   decideResourceContribution,
   deleteResourceByAdmin,
   deleteShortCourseByAdmin,
   deleteSocialPostByAdmin,
+  extendUserSubscriptionByAdmin,
   fetchAdminOverview,
   fetchSignedCredentialUrl,
   getFeaturedContentIds,
@@ -48,6 +50,7 @@ import {
   updateShortCourseByAdmin,
   updateUserAccessByAdmin,
   type AdminOverviewPayload,
+  type AdminPaymentRecord,
   type AdminResourceRow,
   type FlaggedSocialPostReport,
   type FlaggedVideoReport,
@@ -79,10 +82,11 @@ interface AdminPortalViewProps {
 type AdminTab = 'members' | 'verification' | 'content' | 'finance';
 type ContentFilter = 'all' | 'files' | 'videos' | 'courses' | 'social';
 
-function normalizeTierKey(rawTier: string | null | undefined): 'trial' | 'tier_1' | 'tier_2' {
+function normalizeTierKey(rawTier: string | null | undefined): 'trial' | 'tier_2' {
   const clean = (rawTier ?? '').trim().toLowerCase();
-  if (clean === 'tier_2' || clean === 'tier_2_pro') return 'tier_2';
-  if (clean === 'tier_1') return 'tier_1';
+  if (clean === 'tier_2' || clean === 'tier_2_pro' || clean === 'tier_1' || clean === 'monthly') {
+    return 'tier_2';
+  }
   return 'trial';
 }
 
@@ -111,7 +115,7 @@ export function AdminPortalView({
   // Tab 1: Members filters & state
   const [userSearch, setUserSearch] = useState('');
   const [userRoleFilter, setUserRoleFilter] = useState<'all' | UserRole>('all');
-  const [userTierFilter, setUserTierFilter] = useState<'all' | 'trial' | 'tier_1' | 'tier_2'>('all');
+  const [userTierFilter, setUserTierFilter] = useState<'all' | 'trial' | 'tier_2'>('all');
   const [actingId, setActingId] = useState<string | null>(null);
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
 
@@ -121,6 +125,9 @@ export function AdminPortalView({
 
   // Tab 3: Content & Hub Management
   const [contentFilter, setContentFilter] = useState<ContentFilter>('all');
+  const [contentStatusFilter, setContentStatusFilter] = useState<
+    'all' | 'pending' | 'approved' | 'rejected'
+  >('all');
   const [contentSearch, setContentSearch] = useState('');
   const [confirmDeleteContentId, setConfirmDeleteContentId] = useState<string | null>(null);
 
@@ -139,8 +146,9 @@ export function AdminPortalView({
   const [editCoursePrice, setEditCoursePrice] = useState('');
   const [editCourseInstructor, setEditCourseInstructor] = useState('');
 
-  // Tab 4: Finance payout busy ID
+  // Tab 4: Finance payout & payment busy IDs
   const [actingPayoutId, setActingPayoutId] = useState<string | null>(null);
+  const [actingPaymentId, setActingPaymentId] = useState<string | null>(null);
 
   const getTokenForRequest = useCallback(async (): Promise<string | null> => {
     if (adminToken) return adminToken;
@@ -233,12 +241,30 @@ export function AdminPortalView({
     [allResources]
   );
 
+  const duplicateSha256Set = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of allResources) {
+      if (r.approval_status === 'rejected') continue;
+      const hash = (r.file_sha256 ?? '').trim().toLowerCase();
+      if (/^[a-f0-9]{64}$/.test(hash)) {
+        counts.set(hash, (counts.get(hash) ?? 0) + 1);
+      }
+    }
+    const dups = new Set<string>();
+    for (const [hash, count] of counts.entries()) {
+      if (count > 1) dups.add(hash);
+    }
+    return dups;
+  }, [allResources]);
+
   const filteredResources = useMemo(() => {
     const q = contentSearch.trim().toLowerCase();
     return allResources.filter((r) => {
       if (contentFilter === 'files' && r.hub_type !== 'file') return false;
       if (contentFilter === 'videos' && r.hub_type !== 'video') return false;
       if (contentFilter === 'courses' || contentFilter === 'social') return false;
+      const status = (r.approval_status ?? 'approved') as 'pending' | 'approved' | 'rejected';
+      if (contentStatusFilter !== 'all' && status !== contentStatusFilter) return false;
       if (!q) return true;
       return [
         r.title,
@@ -246,6 +272,7 @@ export function AdminPortalView({
         r.category ?? '',
         r.institution_tag ?? '',
         r.origin_scope ?? '',
+        r.file_sha256 ?? '',
         r.contributor?.username ?? '',
         r.contributor?.full_name ?? '',
       ]
@@ -253,7 +280,7 @@ export function AdminPortalView({
         .toLowerCase()
         .includes(q);
     });
-  }, [allResources, contentFilter, contentSearch]);
+  }, [allResources, contentFilter, contentStatusFilter, contentSearch]);
 
   const filteredShortCourses = useMemo(() => {
     if (contentFilter === 'files' || contentFilter === 'videos' || contentFilter === 'social') {
@@ -290,11 +317,14 @@ export function AdminPortalView({
   }, [overview]);
 
   const totalFlaggedCount = flaggedPosts.length + flaggedVideos.length;
+  const pendingPaymentsCount = (overview?.payments ?? []).filter(
+    (p) => (p.status || 'pending').toLowerCase() === 'pending'
+  ).length;
 
   // Actions: Tab 1
   const handleUpdateUserTier = async (
     target: Profile,
-    nextTier: 'trial' | 'tier_1' | 'tier_2'
+    nextTier: 'trial' | 'tier_2'
   ) => {
     const tok = await getTokenForRequest();
     if (!tok) return;
@@ -309,10 +339,8 @@ export function AdminPortalView({
       await loadOverview();
       const label =
         nextTier === 'tier_2'
-          ? 'Tier 2 Pro (Unlimited)'
-          : nextTier === 'tier_1'
-            ? 'Tier 1 (ZMW 25)'
-            : '7-Day Trial';
+          ? 'Monthly Plan (ZMW 30/mo)'
+          : '7-Day Free Trial';
       setNoticeMessage(`Updated @${target.username} to ${label}.`);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Unable to update subscription tier.');
@@ -628,6 +656,55 @@ export function AdminPortalView({
     }
   };
 
+  const handlePaymentDecision = async (
+    payment: AdminPaymentRecord,
+    decision: 'approve' | 'reject'
+  ) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingPaymentId(payment.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const result = await decidePaymentByAdmin(tok, payment.id, decision);
+      if (result.updatedProfile) {
+        onProfileMutated?.(result.updatedProfile);
+      }
+      await loadOverview();
+      setNoticeMessage(
+        decision === 'approve'
+          ? `Approved payment Ref ${payment.payment_reference} and activated access.`
+          : `Rejected payment Ref ${payment.payment_reference}.`
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to process payment decision.'
+      );
+    } finally {
+      setActingPaymentId(null);
+    }
+  };
+
+  const handleExtendSubscription = async (target: Profile, days: number) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(target.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const result = await extendUserSubscriptionByAdmin(tok, target.id, days);
+      onProfileMutated?.(result.profile);
+      await loadOverview();
+      setNoticeMessage(`Extended @${target.username}'s access by +${result.daysExtended} days.`);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to extend member access.'
+      );
+    } finally {
+      setActingId(null);
+    }
+  };
+
   if (profile.role !== 'admin') {
     return (
       <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
@@ -644,7 +721,7 @@ export function AdminPortalView({
           <div className="flex items-center gap-2">
             <ShieldCheck className="h-5 w-5 text-[#1E3A5F]" aria-hidden="true" />
             <span className="text-xs font-semibold uppercase tracking-wider text-[#1E3A5F]">
-              Administrator Console · Tier 2 Pro Active
+              Administrator Console · Full Access
             </span>
           </div>
           <h1 className="mt-1 font-display text-2xl font-semibold tracking-tight text-slate-900">
@@ -735,7 +812,7 @@ export function AdminPortalView({
               role="note"
               className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950"
             >
-              Note: <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code> is not configured in server secrets. Some cross-user updates may require the service role key.
+              Note: Server cross-user administrator elevation is currently running in limited permissions mode.
             </div>
           )}
 
@@ -751,7 +828,7 @@ export function AdminPortalView({
               </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <p className="text-xs text-slate-500">Tier 2 Pro Users</p>
+              <p className="text-xs text-slate-500">Subscribed Users</p>
               <p className="mt-1 font-display text-2xl font-semibold text-[#1E3A5F] tabular-nums">
                 {tier2Count}
               </p>
@@ -839,13 +916,18 @@ export function AdminPortalView({
               role="tab"
               aria-selected={tab === 'finance'}
               onClick={() => setTab('finance')}
-              className={`px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
                 tab === 'finance'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-700 hover:text-slate-900'
               }`}
             >
-              Finance &amp; Revenue Ledger
+              <span>Finance &amp; Revenue Ledger</span>
+              {pendingPaymentsCount > 0 && (
+                <span className="inline-flex items-center rounded-md bg-amber-100 border border-amber-300 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900 tabular-nums">
+                  {pendingPaymentsCount} pending
+                </span>
+              )}
             </button>
           </div>
 
@@ -888,19 +970,18 @@ export function AdminPortalView({
                       </select>
 
                       <select
-                        aria-label="Filter members by subscription tier"
+                        aria-label="Filter members by subscription plan"
                         value={userTierFilter}
                         onChange={(e) =>
                           setUserTierFilter(
-                            e.target.value as 'all' | 'trial' | 'tier_1' | 'tier_2'
+                            e.target.value as 'all' | 'trial' | 'tier_2'
                           )
                         }
                         className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-[#1E3A5F] focus:outline-none"
                       >
-                        <option value="all">All Tiers</option>
-                        <option value="trial">Trial</option>
-                        <option value="tier_1">Tier 1 — ZMW 25</option>
-                        <option value="tier_2">Tier 2 Pro — ZMW 50</option>
+                        <option value="all">All Plans</option>
+                        <option value="trial">7-Day Trial</option>
+                        <option value="tier_2">Subscribed — ZMW 30/mo</option>
                       </select>
                     </div>
                   </div>
@@ -971,20 +1052,19 @@ export function AdminPortalView({
                                   <td className="px-4 py-3 whitespace-nowrap">
                                     <div className="flex items-center gap-2">
                                       <select
-                                        aria-label={`Change subscription tier for ${u.username}`}
+                                        aria-label={`Change subscription plan for ${u.username}`}
                                         disabled={busy || u.role === 'admin'}
                                         value={currentTier}
                                         onChange={(e) =>
                                           handleUpdateUserTier(
                                             u,
-                                            e.target.value as 'trial' | 'tier_1' | 'tier_2'
+                                            e.target.value as 'trial' | 'tier_2'
                                           )
                                         }
                                         className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-[#1E3A5F] focus:outline-none disabled:opacity-60"
                                       >
-                                        <option value="trial">Trial</option>
-                                        <option value="tier_1">Tier 1 — ZMW 25</option>
-                                        <option value="tier_2">Tier 2 Pro — ZMW 50</option>
+                                        <option value="trial">7-Day Trial</option>
+                                        <option value="tier_2">Subscribed — ZMW 30/mo</option>
                                       </select>
 
                                       {currentTier !== 'tier_2' && u.role !== 'admin' && (
@@ -995,7 +1075,19 @@ export function AdminPortalView({
                                           className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
                                         >
                                           <Sparkles className="h-3 w-3" aria-hidden="true" />
-                                          <span>Raise to Tier 2 Pro</span>
+                                          <span>Activate ZMW 30/mo</span>
+                                        </button>
+                                      )}
+
+                                      {u.role !== 'admin' && (
+                                        <button
+                                          type="button"
+                                          disabled={busy}
+                                          onClick={() => handleExtendSubscription(u, 30)}
+                                          title="Extend access by 30 days"
+                                          className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
+                                        >
+                                          +30d
                                         </button>
                                       )}
                                     </div>
@@ -1404,6 +1496,20 @@ export function AdminPortalView({
                                     {item.institution_tag ? ` · ${item.institution_tag}` : ''}
                                   </p>
 
+                                  {item.file_sha256 && (
+                                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                      <span className="inline-flex items-center rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-600">
+                                        SHA-256: {item.file_sha256.slice(0, 12)}
+                                      </span>
+                                      {duplicateSha256Set.has(item.file_sha256.trim().toLowerCase()) && (
+                                        <span className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700">
+                                          <AlertCircle className="h-3 w-3" aria-hidden="true" />
+                                          <span>Duplicate Hash</span>
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+
                                   {safePreviewItems.length > 0 && (
                                     <div className="flex flex-wrap gap-2 pt-1">
                                       {safePreviewItems.map((link, idx) => (
@@ -1456,12 +1562,35 @@ export function AdminPortalView({
                   {/* File Hub & Video Hub Resources */}
                   {contentFilter !== 'courses' && contentFilter !== 'social' && (
                     <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                      <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+                      <div className="px-5 py-3.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
                         <div className="flex items-center gap-2">
                           <BookOpen className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
                           <h2 className="font-display text-sm font-semibold text-slate-900">
                             File Hub &amp; Video Hub Materials ({filteredResources.length})
                           </h2>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter materials by approval status">
+                          {(
+                            [
+                              { id: 'all', label: 'All Statuses' },
+                              { id: 'pending', label: 'Pending' },
+                              { id: 'approved', label: 'Approved' },
+                              { id: 'rejected', label: 'Rejected' },
+                            ] as const
+                          ).map((st) => (
+                            <button
+                              key={st.id}
+                              type="button"
+                              onClick={() => setContentStatusFilter(st.id)}
+                              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                                contentStatusFilter === st.id
+                                  ? 'bg-[#1E3A5F] text-white'
+                                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                              }`}
+                            >
+                              {st.label}
+                            </button>
+                          ))}
                         </div>
                       </div>
 
@@ -1477,6 +1606,9 @@ export function AdminPortalView({
                             const isConfirming = confirmDeleteContentId === res.id;
                             const isInternational = res.origin_scope === 'international';
                             const status = res.approval_status ?? 'approved';
+                            const cleanHash = (res.file_sha256 ?? '').trim().toLowerCase();
+                            const isDuplicateHash =
+                              /^[a-f0-9]{64}$/.test(cleanHash) && duplicateSha256Set.has(cleanHash);
                             return (
                               <div
                                 key={res.id}
@@ -1519,6 +1651,17 @@ export function AdminPortalView({
                                           <Award className="h-3 w-3" aria-hidden="true" />
                                         ) : null}
                                         <span>{getContributionStatusBadge(res).label}</span>
+                                      </span>
+                                    )}
+                                    {cleanHash && (
+                                      <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">
+                                        SHA-256: {cleanHash.slice(0, 8)}
+                                      </span>
+                                    )}
+                                    {isDuplicateHash && (
+                                      <span className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[11px] font-semibold text-red-700">
+                                        <AlertCircle className="h-3 w-3" aria-hidden="true" />
+                                        <span>Duplicate Hash</span>
                                       </span>
                                     )}
                                     {isFeatured && (
@@ -1805,7 +1948,9 @@ export function AdminPortalView({
                 <AdminFinanceTab
                   overview={overview}
                   actingPayoutId={actingPayoutId}
+                  actingPaymentId={actingPaymentId}
                   onMarkPaidOut={handleTogglePayoutStatus}
+                  onPaymentDecision={handlePaymentDecision}
                 />
               )}
             </>

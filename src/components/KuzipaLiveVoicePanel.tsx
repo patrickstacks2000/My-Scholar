@@ -284,7 +284,7 @@ export function KuzipaLiveVoicePanel({
       }
       if (configured === false) {
         throw new Error(
-          'Live Voice requires a configured server GEMINI_API_KEY before connecting.'
+          'Live Voice is currently unavailable because server voice keys are not configured.'
         );
       }
 

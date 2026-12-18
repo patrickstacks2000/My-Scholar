@@ -10,6 +10,7 @@ import { ExamFolderView } from './components/ExamFolderView';
 import { FileHubView } from './components/FileHubView';
 import { KuzipaView } from './components/KuzipaView';
 import { LecturerHubView } from './components/LecturerHubView';
+import { LegalDocumentModal, LegalDocumentPage } from './components/LegalDocumentView';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { ProfileView } from './components/ProfileView';
 import { ResetPasswordView } from './components/ResetPasswordView';
@@ -36,9 +37,15 @@ import {
 } from './utils/academic';
 import {
   computeSubscriptionState,
+  formatPaymentSubmittedBanner,
   getPlanOption,
   type SubscriptionPlanId,
 } from './utils/subscription';
+import {
+  getLegalDocPath,
+  parseLegalDocFromPathname,
+  type LegalDocId,
+} from './utils/legalDocs';
 
 const ADMIN_TOKEN_STORAGE_KEY = 'myscholar_admin_token';
 
@@ -67,6 +74,50 @@ export default function App() {
   const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
   const [recoveryEmail, setRecoveryEmail] = useState<string | null>(null);
   const [authRedirectError, setAuthRedirectError] = useState<string | null>(null);
+  const [activeLegalRoute, setActiveLegalRoute] = useState<LegalDocId | null>(() =>
+    typeof window !== 'undefined' ? parseLegalDocFromPathname(window.location.pathname) : null
+  );
+  const [legalModalDoc, setLegalModalDoc] = useState<LegalDocId | null>(null);
+
+  const navigateToLegalRoute = (docId: LegalDocId) => {
+    setLegalModalDoc(null);
+    setActiveLegalRoute(docId);
+    if (typeof window !== 'undefined') {
+      const nextPath = getLegalDocPath(docId);
+      if (window.location.pathname !== nextPath) {
+        window.history.pushState({ legalDoc: docId }, '', nextPath);
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const exitLegalRoute = () => {
+    setActiveLegalRoute(null);
+    if (typeof window !== 'undefined') {
+      if (parseLegalDocFromPathname(window.location.pathname)) {
+        window.history.pushState(null, '', '/');
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      setActiveLegalRoute(parseLegalDocFromPathname(window.location.pathname));
+    };
+    const handleOpenLegalEvent = (event: Event) => {
+      const custom = event as CustomEvent<LegalDocId>;
+      if (custom.detail) {
+        setLegalModalDoc(custom.detail);
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('myscholar:open-legal', handleOpenLegalEvent);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('myscholar:open-legal', handleOpenLegalEvent);
+    };
+  }, []);
 
   const applyAdminToken = (token: string | null) => {
     setAdminToken(token);
@@ -206,6 +257,15 @@ export default function App() {
     }
   };
 
+  const renderLegalModal = () => (
+    <LegalDocumentModal
+      docId={legalModalDoc}
+      onSelectDoc={(docId) => setLegalModalDoc(docId)}
+      onOpenStandaloneRoute={(docId) => navigateToLegalRoute(docId)}
+      onClose={() => setLegalModalDoc(null)}
+    />
+  );
+
   const renderAdminSignInModal = () => (
     <AdminPortalModal
       open={adminPortalOpen}
@@ -226,6 +286,19 @@ export default function App() {
       onClose={() => setAdminPortalOpen(false)}
     />
   );
+
+  if (activeLegalRoute) {
+    return (
+      <>
+        <LegalDocumentPage
+          docId={activeLegalRoute}
+          onSelectDoc={(docId) => navigateToLegalRoute(docId)}
+          onBackToApp={exitLegalRoute}
+        />
+        {renderLegalModal()}
+      </>
+    );
+  }
 
   if (initializing) {
     return (
@@ -261,35 +334,39 @@ export default function App() {
 
   if (passwordRecoveryMode) {
     return (
-      <ResetPasswordView
-        userEmail={recoveryEmail}
-        onComplete={async () => {
-          if (typeof window !== 'undefined') {
-            window.history.replaceState(null, '', window.location.pathname);
-          }
-          const {
-            data: { session },
-          } = await supabase.auth.getSession();
-          if (session?.user) {
-            const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
-            const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
-              email: session.user.email ?? null,
-              userMetadata: session.user.user_metadata,
-            });
-            setProfile(normalizeProfileForSession(loadedProfile));
-          }
-          setPasswordRecoveryMode(false);
-          setRecoveryEmail(null);
-        }}
-        onCancelToSignIn={async () => {
-          if (typeof window !== 'undefined') {
-            window.history.replaceState(null, '', window.location.pathname);
-          }
-          await handleSignOut();
-          setPasswordRecoveryMode(false);
-          setRecoveryEmail(null);
-        }}
-      />
+      <>
+        <ResetPasswordView
+          userEmail={recoveryEmail}
+          onOpenLegal={(docId) => setLegalModalDoc(docId)}
+          onComplete={async () => {
+            if (typeof window !== 'undefined') {
+              window.history.replaceState(null, '', window.location.pathname);
+            }
+            const {
+              data: { session },
+            } = await supabase.auth.getSession();
+            if (session?.user) {
+              const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
+              const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
+                email: session.user.email ?? null,
+                userMetadata: session.user.user_metadata,
+              });
+              setProfile(normalizeProfileForSession(loadedProfile));
+            }
+            setPasswordRecoveryMode(false);
+            setRecoveryEmail(null);
+          }}
+          onCancelToSignIn={async () => {
+            if (typeof window !== 'undefined') {
+              window.history.replaceState(null, '', window.location.pathname);
+            }
+            await handleSignOut();
+            setPasswordRecoveryMode(false);
+            setRecoveryEmail(null);
+          }}
+        />
+        {renderLegalModal()}
+      </>
     );
   }
 
@@ -312,9 +389,11 @@ export default function App() {
             setSubscriptionBanner(null);
           }}
           onOpenAdminPortal={() => setAdminPortalOpen(true)}
+          onOpenLegal={(docId) => setLegalModalDoc(docId)}
           initialError={authRedirectError}
         />
         {renderAdminSignInModal()}
+        {renderLegalModal()}
       </>
     );
   }
@@ -328,8 +407,10 @@ export default function App() {
           onProfileRefreshed={(updated) => setProfile(normalizeProfileForSession(updated))}
           onSignOut={handleSignOut}
           onOpenAdminPortal={() => setAdminPortalOpen(true)}
+          onOpenLegal={(docId) => setLegalModalDoc(docId)}
         />
         {renderAdminSignInModal()}
+        {renderLegalModal()}
       </>
     );
   }
@@ -347,8 +428,10 @@ export default function App() {
             setProfile(null);
             setSection('dashboard');
           }}
+          onOpenLegal={(docId) => setLegalModalDoc(docId)}
         />
         {renderAdminSignInModal()}
+        {renderLegalModal()}
       </>
     );
   }
@@ -362,8 +445,10 @@ export default function App() {
           onProfileRefreshed={(updated) => setProfile(normalizeProfileForSession(updated))}
           onSignOut={handleSignOut}
           onOpenAdminPortal={() => setAdminPortalOpen(true)}
+          onOpenLegal={(docId) => setLegalModalDoc(docId)}
         />
         {renderAdminSignInModal()}
+        {renderLegalModal()}
       </>
     );
   }
@@ -384,6 +469,13 @@ export default function App() {
     setUpgradeModalOpen(true);
   };
 
+  const handlePaymentSubmitted = (paymentReference: string) => {
+    setSubscriptionBanner(formatPaymentSubmittedBanner(paymentReference));
+    if (!paywallForced) {
+      setUpgradeModalOpen(false);
+    }
+  };
+
   const handleUpgraded = (updatedProfile: Profile, planId: SubscriptionPlanId) => {
     const planOption = getPlanOption(planId);
     setProfile(normalizeProfileForSession(updatedProfile));
@@ -402,6 +494,7 @@ export default function App() {
         onSignOut={handleSignOut}
         onOpenUpgrade={handleOpenUpgrade}
         onOpenAdminPortal={() => setAdminPortalOpen(true)}
+        onOpenLegal={(docId) => setLegalModalDoc(docId)}
         subscriptionBanner={subscriptionBanner}
         onDismissBanner={() => setSubscriptionBanner(null)}
       >
@@ -446,6 +539,7 @@ export default function App() {
           <ProfileView
             profile={profile}
             onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
+            onAccountDeleted={handleSignOut}
           />
         )}
         {effectiveSection === 'admin' && profile.role === 'admin' && (
@@ -474,11 +568,13 @@ export default function App() {
             setUpgradeModalOpen(false);
           }
         }}
+        onPaymentSubmitted={handlePaymentSubmitted}
         onUpgraded={handleUpgraded}
         onSignOut={handleSignOut}
       />
 
       {renderAdminSignInModal()}
+      {renderLegalModal()}
     </>
   );
 }

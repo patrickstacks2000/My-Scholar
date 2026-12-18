@@ -276,7 +276,7 @@ export function classifyGeminiServerError(err: unknown): {
       code: 'AUTH_ERROR',
       retryable: false,
       message:
-        'Gemini API key was rejected or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.',
+        'Server AI credentials were rejected or lack permission. Please ask an administrator to check server configuration.',
     };
   }
 

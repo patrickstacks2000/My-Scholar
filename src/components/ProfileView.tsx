@@ -3,15 +3,22 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  Download,
   FileUp,
   Loader2,
+  Mail,
   ShieldCheck,
+  Trash2,
+  X,
 } from 'lucide-react';
 import {
+  exportOwnAccountData,
   fetchInstitutionsAndPrograms,
+  requestOwnAccountDeletion,
   saveOnboardingProfile,
   uploadLecturerCredentialDoc,
 } from '../lib/supabase';
+import { clearStoredThreadsForUser } from '../utils/kuzipaThreads';
 import {
   filterProgramsByInstitution,
   findMatchingInstitution,
@@ -25,14 +32,23 @@ import {
   type Profile,
   type Program,
 } from '../utils/academic';
+import {
+  OPERATOR_DETAILS,
+  getStoredMarketingOptIn,
+} from '../utils/legalDocs';
 import { computeSubscriptionState } from '../utils/subscription';
 
 interface ProfileViewProps {
   profile: Profile;
   onProfileUpdated: (updated: Profile) => void;
+  onAccountDeleted?: () => void;
 }
 
-export function ProfileView({ profile, onProfileUpdated }: ProfileViewProps) {
+export function ProfileView({
+  profile,
+  onProfileUpdated,
+  onAccountDeleted,
+}: ProfileViewProps) {
   const [institutions, setInstitutions] = useState<Institution[]>([]);
   const [programs, setPrograms] = useState<Program[]>([]);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
@@ -40,6 +56,33 @@ export function ProfileView({ profile, onProfileUpdated }: ProfileViewProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [credentialFile, setCredentialFile] = useState<File | null>(null);
+  const [marketingOptIn, setMarketingOptIn] = useState<boolean>(() => {
+    if (typeof profile.marketing_opt_in === 'boolean') return profile.marketing_opt_in;
+    const stored =
+      getStoredMarketingOptIn(profile.id) ??
+      getStoredMarketingOptIn(profile.email) ??
+      getStoredMarketingOptIn(profile.correspondence_email);
+    return stored ?? false;
+  });
+  const [whatsappOptIn, setWhatsappOptIn] = useState<boolean>(() => {
+    return Boolean(profile.whatsapp_reminders_opt_in);
+  });
+
+  // Data export state
+  const [exportingData, setExportingData] = useState(false);
+  const [exportMessage, setExportMessage] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  // Account Deletion modal state
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteResult, setDeleteResult] = useState<{
+    message: string;
+    mailtoUrl: string;
+  } | null>(null);
 
   const [values, setValues] = useState<OnboardingFormValues>({
     fullName: profile.full_name ?? '',
@@ -196,16 +239,84 @@ export function ProfileView({ profile, onProfileUpdated }: ProfileViewProps) {
           profile.role === 'lecturer' ? Number(values.yearsOfExperience) : null,
         qualificationDocUrl,
         qualificationDocName,
+        marketingOptIn,
+        whatsappOptIn,
       });
       setCredentialFile(null);
       onProfileUpdated(updated);
-      setSuccessMessage('Academic profile updated successfully.');
+      setSuccessMessage('Academic profile and preferences updated successfully.');
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Could not update profile details.'
       );
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleDownloadMyData = async () => {
+    setExportingData(true);
+    setExportMessage(null);
+    setExportError(null);
+    try {
+      const payload = await exportOwnAccountData(profile);
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `myscholar-my-data-${profile.username || 'account'}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      setExportMessage('Your My Scholar personal data export has been downloaded.');
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : 'Unable to export personal data right now.'
+      );
+    } finally {
+      setExportingData(false);
+    }
+  };
+
+  const handleConfirmAccountDeletion = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setDeleteError(null);
+
+    if (deleteConfirmText.trim().toUpperCase() !== 'DELETE') {
+      setDeleteError('Please type DELETE in uppercase to confirm account deletion.');
+      return;
+    }
+
+    setDeletingAccount(true);
+    try {
+      const outcome = await requestOwnAccountDeletion({
+        userId: profile.id,
+        username: profile.username,
+        email: profile.email || profile.correspondence_email,
+        fullName: profile.full_name,
+        password: deletePassword,
+      });
+
+      if (outcome.deletedImmediately) {
+        clearStoredThreadsForUser(profile.id);
+        setDeleteModalOpen(false);
+        onAccountDeleted?.();
+        return;
+      }
+
+      setDeleteResult({
+        message: outcome.message,
+        mailtoUrl: outcome.mailtoUrl,
+      });
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error ? err.message : 'Unable to submit account deletion request.'
+      );
+    } finally {
+      setDeletingAccount(false);
     }
   };
 
@@ -502,6 +613,44 @@ export function ProfileView({ profile, onProfileUpdated }: ProfileViewProps) {
             </>
           )}
 
+          {/* Communication Preferences */}
+          <div className="pt-4 border-t border-slate-200 space-y-2">
+            <h2 className="text-sm font-semibold text-slate-900">
+              Communication Preferences
+            </h2>
+            <label
+              htmlFor="profile-marketing-optin"
+              className="flex items-start gap-2.5 text-sm text-slate-800 cursor-pointer"
+            >
+              <input
+                id="profile-marketing-optin"
+                type="checkbox"
+                checked={marketingOptIn}
+                onChange={(e) => setMarketingOptIn(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F] shrink-0"
+              />
+              <span>Receive promotional emails/messages</span>
+            </label>
+
+            <label
+              htmlFor="profile-whatsapp-optin"
+              className="flex items-start gap-2.5 text-sm text-slate-800 cursor-pointer pt-2"
+            >
+              <input
+                id="profile-whatsapp-optin"
+                type="checkbox"
+                checked={whatsappOptIn}
+                onChange={(e) => setWhatsappOptIn(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F] shrink-0"
+              />
+              <span>Send me WhatsApp reminders about upcoming exams, study tips, and subscription renewals (+260975431580)</span>
+            </label>
+            <p className="text-xs text-slate-500 pl-6.5">
+              Essential account notices (password resets, payment confirmations, and upload
+              approvals) will still be sent.
+            </p>
+          </div>
+
           <div className="pt-2 flex justify-end">
             <button
               type="submit"
@@ -520,6 +669,237 @@ export function ProfileView({ profile, onProfileUpdated }: ProfileViewProps) {
           </div>
         </form>
       </div>
+
+      {/* Download My Personal Data Section */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-4">
+        <div className="space-y-1.5">
+          <h2 className="font-display text-lg font-semibold text-slate-900">
+            Download My Personal Data
+          </h2>
+          <p className="text-sm text-slate-600 leading-relaxed">
+            Export a JSON copy of your profile, payment records, practice attempts, short course
+            enrollments, contributions, and Kuzipa study threads under Zambia&apos;s Data Protection
+            Act No. 3 of 2021.
+          </p>
+        </div>
+
+        {exportError && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-3 text-sm text-red-800"
+          >
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
+            <span>{exportError}</span>
+          </div>
+        )}
+
+        {exportMessage && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-3 text-sm text-emerald-900"
+          >
+            <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-600" aria-hidden="true" />
+            <span>{exportMessage}</span>
+          </div>
+        )}
+
+        <div className="flex justify-end pt-1">
+          <button
+            type="button"
+            disabled={exportingData}
+            onClick={handleDownloadMyData}
+            className="inline-flex items-center gap-2 rounded-lg border border-[#1E3A5F] bg-white px-4 py-2 text-sm font-medium text-[#1E3A5F] hover:bg-[#1E3A5F] hover:text-white transition-colors disabled:opacity-60 whitespace-nowrap"
+          >
+            {exportingData ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                <span>Preparing Export…</span>
+              </>
+            ) : (
+              <>
+                <Download className="h-4 w-4" aria-hidden="true" />
+                <span>Download My Data</span>
+              </>
+            )}
+          </button>
+        </div>
+      </section>
+
+      {/* Delete Account & Personal Data Section */}
+      <section className="bg-white border border-red-200 rounded-xl p-6 sm:p-8 space-y-4">
+        <div className="space-y-1.5">
+          <h2 className="font-display text-lg font-semibold text-slate-900">
+            Delete Account &amp; Personal Data
+          </h2>
+          <p className="text-sm text-slate-600 leading-relaxed">
+            Permanently delete your My Scholar account and associated personal data. Active
+            subscriptions will end with no further charges. Requests are processed within 21 days in
+            accordance with Zambia&apos;s Data Protection Act.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
+          <p className="text-xs text-slate-500">
+            Support contact:{' '}
+            <a
+              href={`mailto:${OPERATOR_DETAILS.email}`}
+              className="font-medium text-[#1E3A5F] hover:underline"
+            >
+              {OPERATOR_DETAILS.email}
+            </a>
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setDeleteConfirmText('');
+              setDeletePassword('');
+              setDeleteError(null);
+              setDeleteResult(null);
+              setDeleteModalOpen(true);
+            }}
+            className="inline-flex items-center gap-2 rounded-lg border border-red-300 bg-red-50 px-4 py-2 text-sm font-medium text-red-800 hover:bg-red-100 transition-colors whitespace-nowrap"
+          >
+            <Trash2 className="h-4 w-4" aria-hidden="true" />
+            <span>Delete Account</span>
+          </button>
+        </div>
+      </section>
+
+      {deleteModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-account-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60"
+        >
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
+              <h3
+                id="delete-account-modal-title"
+                className="font-display text-lg font-semibold text-slate-900"
+              >
+                Delete Account &amp; Personal Data
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDeleteModalOpen(false)}
+                aria-label="Close delete account dialog"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              {deleteError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-3 text-sm text-red-800"
+                >
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
+                  <span>{deleteError}</span>
+                </div>
+              )}
+
+              {deleteResult ? (
+                <div className="space-y-4">
+                  <div
+                    role="status"
+                    className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 space-y-2"
+                  >
+                    <p className="font-semibold">Action Needed to Complete Deletion Request</p>
+                    <p className="leading-relaxed">{deleteResult.message}</p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setDeleteModalOpen(false)}
+                      className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      Close
+                    </button>
+                    <a
+                      href={deleteResult.mailtoUrl}
+                      className="inline-flex items-center gap-2 rounded-lg bg-red-700 px-4 py-2 text-sm font-medium text-white hover:bg-red-800"
+                    >
+                      <Mail className="h-4 w-4" aria-hidden="true" />
+                      <span>Email Deletion Request</span>
+                    </a>
+                  </div>
+                </div>
+              ) : (
+                <form onSubmit={handleConfirmAccountDeletion} className="space-y-4">
+                  <p className="text-sm text-slate-600 leading-relaxed">
+                    This will permanently delete your My Scholar account, study history, and
+                    personal data, and cancel any active ZMW 30/month subscription with no further
+                    charges.
+                  </p>
+
+                  <div>
+                    <label
+                      htmlFor="delete-confirm-word"
+                      className="block text-xs font-medium text-slate-800 mb-1.5"
+                    >
+                      Type <span className="font-mono font-bold">DELETE</span> to confirm
+                    </label>
+                    <input
+                      id="delete-confirm-word"
+                      type="text"
+                      value={deleteConfirmText}
+                      onChange={(e) => setDeleteConfirmText(e.target.value)}
+                      placeholder="DELETE"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-red-600 focus:outline-none focus:ring-2 focus:ring-red-600/20"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="delete-confirm-password"
+                      className="block text-xs font-medium text-slate-800 mb-1.5"
+                    >
+                      Account Password (Optional if confirming by email)
+                    </label>
+                    <input
+                      id="delete-confirm-password"
+                      type="password"
+                      autoComplete="current-password"
+                      value={deletePassword}
+                      onChange={(e) => setDeletePassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-red-600 focus:outline-none focus:ring-2 focus:ring-red-600/20"
+                    />
+                  </div>
+
+                  <div className="pt-2 flex items-center justify-end gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setDeleteModalOpen(false)}
+                      className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={deletingAccount || deleteConfirmText.trim().toUpperCase() !== 'DELETE'}
+                      className="inline-flex items-center gap-2 rounded-lg bg-red-700 px-4 py-2 text-sm font-medium text-white hover:bg-red-800 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+                    >
+                      {deletingAccount ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                          <span>Processing…</span>
+                        </>
+                      ) : (
+                        <span>Confirm Account Deletion</span>
+                      )}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

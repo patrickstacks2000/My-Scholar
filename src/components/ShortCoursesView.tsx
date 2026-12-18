@@ -4,25 +4,35 @@ import {
   ArrowLeft,
   BookOpen,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   GraduationCap,
   Loader2,
+  Lock,
+  MessageSquare,
   Plus,
   RefreshCw,
   Search,
+  Send,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import {
+  askKuzipa,
   createLecturerShortCourse,
-  enrollInShortCourse,
   fetchMyShortCourseEnrollments,
   fetchShortCourses,
   markPracticeExamShortAnswers,
+  savePracticeAttempt,
+  submitManualCheckoutPayment,
   updateShortCourseModuleProgress,
 } from '../lib/supabase';
 import type { Profile } from '../utils/academic';
-import type { ShortAnswerAiFeedback } from '../utils/examFolder';
+import {
+  buildExamMarkingReport,
+  type ShortAnswerAiFeedback,
+} from '../utils/examFolder';
 import {
   canCreateShortCourses,
   computeEnrollmentProgress,
@@ -38,11 +48,21 @@ import {
   type ShortCourseModule,
 } from '../utils/shortCourses';
 import {
-  PAYMENT_METHODS,
-  validateMobileMoneyPayment,
+  computeSubscriptionState,
+  ENABLED_PAYMENT_METHODS,
+  formatPaymentSubmittedBanner,
+  normalizeZambianPhoneInput,
+  validateCheckoutPaymentInput,
   type PaymentMethodId,
 } from '../utils/subscription';
 import { formatZmw } from '../utils/tuition';
+import {
+  KUZIPA_AI_MICRO_NOTICE,
+  PRACTICE_EXAM_MARKING_DISCLAIMER,
+} from '../utils/legalDocs';
+import { MobileMoneyCheckoutSection } from './MobileMoneyCheckoutSection';
+import { MarkdownContent } from './MarkdownContent';
+import { useAiCooldown } from '../utils/rateLimit';
 import {
   isRetryableAiError,
   sanitizeStudentFacingAiError,
@@ -73,21 +93,35 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
 
   // Enrollment modal
   const [enrollTarget, setEnrollTarget] = useState<ShortCourse | null>(null);
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethodId>('mtn_momo');
-  const [payerPhone, setPayerPhone] = useState(profile.phone_number ?? '');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethodId>(
+    ENABLED_PAYMENT_METHODS[0]?.id ?? 'airtel_money'
+  );
+  const [payerPhone, setPayerPhone] = useState(
+    normalizeZambianPhoneInput(profile.phone_number)
+  );
+  const [paymentReference, setPaymentReference] = useState('');
+  const [enrollError, setEnrollError] = useState<string | null>(null);
   const [enrolling, setEnrolling] = useState(false);
 
-  // Classroom view
+  // Classroom / Slide Deck view
   const [activeCourseId, setActiveCourseId] = useState<string | null>(null);
   const [activeModuleIndex, setActiveModuleIndex] = useState(0);
   const [updatingProgress, setUpdatingProgress] = useState(false);
   const [moduleAnswer, setModuleAnswer] = useState('');
   const [checkingQuiz, setCheckingQuiz] = useState(false);
   const [quizFeedback, setQuizFeedback] = useState<ShortAnswerAiFeedback | null>(null);
+  const [quizSavedNotice, setQuizSavedNotice] = useState<string | null>(null);
   const [quizCheckError, setQuizCheckError] = useState<{
     message: string;
     isBusy: boolean;
   } | null>(null);
+
+  // Ask Kuzipa About This Slide state
+  const [slideAskOpen, setSlideAskOpen] = useState(false);
+  const [slideQuestion, setSlideQuestion] = useState('');
+  const [slideAnswer, setSlideAnswer] = useState<string | null>(null);
+  const [askingSlideKuzipa, setAskingSlideKuzipa] = useState(false);
+  const [slideAskError, setSlideAskError] = useState<string | null>(null);
 
   // Create short course modal
   const [createOpen, setCreateOpen] = useState(false);
@@ -108,6 +142,8 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
   const [creatingCourse, setCreatingCourse] = useState(false);
 
   const allowCreate = canCreateShortCourses(profile);
+  const subState = computeSubscriptionState(profile);
+  const { isCoolingDown, cooldownSeconds, startCooldown } = useAiCooldown(3000);
 
   const loadData = async () => {
     setLoading(true);
@@ -169,7 +205,11 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
 
   const handleOpenEnrollment = (course: ShortCourse) => {
     setErrorMessage(null);
+    setEnrollError(null);
     setNoticeMessage(null);
+    setPaymentMethod(ENABLED_PAYMENT_METHODS[0]?.id ?? 'airtel_money');
+    setPayerPhone(normalizeZambianPhoneInput(profile.phone_number));
+    setPaymentReference('');
     setEnrollTarget(course);
   };
 
@@ -177,34 +217,35 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
     event.preventDefault();
     if (!enrollTarget) return;
 
-    const phoneErr = validateMobileMoneyPayment(payerPhone, paymentMethod);
-    if (phoneErr) {
-      setErrorMessage(phoneErr);
+    const validationErr = validateCheckoutPaymentInput({
+      paymentMethod,
+      payerPhone,
+      paymentReference,
+    });
+    if (validationErr) {
+      setEnrollError(validationErr);
       return;
     }
 
     setEnrolling(true);
-    setErrorMessage(null);
+    setEnrollError(null);
     try {
-      const created = await enrollInShortCourse({
+      const submitted = await submitManualCheckoutPayment({
         userId: profile.id,
-        courseId: enrollTarget.id,
-        amountPaidZmw: Number(enrollTarget.price_zmw),
+        plan: `short_course:${enrollTarget.id}`,
+        amountZmw: Number(enrollTarget.price_zmw),
+        paymentMethod,
+        payerPhone,
+        paymentReference,
       });
-      setEnrollments((prev) => [created, ...prev]);
-      const enrolledCourse = enrollTarget;
       setEnrollTarget(null);
-      setActiveCourseId(enrolledCourse.id);
-      setActiveModuleIndex(0);
-      setQuizFeedback(null);
-      setQuizCheckError(null);
-      setModuleAnswer('');
-      setNoticeMessage(
-        `Enrolled in "${enrolledCourse.title}" (${formatZmw(enrolledCourse.price_zmw)}). Welcome to the classroom!`
-      );
+      setPaymentReference('');
+      setNoticeMessage(formatPaymentSubmittedBanner(submitted.paymentReference));
     } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : 'Unable to complete enrollment.'
+      setEnrollError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to submit payment. Please check your reference and try again.'
       );
     } finally {
       setEnrolling(false);
@@ -240,8 +281,57 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
     }
   };
 
+  const selectSlide = (nextIndex: number) => {
+    setActiveModuleIndex(nextIndex);
+    setModuleAnswer('');
+    setQuizFeedback(null);
+    setQuizCheckError(null);
+    setQuizSavedNotice(null);
+    setSlideQuestion('');
+    setSlideAnswer(null);
+    setSlideAskError(null);
+  };
+
+  const openSlideDeck = (course: ShortCourse, initialSlideIndex = 0) => {
+    setActiveCourseId(course.id);
+    selectSlide(initialSlideIndex);
+    setSlideAskOpen(false);
+  };
+
+  useEffect(() => {
+    if (!activeCourse || activeModules.length === 0) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tagName = (activeEl?.tagName ?? '').toUpperCase();
+      if (
+        tagName === 'INPUT' ||
+        tagName === 'TEXTAREA' ||
+        tagName === 'SELECT' ||
+        activeEl?.isContentEditable
+      ) {
+        return;
+      }
+
+      if (event.key === 'ArrowLeft' && activeModuleIndex > 0) {
+        event.preventDefault();
+        selectSlide(activeModuleIndex - 1);
+      } else if (
+        event.key === 'ArrowRight' &&
+        activeModuleIndex < activeModules.length - 1
+      ) {
+        event.preventDefault();
+        selectSlide(activeModuleIndex + 1);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [activeCourse, activeModules.length, activeModuleIndex]);
+
   const handleCheckModuleQuiz = async (mod: ShortCourseModule) => {
-    if (!activeCourse || !mod.quizPrompt) return;
+    if (!activeCourse || !mod.quizPrompt || checkingQuiz || isCoolingDown) return;
     if (!moduleAnswer.trim()) {
       setQuizCheckError({
         message: 'Enter your answer before asking Kuzipa to check it.',
@@ -253,6 +343,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
     setCheckingQuiz(true);
     setErrorMessage(null);
     setQuizCheckError(null);
+    setQuizSavedNotice(null);
     try {
       const results = await markPracticeExamShortAnswers({
         examTitle: `${activeCourse.title} — ${mod.title}`,
@@ -267,7 +358,51 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           },
         ],
       });
-      setQuizFeedback(results[0] ?? null);
+      const feedback = results[0] ?? null;
+      setQuizFeedback(feedback);
+
+      if (feedback) {
+        try {
+          const report = buildExamMarkingReport({
+            questions: [
+              {
+                id: mod.id,
+                type: 'short_answer',
+                prompt: mod.quizPrompt,
+                options: [],
+                correct_index: null,
+                explanation: '',
+                max_marks: feedback.maxMarks || 5,
+                rubric_or_answer: mod.quizRubric || mod.keyTakeaways || '',
+              },
+            ],
+            mcqSelections: {},
+            shortAnswers: { [mod.id]: moduleAnswer.trim() },
+            shortAnswerFeedbacks: [feedback],
+          });
+
+          await savePracticeAttempt({
+            userId: profile.id,
+            attemptType: 'practice_exam',
+            referenceId: activeCourse.id,
+            courseCode: (activeCourse.category || 'SHORTCOURSE').trim().toUpperCase(),
+            scoreAwarded: feedback.awardedMarks,
+            maxScore: feedback.maxMarks || 5,
+            answersJson: {
+              shortCourseTitle: activeCourse.title,
+              slideTitle: mod.title,
+              shortAnswers: { [mod.id]: moduleAnswer.trim() },
+            },
+            aiFeedbackJson: {
+              ...report,
+              title: `${activeCourse.title} — ${mod.title}`,
+            },
+          });
+          setQuizSavedNotice('Saved score to My Past Attempts.');
+        } catch {
+          // Non-fatal: keep feedback visible even if history save fails
+        }
+      }
     } catch (err) {
       const isBusy = isRetryableAiError(err);
       const cleanMessage = sanitizeStudentFacingAiError(err, isBusy ? 503 : undefined);
@@ -277,6 +412,32 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
       });
     } finally {
       setCheckingQuiz(false);
+      startCooldown();
+    }
+  };
+
+  const handleAskKuzipaAboutSlide = async (event: React.FormEvent, mod: ShortCourseModule) => {
+    event.preventDefault();
+    if (!activeCourse || askingSlideKuzipa || isCoolingDown) return;
+    const trimmedQuestion = slideQuestion.trim();
+    if (!trimmedQuestion) return;
+
+    setAskingSlideKuzipa(true);
+    setSlideAskError(null);
+    try {
+      const response = await askKuzipa({
+        mode: 'study_router',
+        message: `Short Course Slide Context:\nCourse: ${activeCourse.title} (${activeCourse.category || 'Academic'})\nSlide: ${mod.title}\nNotes:\n${mod.content}\n\nStudent question about this slide: ${trimmedQuestion}`,
+        history: [],
+        matchedResources: [],
+      });
+      setSlideAnswer(response.reply);
+    } catch (err) {
+      const isBusy = isRetryableAiError(err);
+      setSlideAskError(sanitizeStudentFacingAiError(err, isBusy ? 503 : undefined));
+    } finally {
+      setAskingSlideKuzipa(false);
+      startCooldown();
     }
   };
 
@@ -345,14 +506,24 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
     }
   };
 
-  // Classroom View
-  if (activeCourse && activeEnrollment && activeProgress) {
-    const currentMod = activeModules[activeModuleIndex] ?? activeModules[0] ?? null;
-    const isModDone = currentMod
-      ? activeProgress.completedIds.includes(currentMod.id)
-      : false;
+  const hasFullActiveCourseAccess = Boolean(
+    activeCourse &&
+      (Boolean(activeEnrollment) || subState.hasActivePaidPlan || profile.role === 'admin')
+  );
+  const currentMod = activeCourse ? activeModules[activeModuleIndex] ?? activeModules[0] ?? null : null;
+  const isSlideLocked = Boolean(activeCourse && activeModuleIndex >= 2 && !hasFullActiveCourseAccess);
+  const isQuizLocked = !hasFullActiveCourseAccess;
+  const isModDone = Boolean(
+    currentMod && activeProgress && activeProgress.completedIds.includes(currentMod.id)
+  );
+  const slideProgressPct =
+    activeModules.length > 0
+      ? Math.round(((activeModuleIndex + 1) / activeModules.length) * 100)
+      : 0;
 
-    return (
+  return (
+    <>
+      {activeCourse && activeProgress ? (
       <div className="space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-slate-200 pb-5">
           <div>
@@ -362,6 +533,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                 setActiveCourseId(null);
                 setQuizFeedback(null);
                 setQuizCheckError(null);
+                setQuizSavedNotice(null);
               }}
               className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1E3A5F] hover:underline mb-2"
             >
@@ -373,15 +545,28 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
             </h1>
             <p className="mt-1 text-sm text-slate-600">
               {getInstructorBadgeLabel(activeCourse)} · {activeCourse.category || 'Short Course'}
+              {!hasFullActiveCourseAccess && ' · Free Preview (Slides 1–2)'}
             </p>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 shrink-0">
-            <p className="text-xs text-slate-500">Course Progress</p>
-            <p className="font-display text-lg font-semibold text-slate-900 tabular-nums">
-              {activeProgress.completedCount}/{activeProgress.totalModules} modules ·{' '}
-              {activeProgress.percentComplete}%
-            </p>
+          <div className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 shrink-0 min-w-[200px] space-y-1.5">
+            <div className="flex items-center justify-between gap-3 text-xs text-slate-600 tabular-nums">
+              <span>
+                Slide {activeModules.length > 0 ? activeModuleIndex + 1 : 0} of {activeModules.length}
+              </span>
+              <span className="font-semibold text-slate-900">{slideProgressPct}%</span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+              <div
+                className="h-full bg-[#1E3A5F] transition-all"
+                style={{ width: `${slideProgressPct}%` }}
+              />
+            </div>
+            {activeEnrollment && (
+              <p className="text-[11px] text-slate-500 tabular-nums">
+                {activeProgress.completedCount}/{activeProgress.totalModules} slides marked done
+              </p>
+            )}
           </div>
         </div>
 
@@ -396,201 +581,406 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Module Outline */}
+          {/* Slide Deck Outline */}
           <aside className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-4 space-y-2 self-start">
             <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500 px-2 pb-1">
-              Course Modules ({activeModules.length})
+              Slide Deck ({activeModules.length} slides)
             </h2>
             {activeModules.map((mod, idx) => {
-              const done = activeProgress.completedIds.includes(mod.id);
+              const done = Boolean(activeEnrollment && activeProgress.completedIds.includes(mod.id));
               const selected = idx === activeModuleIndex;
+              const locked = idx >= 2 && !hasFullActiveCourseAccess;
               return (
                 <button
                   key={mod.id}
                   type="button"
-                  onClick={() => {
-                    setActiveModuleIndex(idx);
-                    setModuleAnswer('');
-                    setQuizFeedback(null);
-                    setQuizCheckError(null);
-                  }}
+                  onClick={() => selectSlide(idx)}
                   className={`w-full flex items-start justify-between gap-2.5 rounded-lg border px-3 py-2.5 text-left text-sm transition-colors ${
                     selected
                       ? 'border-[#1E3A5F] bg-[#1E3A5F]/[0.05] text-slate-900 font-medium'
                       : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
-                  <span className="line-clamp-2">{mod.title}</span>
-                  {done && (
+                  <div className="min-w-0 space-y-0.5">
+                    <span className="line-clamp-2">{mod.title}</span>
+                    {!hasFullActiveCourseAccess && idx < 2 && (
+                      <span className="block text-[11px] font-medium text-emerald-700">
+                        Free Preview
+                      </span>
+                    )}
+                  </div>
+                  {locked ? (
+                    <Lock
+                      className="h-4 w-4 text-amber-600 shrink-0 mt-0.5"
+                      aria-label="Locked slide"
+                    />
+                  ) : done ? (
                     <CheckCircle2
                       className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5"
                       aria-label="Completed"
                     />
-                  )}
+                  ) : null}
                 </button>
               );
             })}
           </aside>
 
-          {/* Module Lesson & Quiz */}
+          {/* Active Slide & Quiz */}
           <div className="lg:col-span-8 space-y-5">
             {currentMod ? (
               <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-                  <h2 className="font-display text-xl font-semibold text-slate-900">
-                    {currentMod.title}
-                  </h2>
-
-                  <button
-                    type="button"
-                    disabled={updatingProgress}
-                    onClick={() => handleToggleModuleComplete(currentMod)}
-                    className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
-                      isModDone
-                        ? 'border border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
-                        : 'bg-[#1E3A5F] text-white hover:bg-[#162C49]'
-                    }`}
-                  >
-                    <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                    <span>{isModDone ? 'Completed' : 'Mark Module Complete'}</span>
-                  </button>
-                </div>
-
-                <div className="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap">
-                  {currentMod.content}
-                </div>
-
-                {currentMod.keyTakeaways && (
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-                    <p className="text-xs font-semibold text-slate-900 mb-1">
-                      Key Exam &amp; Study Takeaways
+                  <div>
+                    <p className="text-xs font-mono text-slate-500">
+                      SLIDE {activeModuleIndex + 1} / {activeModules.length}
                     </p>
-                    <p className="text-sm text-slate-700 whitespace-pre-wrap leading-relaxed">
-                      {currentMod.keyTakeaways}
-                    </p>
+                    <h2 className="font-display text-xl font-semibold text-slate-900">
+                      {currentMod.title}
+                    </h2>
                   </div>
-                )}
 
-                {currentMod.quizPrompt && (
-                  <div className="border-t border-slate-200 pt-5 space-y-3">
-                    <div className="flex items-center gap-2">
-                      <Sparkles className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
-                      <h3 className="font-display text-base font-semibold text-slate-900">
-                        Module Check with Kuzipa
+                  {activeEnrollment && !isSlideLocked && (
+                    <button
+                      type="button"
+                      disabled={updatingProgress}
+                      onClick={() => handleToggleModuleComplete(currentMod)}
+                      className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
+                        isModDone
+                          ? 'border border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                          : 'bg-[#1E3A5F] text-white hover:bg-[#162C49]'
+                      }`}
+                    >
+                      <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                      <span>{isModDone ? 'Completed' : 'Mark Slide Done'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {isSlideLocked ? (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-6 text-center space-y-4">
+                    <Lock className="h-7 w-7 text-amber-700 mx-auto" aria-hidden="true" />
+                    <div className="space-y-1.5 max-w-md mx-auto">
+                      <h3 className="font-display text-lg font-semibold text-slate-900">
+                        Unlock Slide {activeModuleIndex + 1} &amp; Course Quiz
                       </h3>
+                      <p className="text-sm text-slate-700 leading-relaxed">
+                        Slides 1–2 are unlocked as a free preview. Enroll in this short course for{' '}
+                        <span className="font-semibold">{formatZmw(activeCourse.price_zmw)}</span>{' '}
+                        or activate the ZMW 30/month Unlimited Subscription to unlock all slides and
+                        Kuzipa-graded quizzes.
+                      </p>
                     </div>
-                    <p className="text-sm text-slate-800">{currentMod.quizPrompt}</p>
-
-                    <textarea
-                      rows={3}
-                      value={moduleAnswer}
-                      onChange={(e) => setModuleAnswer(e.target.value)}
-                      placeholder="Write your short answer to test your understanding…"
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
-                    />
-
-                    <div className="flex justify-end">
+                    <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
                       <button
                         type="button"
-                        disabled={checkingQuiz || !moduleAnswer.trim()}
-                        onClick={() => handleCheckModuleQuiz(currentMod)}
-                        className="inline-flex items-center gap-2 rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49] disabled:opacity-60 whitespace-nowrap"
+                        onClick={() => handleOpenEnrollment(activeCourse)}
+                        className="rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49] whitespace-nowrap"
                       >
-                        {checkingQuiz ? (
-                          <>
-                            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                            <span>Checking with Kuzipa…</span>
-                          </>
-                        ) : (
-                          <span>Ask Kuzipa to Check</span>
-                        )}
+                        Enroll Now ({formatZmw(activeCourse.price_zmw)})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => selectSlide(0)}
+                        className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        Back to Free Preview (Slide 1)
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <MarkdownContent text={currentMod.content} />
+
+                    {currentMod.keyTakeaways && (
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-1.5">
+                        <p className="text-xs font-semibold text-slate-900">
+                          Key Exam &amp; Study Takeaways
+                        </p>
+                        <MarkdownContent
+                          text={currentMod.keyTakeaways}
+                          className="text-sm text-slate-700"
+                        />
+                      </div>
+                    )}
+
+                    {/* Previous / Next Slide Controls */}
+                    <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                      <button
+                        type="button"
+                        disabled={activeModuleIndex <= 0}
+                        onClick={() => selectSlide(Math.max(0, activeModuleIndex - 1))}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                      >
+                        <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                        <span>Previous Slide</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setSlideAskOpen((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E3A5F]/30 bg-[#1E3A5F]/5 px-3.5 py-2 text-xs sm:text-sm font-medium text-[#1E3A5F] hover:bg-[#1E3A5F]/10 whitespace-nowrap"
+                      >
+                        <MessageSquare className="h-4 w-4" aria-hidden="true" />
+                        <span>Ask Kuzipa About This Slide</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={activeModuleIndex >= activeModules.length - 1}
+                        onClick={() =>
+                          selectSlide(Math.min(activeModules.length - 1, activeModuleIndex + 1))
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                      >
+                        <span>Next Slide</span>
+                        <ChevronRight className="h-4 w-4" aria-hidden="true" />
                       </button>
                     </div>
 
-                    {quizCheckError && (
-                      <div
-                        role="status"
-                        className={`rounded-lg border p-4 text-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 ${
-                          quizCheckError.isBusy
-                            ? 'border-amber-200 bg-amber-50 text-amber-950'
-                            : 'border-red-200 bg-red-50 text-red-900'
-                        }`}
-                      >
-                        <div className="flex items-start gap-2.5">
-                          <AlertCircle
-                            className={`h-4 w-4 shrink-0 mt-0.5 ${
-                              quizCheckError.isBusy ? 'text-amber-600' : 'text-red-600'
-                            }`}
-                            aria-hidden="true"
-                          />
-                          <div className="space-y-0.5">
-                            <p className="font-medium">
-                              {quizCheckError.isBusy
-                                ? 'Kuzipa AI is temporarily busy'
-                                : 'Unable to check your answer right now'}
-                            </p>
-                            <p
-                              className={
-                                quizCheckError.isBusy ? 'text-amber-900' : 'text-red-800'
-                              }
-                            >
-                              {quizCheckError.message}
-                            </p>
+                    {/* Inline Ask Kuzipa About This Slide Panel */}
+                    {slideAskOpen && (
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Sparkles className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+                            <h3 className="text-sm font-semibold text-slate-900">
+                              Ask Kuzipa About Slide {activeModuleIndex + 1}
+                            </h3>
                           </div>
-                        </div>
-
-                        {moduleAnswer.trim() && (
                           <button
                             type="button"
-                            disabled={checkingQuiz}
-                            onClick={() => handleCheckModuleQuiz(currentMod)}
-                            className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
-                              quizCheckError.isBusy
-                                ? 'bg-amber-900 text-white hover:bg-amber-950'
-                                : 'bg-red-800 text-white hover:bg-red-900'
-                            }`}
+                            onClick={() => setSlideAskOpen(false)}
+                            aria-label="Close slide question box"
+                            className="p-1 text-slate-500 hover:text-slate-900 rounded"
                           >
-                            <RefreshCw
-                              className={`h-3.5 w-3.5 ${checkingQuiz ? 'animate-spin' : ''}`}
-                              aria-hidden="true"
-                            />
-                            <span>Try Again</span>
+                            <X className="h-4 w-4" />
                           </button>
+                        </div>
+
+                        <form
+                          onSubmit={(e) => handleAskKuzipaAboutSlide(e, currentMod)}
+                          className="flex flex-col sm:flex-row gap-2"
+                        >
+                          <input
+                            type="text"
+                            value={slideQuestion}
+                            onChange={(e) => setSlideQuestion(e.target.value)}
+                            placeholder={`Ask anything about "${currentMod.title}"…`}
+                            className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+                          />
+                          <button
+                            type="submit"
+                            disabled={askingSlideKuzipa || isCoolingDown || !slideQuestion.trim()}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {askingSlideKuzipa ? (
+                              <>
+                                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                                <span>Asking…</span>
+                              </>
+                            ) : (
+                              <>
+                                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>
+                                  {isCoolingDown ? `Wait ${cooldownSeconds}s` : 'Ask Kuzipa'}
+                                </span>
+                              </>
+                            )}
+                          </button>
+                        </form>
+
+                        {slideAskError && (
+                          <p role="alert" className="text-xs text-red-700">
+                            {slideAskError}
+                          </p>
+                        )}
+
+                        {slideAnswer && (
+                          <div className="rounded-lg border border-slate-200 bg-white p-3.5">
+                            <MarkdownContent text={slideAnswer} />
+                          </div>
                         )}
                       </div>
                     )}
 
-                    {quizFeedback && (
-                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2 text-sm">
-                        <p className="font-semibold text-slate-900 tabular-nums">
-                          Score: {quizFeedback.awardedMarks} / {quizFeedback.maxMarks}
-                        </p>
-                        <p className="text-slate-700">
-                          <span className="font-medium text-emerald-800">What you got right:</span>{' '}
-                          {quizFeedback.whatWasRight}
-                        </p>
-                        <p className="text-slate-700">
-                          <span className="font-medium text-amber-800">How to improve:</span>{' '}
-                          {quizFeedback.missedMarksExplanation}
-                        </p>
+                    {/* End-of-Slide / End-of-Course Quiz */}
+                    {currentMod.quizPrompt && (
+                      <div className="border-t border-slate-200 pt-5 space-y-3">
+                        <div className="flex items-center gap-2">
+                          <Sparkles className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+                          <h3 className="font-display text-base font-semibold text-slate-900">
+                            {activeModuleIndex === activeModules.length - 1
+                              ? 'End-of-Course Quiz with Kuzipa'
+                              : 'Slide Check with Kuzipa'}
+                          </h3>
+                        </div>
+
+                        {isQuizLocked ? (
+                          <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                            <div className="flex items-start gap-2.5 text-sm text-amber-950">
+                              <Lock className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                              <span>
+                                Graded course quizzes require enrollment in this short course or an
+                                active ZMW 30/month Unlimited Subscription.
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEnrollment(activeCourse)}
+                              className="rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#162C49] whitespace-nowrap shrink-0"
+                            >
+                              Enroll ({formatZmw(activeCourse.price_zmw)})
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <MarkdownContent
+                              text={currentMod.quizPrompt}
+                              className="text-sm text-slate-800"
+                            />
+
+                            <textarea
+                              rows={3}
+                              value={moduleAnswer}
+                              onChange={(e) => setModuleAnswer(e.target.value)}
+                              placeholder="Write your short answer to test your understanding…"
+                              className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+                            />
+
+                            <p className="text-xs text-slate-500 leading-relaxed">
+                              {PRACTICE_EXAM_MARKING_DISCLAIMER}
+                            </p>
+
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                disabled={checkingQuiz || isCoolingDown || !moduleAnswer.trim()}
+                                onClick={() => handleCheckModuleQuiz(currentMod)}
+                                className="inline-flex items-center gap-2 rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49] disabled:opacity-60 whitespace-nowrap"
+                              >
+                                {checkingQuiz ? (
+                                  <>
+                                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                                    <span>Checking with Kuzipa…</span>
+                                  </>
+                                ) : (
+                                  <span>
+                                    {isCoolingDown
+                                      ? `Wait ${cooldownSeconds}s`
+                                      : 'Ask Kuzipa to Check'}
+                                  </span>
+                                )}
+                              </button>
+                            </div>
+
+                            {quizCheckError && (
+                              <div
+                                role="status"
+                                className={`rounded-lg border p-4 text-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 ${
+                                  quizCheckError.isBusy
+                                    ? 'border-amber-200 bg-amber-50 text-amber-950'
+                                    : 'border-red-200 bg-red-50 text-red-900'
+                                }`}
+                              >
+                                <div className="flex items-start gap-2.5">
+                                  <AlertCircle
+                                    className={`h-4 w-4 shrink-0 mt-0.5 ${
+                                      quizCheckError.isBusy ? 'text-amber-600' : 'text-red-600'
+                                    }`}
+                                    aria-hidden="true"
+                                  />
+                                  <div className="space-y-0.5">
+                                    <p className="font-medium">
+                                      {quizCheckError.isBusy
+                                        ? 'Kuzipa AI is temporarily busy'
+                                        : 'Unable to check your answer right now'}
+                                    </p>
+                                    <p
+                                      className={
+                                        quizCheckError.isBusy ? 'text-amber-900' : 'text-red-800'
+                                      }
+                                    >
+                                      {quizCheckError.message}
+                                    </p>
+                                  </div>
+                                </div>
+
+                                {moduleAnswer.trim() && (
+                                  <button
+                                    type="button"
+                                    disabled={checkingQuiz || isCoolingDown}
+                                    onClick={() => handleCheckModuleQuiz(currentMod)}
+                                    className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                                      quizCheckError.isBusy
+                                        ? 'bg-amber-900 text-white hover:bg-amber-950'
+                                        : 'bg-red-800 text-white hover:bg-red-900'
+                                    }`}
+                                  >
+                                    <RefreshCw
+                                      className={`h-3.5 w-3.5 ${checkingQuiz ? 'animate-spin' : ''}`}
+                                      aria-hidden="true"
+                                    />
+                                    <span>
+                                      {isCoolingDown ? `Wait ${cooldownSeconds}s` : 'Try Again'}
+                                    </span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
+                            {quizFeedback && (
+                              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2.5 text-sm">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <p className="font-semibold text-slate-900 tabular-nums">
+                                    Score: {quizFeedback.awardedMarks} / {quizFeedback.maxMarks}
+                                  </p>
+                                  {quizSavedNotice && (
+                                    <span className="text-xs font-medium text-emerald-700">
+                                      {quizSavedNotice}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="space-y-1">
+                                  <p className="font-medium text-emerald-800 text-xs uppercase tracking-wide">
+                                    What you got right
+                                  </p>
+                                  <MarkdownContent
+                                    text={quizFeedback.whatWasRight}
+                                    className="text-sm text-slate-700"
+                                  />
+                                </div>
+                                <div className="space-y-1">
+                                  <p className="font-medium text-amber-800 text-xs uppercase tracking-wide">
+                                    How to improve
+                                  </p>
+                                  <MarkdownContent
+                                    text={quizFeedback.missedMarksExplanation}
+                                    className="text-sm text-slate-700"
+                                  />
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        )}
                       </div>
                     )}
-                  </div>
+                  </>
                 )}
+
+                <p className="pt-3 border-t border-slate-100 text-xs text-slate-500 leading-relaxed">
+                  {KUZIPA_AI_MICRO_NOTICE}
+                </p>
               </section>
             ) : (
               <div className="bg-white border border-slate-200 rounded-xl p-6 text-sm text-slate-600">
-                No modules published inside this course yet.
+                No slides published inside this course yet.
               </div>
             )}
           </div>
         </div>
       </div>
-    );
-  }
-
-  return (
-    <div className="space-y-6">
+      ) : (
+      <div className="space-y-6">
       {/* Header */}
       <section className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 border-b border-slate-200 pb-5">
         <div>
@@ -800,7 +1190,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                   )}
                 </div>
 
-                <div className="pt-4 border-t border-slate-100 flex items-center justify-between gap-3">
+                <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <p className="font-display text-lg font-semibold text-slate-900 tabular-nums">
                       {formatZmw(course.price_zmw)}
@@ -808,34 +1198,39 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                     <p className="text-xs text-slate-500">One-time access</p>
                   </div>
 
-                  {progress.isEnrolled ? (
+                  {progress.isEnrolled || subState.hasActivePaidPlan || profile.role === 'admin' ? (
                     <button
                       type="button"
-                      onClick={() => {
-                        setActiveCourseId(course.id);
-                        setActiveModuleIndex(0);
-                        setQuizFeedback(null);
-                        setQuizCheckError(null);
-                        setModuleAnswer('');
-                      }}
+                      onClick={() => openSlideDeck(course, 0)}
                       className="rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap"
                     >
-                      {progress.isCompleted ? 'Review Course' : 'Open Classroom'}
+                      {progress.isCompleted ? 'Review Slide Deck' : 'Open Slide Deck'}
                     </button>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => handleOpenEnrollment(course)}
-                      className="rounded-lg border border-[#1E3A5F] bg-white px-4 py-2 text-sm font-medium text-[#1E3A5F] hover:bg-[#1E3A5F] hover:text-white transition-colors whitespace-nowrap"
-                    >
-                      Enroll Now
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openSlideDeck(course, 0)}
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                      >
+                        Preview Free (Slides 1–2)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenEnrollment(course)}
+                        className="rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap"
+                      >
+                        Enroll Now
+                      </button>
+                    </div>
                   )}
                 </div>
               </article>
             );
           })}
         </div>
+      )}
+      </div>
       )}
 
       {/* Enrollment Payment Modal */}
@@ -846,7 +1241,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           aria-labelledby="enroll-modal-title"
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65"
         >
-          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="w-full max-w-lg max-h-[92vh] overflow-y-auto bg-white border border-slate-200 rounded-xl">
             <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
               <div>
                 <h2
@@ -860,6 +1255,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
               <button
                 type="button"
                 aria-label="Close enrollment dialog"
+                disabled={enrolling}
                 onClick={() => setEnrollTarget(null)}
                 className="p-2 rounded-lg text-slate-500 hover:bg-slate-100"
               >
@@ -867,7 +1263,20 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
               </button>
             </div>
 
-            <form onSubmit={handleConfirmEnroll} className="p-6 space-y-4">
+            <form onSubmit={handleConfirmEnroll} noValidate className="p-6 space-y-4">
+              {enrollError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-3 text-sm text-red-800"
+                >
+                  <AlertCircle
+                    className="h-4 w-4 shrink-0 mt-0.5 text-red-600"
+                    aria-hidden="true"
+                  />
+                  <span>{enrollError}</span>
+                </div>
+              )}
+
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
                 <p className="font-semibold text-slate-900 text-sm">{enrollTarget.title}</p>
                 <p className="mt-1 font-display text-xl font-semibold text-[#1E3A5F] tabular-nums">
@@ -875,48 +1284,27 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                 </p>
               </div>
 
-              <div>
-                <label className="block text-sm font-medium text-slate-800 mb-1.5">
-                  Payment Method
-                </label>
-                <div className="grid grid-cols-1 gap-2">
-                  {PAYMENT_METHODS.map((pm) => (
-                    <button
-                      key={pm.id}
-                      type="button"
-                      onClick={() => setPaymentMethod(pm.id)}
-                      className={`rounded-lg border px-3.5 py-2.5 text-left text-sm font-medium transition-colors ${
-                        paymentMethod === pm.id
-                          ? 'border-[#1E3A5F] bg-[#1E3A5F]/[0.05] text-slate-900'
-                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      {pm.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <MobileMoneyCheckoutSection
+                amountZmw={Number(enrollTarget.price_zmw)}
+                purposeLabel={enrollTarget.title}
+                paymentMethod={paymentMethod}
+                onSelectMethod={(next) => {
+                  setPaymentMethod(next);
+                  setEnrollError(null);
+                }}
+                payerPhone={payerPhone}
+                onChangePhone={setPayerPhone}
+                paymentReference={paymentReference}
+                onChangeReference={setPaymentReference}
+                idPrefix="enroll"
+                disabled={enrolling}
+                compactColumns
+              />
 
-              <div>
-                <label
-                  htmlFor="enroll-payer-phone"
-                  className="block text-sm font-medium text-slate-800 mb-1.5"
-                >
-                  Mobile Money Number
-                </label>
-                <input
-                  id="enroll-payer-phone"
-                  type="tel"
-                  value={payerPhone}
-                  onChange={(e) => setPayerPhone(e.target.value)}
-                  placeholder="e.g. 0977 123 456"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
-                />
-              </div>
-
-              <div className="pt-2 flex items-center justify-end gap-3">
+              <div className="pt-2 flex items-center justify-end gap-3 border-t border-slate-200">
                 <button
                   type="button"
+                  disabled={enrolling}
                   onClick={() => setEnrollTarget(null)}
                   className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
                 >
@@ -930,10 +1318,10 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                   {enrolling ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      <span>Enrolling…</span>
+                      <span>Submitting Payment…</span>
                     </>
                   ) : (
-                    <span>Pay &amp; Enroll ({formatZmw(enrollTarget.price_zmw)})</span>
+                    <span>Submit Payment ({formatZmw(enrollTarget.price_zmw)})</span>
                   )}
                 </button>
               </div>
@@ -1197,6 +1585,6 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

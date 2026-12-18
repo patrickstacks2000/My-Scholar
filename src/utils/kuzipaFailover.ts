@@ -337,7 +337,7 @@ export async function callKuzipaProviderChain(
 
   if (!geminiKey && !groqKey && !openAiTarget) {
     throw new AllKuzipaProvidersFailedError(
-      'Kuzipa AI is not configured yet. Add GEMINI_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY in server Secrets.',
+      'Kuzipa AI is temporarily unavailable because server AI keys are not configured.',
       {
         status: 503,
         retryable: false,

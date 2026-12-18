@@ -319,28 +319,28 @@ export function buildAdminFinanceReport(params: {
     });
   }
 
-  // Add active paid subscription tiers from profiles if not already tracked in admin_financial_transactions
+  // Add active paid subscriptions from profiles if not already tracked in admin_financial_transactions
   let tier1Count = 0;
   let tier2Count = 0;
   if (!hasSubscriptionTransactions) {
     for (const p of params.profiles) {
       const tier = (p.subscription_tier ?? '').trim().toLowerCase();
-      if (tier !== 'tier_1' && tier !== 'tier_2' && tier !== 'tier_2_pro') continue;
+      if (tier !== 'tier_1' && tier !== 'tier_2' && tier !== 'tier_2_pro' && tier !== 'monthly') {
+        continue;
+      }
       const subEndMs = p.subscription_ends_at ? Date.parse(p.subscription_ends_at) : NaN;
       const isActive = !p.subscription_ends_at || (Number.isFinite(subEndMs) && subEndMs > nowMs);
       if (!isActive) continue;
 
-      const isTier2 = tier === 'tier_2' || tier === 'tier_2_pro';
-      const priceZmw = isTier2 ? 50 : 25;
-      if (isTier2) tier2Count += 1;
-      else tier1Count += 1;
+      const priceZmw = 30;
+      tier2Count += 1;
 
       rows.push({
         id: `sub-${p.id}`,
         stream: 'subscription',
         sourceGroup: 'subscriptions',
         typeLabel: 'Subscription',
-        itemTitle: isTier2 ? 'Tier 2 Pro Plan (ZMW 50/mo)' : 'Tier 1 Plan (ZMW 25/mo)',
+        itemTitle: 'MyScholar Monthly Plan (ZMW 30/mo)',
         payerName: profileDisplayName(p, `@${p.username}`),
         creatorName: 'MyScholar Platform',
         grossAmountZmw: priceZmw,
@@ -423,8 +423,7 @@ export function buildAdminFinanceReport(params: {
       summary.subscriptions.appEarningsZmw += row.appNetEarningsZmw;
       summary.subscriptions.count += 1;
       if (hasSubscriptionTransactions) {
-        if (row.grossAmountZmw >= 50) summary.subscriptions.tier2Count += 1;
-        else summary.subscriptions.tier1Count += 1;
+        summary.subscriptions.tier2Count += 1;
       }
     }
   }

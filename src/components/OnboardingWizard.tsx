@@ -26,17 +26,22 @@ import {
   type Profile,
   type Program,
 } from '../utils/academic';
+import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
+import { BrandLogo } from './BrandLogo';
+import { LegalFooterBar } from './LegalFooterBar';
 
 interface OnboardingWizardProps {
   profile: Profile;
   onCompleted: (updatedProfile: Profile) => void;
   onSignedOut: () => void;
+  onOpenLegal?: (docId: LegalDocId) => void;
 }
 
 export function OnboardingWizard({
   profile,
   onCompleted,
   onSignedOut,
+  onOpenLegal,
 }: OnboardingWizardProps) {
   const [step, setStep] = useState<1 | 2>(1);
   const [institutions, setInstitutions] = useState<Institution[]>([]);
@@ -240,9 +245,7 @@ export function OnboardingWizard({
     <div className="min-h-screen bg-[#F8F9FB] flex flex-col">
       <header className="bg-white border-b border-slate-200 px-6 py-4">
         <div className="mx-auto max-w-4xl flex items-center justify-between gap-8">
-          <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-            MyScholar
-          </span>
+          <BrandLogo size="sm" />
           <div className="flex items-center gap-4 text-sm text-slate-600">
             <span className="hidden sm:inline whitespace-nowrap">
               {profile.username} · {profile.role === 'lecturer' ? 'Lecturer' : 'Student'}
@@ -661,6 +664,12 @@ export function OnboardingWizard({
           </div>
         </div>
       </main>
+
+      <LegalFooterBar
+        onOpenLegal={(docId) =>
+          onOpenLegal ? onOpenLegal(docId) : dispatchOpenLegalDocument(docId)
+        }
+      />
     </div>
   );
 }
