@@ -15,6 +15,8 @@ export interface ShortCourseModule {
 export interface ShortCourse {
   id: string;
   title: string;
+  slug?: string;
+  institution_code?: string;
   summary: string | null;
   category: string | null;
   instructor_type: ShortCourseInstructorType | string;
@@ -29,14 +31,16 @@ export interface ShortCourseEnrollment {
   id: string;
   user_id: string;
   course_id: string;
+  payment_id?: string | null;
   amount_paid_zmw: number;
   completed_modules: unknown;
   completed_at: string | null;
   enrolled_at: string | null;
+  lecturer_credit_zmw?: number | null;
 }
 
-export const MIN_SHORT_COURSE_ZMW = 25;
-export const MAX_SHORT_COURSE_ZMW = 100;
+export const MIN_SHORT_COURSE_ZMW = 30;
+export const MAX_SHORT_COURSE_ZMW = 150;
 
 export const SHORT_COURSE_CATEGORIES = [
   'Exam Bootcamp',
@@ -200,10 +204,10 @@ export function validateShortCourseForm(input: {
   if (
     !input.priceZmw.trim() ||
     !Number.isFinite(price) ||
-    price < MIN_SHORT_COURSE_ZMW ||
-    price > MAX_SHORT_COURSE_ZMW
+    price <= MIN_SHORT_COURSE_ZMW ||
+    price >= MAX_SHORT_COURSE_ZMW
   ) {
-    return `Short course price must be between ZMW ${MIN_SHORT_COURSE_ZMW} and ZMW ${MAX_SHORT_COURSE_ZMW}.`;
+    return `Short course price must be strictly between ZMW ${MIN_SHORT_COURSE_ZMW} and ZMW ${MAX_SHORT_COURSE_ZMW}.`;
   }
   const validModules = input.modules.filter((m) => m.title.trim() && m.content.trim());
   if (validModules.length === 0) {

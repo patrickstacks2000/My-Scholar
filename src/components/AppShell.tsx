@@ -41,6 +41,7 @@ export type WorkspaceSection =
   | 'files'
   | 'videos'
   | 'courses'
+  | 'studio'
   | 'exams'
   | 'practice_exams'
   | 'calendar'
@@ -70,6 +71,7 @@ const SECTION_TITLES: Record<WorkspaceSection, string> = {
   files: 'File Hub',
   videos: 'Video Hub',
   courses: 'Short Courses',
+  studio: 'Course Studio',
   exams: 'Exam Folder & Quizlets',
   practice_exams: 'Practice Exams',
   calendar: 'Study Calendar',
@@ -118,6 +120,9 @@ export function AppShell({
     { id: 'practice_exams', label: 'Practice Exams', icon: ClipboardCheck },
     { id: 'calendar', label: 'Study Calendar', icon: CalendarDays },
     { id: 'courses', label: 'Short Courses', icon: Layers },
+    ...(showTeachingTab
+      ? [{ id: 'studio' as const, label: 'Course Studio', icon: BookOpenCheck }]
+      : []),
     { id: 'lecturers', label: 'Lecturer Marketplace', icon: GraduationCap },
     { id: 'social', label: 'Social Hub', icon: Users },
     ...(showTeachingTab

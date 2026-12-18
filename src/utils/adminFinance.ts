@@ -116,6 +116,9 @@ export function buildAdminFinanceReport(params: {
   const bookingMap = new Map(params.bookings.map((b) => [b.id, b]));
   const courseMap = new Map(params.shortCourses.map((c) => [c.id, c]));
   const enrollmentMap = new Map(params.enrollments.map((e) => [e.id, e]));
+  const enrollmentByPaymentId = new Map(
+    params.enrollments.filter((e) => e.payment_id).map((e) => [e.payment_id as string, e])
+  );
 
   const ledgerById = new Map(params.commissionLedger.map((c) => [c.id, c]));
   const ledgerByBookingId = new Map<string, AdminCommissionLedgerRow>();
@@ -210,7 +213,8 @@ export function buildAdminFinanceReport(params: {
     }
 
     // Short course or generic enrollment transaction
-    const enrollment = enrollmentMap.get(raw.transaction_id);
+    const enrollment =
+      enrollmentMap.get(raw.transaction_id) ?? enrollmentByPaymentId.get(raw.transaction_id);
     if (enrollment) {
       coveredEnrollmentIds.add(enrollment.id);
     }
@@ -291,7 +295,9 @@ export function buildAdminFinanceReport(params: {
     const isLecturerLed = course?.instructor_type === 'lecturer';
     const commission = isLecturerLed ? roundMoney(gross * 0.3) : 0;
     const appNet = isLecturerLed ? commission : gross;
-    const creatorPayout = isLecturerLed ? roundMoney(gross - commission) : 0;
+    const creatorPayout = isLecturerLed
+      ? roundMoney(enr.lecturer_credit_zmw ?? gross - commission)
+      : 0;
 
     rows.push({
       id: `sc-${enr.id}`,

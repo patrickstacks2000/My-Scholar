@@ -298,6 +298,14 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
     setSlideAskOpen(false);
   };
 
+  const openCourse = (course: ShortCourse) => {
+    if (course.slug && normalizeShortCourseModules(course.modules_json).length === 0) {
+      window.location.assign(`/courses/${encodeURIComponent(course.slug)}`);
+      return;
+    }
+    openSlideDeck(course, 0);
+  };
+
   useEffect(() => {
     if (!activeCourse || activeModules.length === 0) return;
 
@@ -1201,7 +1209,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                   {progress.isEnrolled || subState.hasActivePaidPlan || profile.role === 'admin' ? (
                     <button
                       type="button"
-                      onClick={() => openSlideDeck(course, 0)}
+                      onClick={() => openCourse(course)}
                       className="rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap"
                     >
                       {progress.isCompleted ? 'Review Slide Deck' : 'Open Slide Deck'}
@@ -1210,7 +1218,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => openSlideDeck(course, 0)}
+                        onClick={() => openCourse(course)}
                         className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
                       >
                         Preview Free (Slides 1–2)
@@ -1348,7 +1356,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                   Create Lecturer Short Course
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Set price between ZMW {MIN_SHORT_COURSE_ZMW} and ZMW {MAX_SHORT_COURSE_ZMW}.
+                  Set a price strictly between ZMW {MIN_SHORT_COURSE_ZMW} and ZMW {MAX_SHORT_COURSE_ZMW}.
                 </p>
               </div>
               <button
@@ -1431,9 +1439,9 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                   <input
                     id="sc-price"
                     type="number"
-                    min={MIN_SHORT_COURSE_ZMW}
-                    max={MAX_SHORT_COURSE_ZMW}
-                    step="5"
+                    min="30.01"
+                    max="149.99"
+                    step="0.01"
                     value={newPriceZmw}
                     onChange={(e) => setNewPriceZmw(e.target.value)}
                     className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 tabular-nums focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"

@@ -25,6 +25,7 @@ import {
   deleteLecturerCourse,
   fetchInstitutionsAndPrograms,
   fetchLecturerWorkspaceData,
+  fetchLecturerCourseCredits,
   updateLecturerProfileSettings,
   updateTuitionBookingMeetingDetails,
 } from '../lib/supabase';
@@ -67,6 +68,7 @@ export function TeachingLedgerView({
   const [courses, setCourses] = useState<LecturerCourse[]>([]);
   const [bookings, setBookings] = useState<TuitionBooking[]>([]);
   const [ledger, setLedger] = useState<CommissionLedgerEntry[]>([]);
+  const [shortCourseCredits, setShortCourseCredits] = useState(0);
   const [institutions, setInstitutions] = useState<Institution[]>([]);
   const [programs, setPrograms] = useState<Program[]>([]);
 
@@ -111,15 +113,17 @@ export function TeachingLedgerView({
     setLoading(true);
     setErrorMessage(null);
     try {
-      const [workspace, catalog] = await Promise.all([
+      const [workspace, catalog, courseCredits] = await Promise.all([
         fetchLecturerWorkspaceData(profile.id),
         fetchInstitutionsAndPrograms(),
+        fetchLecturerCourseCredits(),
       ]);
       setCourses(workspace.courses);
       setBookings(workspace.bookings);
       setLedger(workspace.ledger);
       setInstitutions(catalog.institutions);
       setPrograms(catalog.programs);
+      setShortCourseCredits(courseCredits);
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load Teaching & Ledger workspace.'
@@ -398,7 +402,7 @@ export function TeachingLedgerView({
       )}
 
       {/* Commission Summary Cards */}
-      <section aria-label="Commission summary" className="grid grid-cols-1 md:grid-cols-3 gap-5">
+      <section aria-label="Commission summary" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
         <div className="bg-white border border-slate-200 rounded-xl p-6">
           <div className="flex items-center justify-between text-slate-500">
             <span className="text-sm font-medium">Total Earned (Net)</span>
@@ -446,6 +450,19 @@ export function TeachingLedgerView({
           <p className="mt-1.5 text-xs text-slate-500 tabular-nums">
             Gross fees {formatZmw(ledgerSummary.totalGrossZmw)} · Tax deducted{' '}
             {formatZmw(ledgerSummary.totalTaxDeductedZmw)}
+          </p>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-6">
+          <div className="flex items-center justify-between text-slate-500">
+            <span className="text-sm font-medium">Short-Course Credits</span>
+            <Wallet className="h-4 w-4 text-slate-400" aria-hidden="true" />
+          </div>
+          <p data-testid="ledger-short-course-credit" className="mt-3 font-display text-2xl sm:text-3xl font-semibold text-slate-900 tabular-nums">
+            {loading ? '—' : formatZmw(shortCourseCredits)}
+          </p>
+          <p className="mt-1.5 text-xs text-slate-500">
+            Lecturer share from verified paid course enrollments; reflected in course payout totals.
           </p>
         </div>
       </section>
