@@ -63,16 +63,16 @@ export function MarkdownContent({ text, className = 'text-sm text-slate-900' }: 
   }
 
   return (
-    <div className={`space-y-2.5 leading-relaxed break-words min-w-0 ${className}`}>
+    <div className={`space-y-2.5 leading-relaxed break-words [overflow-wrap:anywhere] min-w-0 max-w-full ${className}`}>
       {blocks.map((block, index) => {
         switch (block.type) {
           case 'heading': {
             const headingClasses =
               block.level === 1
-                ? 'font-display text-base font-semibold text-slate-950 pt-1 first:pt-0 leading-snug'
+                ? 'font-display text-base font-semibold text-slate-950 pt-1 first:pt-0 leading-snug break-words'
                 : block.level === 2
-                  ? 'font-display text-[15px] font-semibold text-slate-950 pt-1 first:pt-0 leading-snug'
-                  : 'text-sm font-semibold text-slate-900 pt-0.5 first:pt-0 leading-snug';
+                  ? 'font-display text-[15px] font-semibold text-slate-950 pt-1 first:pt-0 leading-snug break-words'
+                  : 'text-sm font-semibold text-slate-900 pt-0.5 first:pt-0 leading-snug break-words';
             return (
               <h3 key={index} className={headingClasses}>
                 {renderInlineMarkdown(block.text)}
@@ -81,9 +81,9 @@ export function MarkdownContent({ text, className = 'text-sm text-slate-900' }: 
           }
           case 'unordered_list':
             return (
-              <ul key={index} className="list-disc pl-5 space-y-1.5 leading-relaxed">
+              <ul key={index} className="list-disc pl-5 space-y-1.5 leading-relaxed min-w-0">
                 {block.items.map((item, itemIdx) => (
-                  <li key={itemIdx} className="pl-0.5 break-words">
+                  <li key={itemIdx} className="pl-0.5 break-words [overflow-wrap:anywhere]">
                     {renderInlineMarkdown(item)}
                   </li>
                 ))}
@@ -91,9 +91,9 @@ export function MarkdownContent({ text, className = 'text-sm text-slate-900' }: 
             );
           case 'ordered_list':
             return (
-              <ol key={index} className="list-decimal pl-5 space-y-1.5 leading-relaxed">
+              <ol key={index} className="list-decimal pl-5 space-y-1.5 leading-relaxed min-w-0">
                 {block.items.map((item, itemIdx) => (
-                  <li key={itemIdx} className="pl-0.5 break-words">
+                  <li key={itemIdx} className="pl-0.5 break-words [overflow-wrap:anywhere]">
                     {renderInlineMarkdown(item)}
                   </li>
                 ))}
@@ -101,18 +101,17 @@ export function MarkdownContent({ text, className = 'text-sm text-slate-900' }: 
             );
           case 'code_block':
             return (
-              <pre
-                key={index}
-                className="rounded-lg bg-slate-900 text-slate-100 px-3.5 py-2.5 text-xs font-mono overflow-x-auto leading-relaxed"
-              >
-                <code>{block.code}</code>
-              </pre>
+              <div key={index} className="max-w-full overflow-x-auto rounded-lg bg-slate-900">
+                <pre className="text-slate-100 px-3.5 py-2.5 text-xs font-mono leading-relaxed w-max min-w-full">
+                  <code>{block.code}</code>
+                </pre>
+              </div>
             );
           case 'blockquote':
             return (
               <blockquote
                 key={index}
-                className="border-l-2 border-[#1E3A5F]/40 pl-3 text-slate-700 italic leading-relaxed"
+                className="border-l-2 border-[#1E3A5F]/40 pl-3 text-slate-700 italic leading-relaxed break-words"
               >
                 {renderInlineMarkdown(block.text)}
               </blockquote>
@@ -122,7 +121,7 @@ export function MarkdownContent({ text, className = 'text-sm text-slate-900' }: 
           case 'paragraph':
           default:
             return (
-              <p key={index} className="leading-relaxed break-words">
+              <p key={index} className="leading-relaxed break-words [overflow-wrap:anywhere]">
                 {renderInlineMarkdown(block.text)}
               </p>
             );

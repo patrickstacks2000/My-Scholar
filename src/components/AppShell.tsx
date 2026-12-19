@@ -154,8 +154,16 @@ export function AppShell({
       ? 'Lecturer'
       : 'Student';
 
+  const isKuzipaMobileFull = activeSection === 'kuzipa';
+
   return (
-    <div className="min-h-screen bg-[#F8F9FB] flex">
+    <div
+      className={`bg-[#F8F9FB] flex w-full max-w-full overflow-x-hidden ${
+        isKuzipaMobileFull
+          ? 'h-[100dvh] overflow-hidden lg:h-auto lg:min-h-[100dvh] lg:overflow-visible'
+          : 'min-h-[100dvh]'
+      }`}
+    >
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200">
         <div className="px-5 py-4 border-b border-slate-200">
@@ -282,15 +290,19 @@ export function AppShell({
       )}
 
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0 lg:pl-64">
-        <header className="sticky top-0 z-20 bg-white/95 backdrop-blur-xs border-b border-slate-200 px-5 sm:px-8 py-3.5">
-          <div className="max-w-6xl mx-auto flex items-center justify-between gap-8">
-            <div className="flex items-center gap-3 min-w-0">
+      <div
+        className={`flex-1 flex flex-col min-w-0 lg:pl-64 ${
+          isKuzipaMobileFull ? 'h-[100dvh] overflow-hidden lg:h-auto lg:overflow-visible' : ''
+        }`}
+      >
+        <header className="shrink-0 sticky top-0 z-20 bg-white/95 backdrop-blur-xs border-b border-slate-200 px-3 sm:px-8 py-2.5 sm:py-3.5">
+          <div className="max-w-6xl mx-auto flex items-center justify-between gap-2 sm:gap-8 min-w-0">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
               <button
                 type="button"
                 aria-label="Open navigation menu"
                 onClick={() => setMobileMenuOpen(true)}
-                className="lg:hidden p-2 -ml-2 rounded-lg text-slate-600 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+                className="lg:hidden h-10 w-10 shrink-0 inline-flex items-center justify-center -ml-1.5 rounded-lg text-slate-600 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
               >
                 <Menu className="h-5 w-5" />
               </button>
@@ -371,19 +383,33 @@ export function AppShell({
           </div>
         </header>
 
-        <main className="flex-1 px-5 sm:px-8 py-8">
-          <div className="max-w-6xl mx-auto space-y-6">
+        <main
+          className={
+            isKuzipaMobileFull
+              ? 'flex-1 min-h-0 flex flex-col overflow-hidden p-0 lg:px-8 lg:py-8 lg:overflow-visible'
+              : 'flex-1 px-4 sm:px-8 py-6 sm:py-8'
+          }
+        >
+          <div
+            className={
+              isKuzipaMobileFull
+                ? 'flex-1 min-h-0 flex flex-col w-full lg:max-w-6xl lg:mx-auto lg:space-y-6 overflow-hidden lg:overflow-visible'
+                : 'max-w-6xl mx-auto space-y-6'
+            }
+          >
             {subscriptionBanner && (
               <div
                 role="status"
-                className="flex items-center justify-between gap-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-950"
+                className={`flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs sm:text-sm text-emerald-950 shrink-0 ${
+                  isKuzipaMobileFull ? 'mx-3 mt-2 lg:mx-0 lg:mt-0' : ''
+                }`}
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   <CheckCircle2
                     className="h-4 w-4 text-emerald-600 shrink-0"
                     aria-hidden="true"
                   />
-                  <span>{subscriptionBanner}</span>
+                  <span className="min-w-0 break-words">{subscriptionBanner}</span>
                 </div>
                 {onDismissBanner && (
                   <button
@@ -401,7 +427,9 @@ export function AppShell({
           </div>
         </main>
 
-        <LegalFooterBar onOpenLegal={openLegal} />
+        <div className={isKuzipaMobileFull ? 'hidden lg:block' : ''}>
+          <LegalFooterBar onOpenLegal={openLegal} />
+        </div>
       </div>
     </div>
   );

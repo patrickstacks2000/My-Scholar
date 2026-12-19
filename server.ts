@@ -67,6 +67,7 @@ import campaignsRunDueRouter from './server/routes/campaigns-run-due.ts';
 import directMessagesRouter from './server/routes/direct-messages.ts';
 import socialDmRouter from './server/routes/social-dm.ts';
 import shortCoursesRouter from './server/routes/short-courses.ts';
+import videoHubRouter from './server/routes/video-hub.ts';
 
 const SERVER_FILE_HUB_CACHE_TTL_MS = 5 * 60 * 1000;
 const fileHubSearchServerCache = new Map<
@@ -354,67 +355,7 @@ async function verifyUserOrAdmin(authHeader: string | undefined): Promise<boolea
   const identity = await verifyUserOrAdminIdentity(authHeader);
   return identity.valid;
 }
-app.get('/api/video-hub/discover', async (req: Request, res: Response) => {
-    const query = String(req.query.q ?? '').trim();
-    const apiKey = process.env.YOUTUBE_API_KEY?.trim();
 
-    if (!apiKey) {
-      res.status(500).json({ error: 'Missing YOUTUBE_API_KEY on server.' });
-      return;
-    }
-
-    if (!query) {
-      res.status(200).json({ items: [] });
-      return;
-    }
-
-    try {
-      const ytUrl = new URL('https://www.googleapis.com/youtube/v3/search');
-      ytUrl.searchParams.set('part', 'snippet');
-      ytUrl.searchParams.set('type', 'video');
-      ytUrl.searchParams.set('maxResults', '12');
-      ytUrl.searchParams.set('q', query);
-      ytUrl.searchParams.set('key', apiKey);
-
-      const ytRes = await fetch(ytUrl.toString());
-      const ytData = (await ytRes.json()) as {
-        items?: Array<{
-          id?: { videoId?: string };
-          snippet?: {
-            title?: string;
-            channelTitle?: string;
-            thumbnails?: {
-              medium?: { url?: string };
-              default?: { url?: string };
-            };
-          };
-        }>;
-      };
-
-      if (!ytRes.ok) {
-        res.status(ytRes.status).json({ error: 'YouTube API error', details: ytData });
-        return;
-      }
-
-      const items = (ytData.items ?? []).map((item) => ({
-        id: item.id?.videoId ?? null,
-        title: item.snippet?.title ?? '',
-        channelTitle: item.snippet?.channelTitle ?? '',
-        thumbnail:
-          item.snippet?.thumbnails?.medium?.url ??
-          item.snippet?.thumbnails?.default?.url ??
-          null,
-        url: item.id?.videoId
-          ? `https://www.youtube.com/watch?v=${item.id.videoId}`
-          : null,
-      }));
-
-      res.status(200).json({ items });
-    } catch (err) {
-      logServerError('videoHub.discover', err);
-      res.status(500).json({ error: 'Failed to fetch videos from YouTube.' });
-    }
-  });
 async function verifyLecturerOrAdminIdentity(
   authHeader: string | undefined
 ): Promise<{ valid: boolean; userId?: string; isAdmin?: boolean }> {
@@ -588,6 +529,7 @@ async function startServer() {
   app.use(directMessagesRouter);
   app.use(socialDmRouter);
   app.use(shortCoursesRouter);
+  app.use(videoHubRouter);
   app.get('/api/health', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true });
   });

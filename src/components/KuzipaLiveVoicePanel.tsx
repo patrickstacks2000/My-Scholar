@@ -505,10 +505,10 @@ export function KuzipaLiveVoicePanel({
   return (
     <section
       data-testid="kuzipa-live-voice-panel"
-      className="bg-white border border-slate-200 rounded-xl flex flex-col min-h-[520px] max-h-[68vh]"
+      className="bg-white border-t lg:border border-slate-200 lg:rounded-xl flex-1 min-h-0 flex flex-col overflow-hidden lg:min-h-[520px] lg:max-h-[68vh]"
     >
       {/* Top Control Header */}
-      <div className="p-5 sm:p-6 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 min-w-0">
+      <div className="shrink-0 px-3 py-3 sm:p-6 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 min-w-0">
         <div className="space-y-1.5 min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
             <Radio
@@ -633,7 +633,7 @@ export function KuzipaLiveVoicePanel({
       )}
 
       {/* Transcript Stream */}
-      <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-4">
+      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 py-3 sm:p-6 space-y-3 sm:space-y-4">
         {turns.length === 0 ? (
           <div className="py-10 max-w-lg mx-auto text-center space-y-3">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-[#1E3A5F]">
@@ -667,7 +667,7 @@ export function KuzipaLiveVoicePanel({
               }`}
             >
               <div
-                className={`w-full sm:w-auto max-w-full sm:max-w-2xl min-w-0 rounded-xl px-4 py-3 text-sm leading-normal break-words [overflow-wrap:anywhere] ${
+                className={`max-w-[85%] min-w-0 rounded-xl px-3.5 py-2.5 sm:px-4 sm:py-3 text-sm leading-normal break-words [overflow-wrap:anywhere] ${
                   turn.role === 'user'
                     ? 'bg-[#1E3A5F] text-white'
                     : 'bg-slate-50 border border-slate-200 text-slate-900'
@@ -687,7 +687,7 @@ export function KuzipaLiveVoicePanel({
       {/* Text Fallback / Companion Input while Live */}
       <form
         onSubmit={handleSendTextTurn}
-        className="border-t border-slate-200 p-4 sm:p-5 bg-slate-50/50 rounded-b-xl flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
+        className="shrink-0 border-t border-slate-200 px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:p-5 bg-white sm:bg-slate-50/50 lg:rounded-b-xl flex items-center gap-2 min-w-0"
       >
         <label htmlFor="live-voice-text-input" className="sr-only">
           Send a text message during Live Voice session
@@ -700,18 +700,19 @@ export function KuzipaLiveVoicePanel({
           onChange={(e) => setTextTurnInput(e.target.value)}
           placeholder={
             isSessionLive
-              ? 'Optional: type a formula, course code, or prompt while voice is live…'
-              : 'Start Live Voice above to send live spoken or typed turns…'
+              ? 'Type a formula or prompt…'
+              : 'Start Live Voice above…'
           }
-          className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20 disabled:bg-slate-100 disabled:text-slate-500"
+          className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-[16px] sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20 disabled:bg-slate-100 disabled:text-slate-500"
         />
         <button
           type="submit"
           disabled={!isSessionLive || !textTurnInput.trim()}
-          className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#162C49] transition-colors disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+          aria-label="Send turn"
+          className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] h-10 w-10 sm:w-auto sm:px-4 text-sm font-medium text-white hover:bg-[#162C49] transition-colors disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
         >
-          <Send className="h-4 w-4" aria-hidden="true" />
-          <span>Send Turn</span>
+          <Send className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span className="hidden sm:inline">Send Turn</span>
         </button>
       </form>
     </section>

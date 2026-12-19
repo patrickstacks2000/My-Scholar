@@ -634,17 +634,20 @@ export function toYouTubeWatchUrl(rawUrl: string | null | undefined): string | n
 }
 
 export function getEmbeddableVideoInfo(url: string | null | undefined): {
-  kind: 'youtube' | 'vimeo' | 'gdrive' | 'direct' | 'external';
+  kind: 'youtube' | 'vimeo' | 'gdrive' | 'archive' | 'dailymotion' | 'direct' | 'external';
   embedUrl: string;
 } {
   if (!url) {
     return { kind: 'external', embedUrl: '' };
   }
-  const yt = parseYouTubeUrl(url);
+  const trimmedUrl = url.trim();
+  if (!/^https?:\/\//i.test(trimmedUrl)) {
+    return { kind: 'external', embedUrl: '' };
+  }
+  const yt = parseYouTubeUrl(trimmedUrl);
   if (yt.isYouTube) {
     return { kind: 'youtube', embedUrl: yt.embedUrl };
   }
-  const trimmedUrl = url.trim();
   const vimeoMatch = trimmedUrl.match(/vimeo\.com\/(?:video\/)?(\d+)/);
   if (vimeoMatch) {
     return {
@@ -652,11 +655,25 @@ export function getEmbeddableVideoInfo(url: string | null | undefined): {
       embedUrl: `https://player.vimeo.com/video/${vimeoMatch[1]}`,
     };
   }
+  const dmMatch = trimmedUrl.match(/dailymotion\.com\/(?:embed\/)?video\/([A-Za-z0-9]+)/i);
+  if (dmMatch && dmMatch[1]) {
+    return {
+      kind: 'dailymotion',
+      embedUrl: `https://www.dailymotion.com/embed/video/${encodeURIComponent(dmMatch[1])}`,
+    };
+  }
   const gdriveMatch = trimmedUrl.match(/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)/);
   if (gdriveMatch && gdriveMatch[1]) {
     return {
       kind: 'gdrive',
       embedUrl: `https://drive.google.com/file/d/${gdriveMatch[1]}/preview`,
+    };
+  }
+  const archiveMatch = trimmedUrl.match(/archive\.org\/(?:embed|details)\/([A-Za-z0-9._-]+)/i);
+  if (archiveMatch && archiveMatch[1]) {
+    return {
+      kind: 'archive',
+      embedUrl: `https://archive.org/embed/${encodeURIComponent(archiveMatch[1])}`,
     };
   }
   if (/\.(mp4|webm|ogg|mov|m4v|m3u8)(\?.*)?$/i.test(trimmedUrl)) {

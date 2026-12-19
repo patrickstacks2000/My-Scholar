@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -36,6 +36,11 @@ import {
   type Resource,
 } from '../utils/academic';
 import { filterVideoHubResources } from '../utils/fileHubSearch';
+import {
+  buildAnchoredSubtopicQuery,
+  canonicalizeVideoUrl,
+  getShortSourceBadge,
+} from '../utils/videoDiscovery';
 import { fetchVideoHubTopicSuggestions } from '../utils/videoHubTopics';
 import { UploadResourceModal } from './UploadResourceModal';
 
@@ -52,7 +57,65 @@ interface DiscoveredVideoItem {
   embedUrl?: string;
 }
 
-function discoveredToResource(item: DiscoveredVideoItem): Resource {
+interface VideoHubApiItem {
+  id: string;
+  title?: string;
+  topic?: string | null;
+  course_code?: string | null;
+  category?: string | null;
+  item_type?: 'uploaded_video' | 'external_link' | string | null;
+  external_url?: string | null;
+  video_storage_path?: string | null;
+  duration_seconds?: number | null;
+  is_published?: boolean | null;
+  created_at?: string | null;
+}
+
+function toSafeHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function canonicalVideoKey(item: Resource): string {
+  const rawUrl = (item.external_url || item.media_url || item.video_url || '').trim();
+  if (!rawUrl) return `id:${item.id}`;
+  return canonicalizeVideoUrl(rawUrl) || `id:${item.id}`;
+}
+
+function resolveVideoSourceBadge(video: Resource): string | null {
+  const fromCourse = getShortSourceBadge(video.course_code);
+  if (fromCourse) return fromCourse;
+  const rawUrl = (video.external_url || video.media_url || video.video_url || '').toLowerCase();
+  if (rawUrl.includes('youtube.com') || rawUrl.includes('youtu.be')) return 'YouTube';
+  if (rawUrl.includes('dailymotion.com')) return 'Dailymotion';
+  if (rawUrl.includes('archive.org')) return 'Internet Archive';
+  return null;
+}
+
+function getSourceBadgeClasses(badge: string): string {
+  if (badge === 'YouTube') {
+    return 'bg-red-50 text-red-800 border-red-200';
+  }
+  if (badge === 'Dailymotion') {
+    return 'bg-sky-50 text-sky-900 border-sky-200';
+  }
+  return 'bg-slate-100 text-slate-700 border-slate-200';
+}
+
+function discoveredToResource(item: DiscoveredVideoItem): Resource | null {
+  const safeUrl = toSafeHttpUrl(item.url);
+  if (!safeUrl) return null;
+  const safeEmbed = toSafeHttpUrl(item.embedUrl);
   return {
     id: item.id,
     title: item.title,
@@ -60,9 +123,30 @@ function discoveredToResource(item: DiscoveredVideoItem): Resource {
     category: item.topic || 'video_lesson',
     hub_type: 'video',
     approval_status: 'approved',
-    external_url: item.url,
-    media_url: item.url,
-    video_url: item.embedUrl || item.url,
+    external_url: safeUrl,
+    media_url: safeUrl,
+    video_url: safeEmbed || safeUrl,
+  } as Resource;
+}
+
+function hubApiItemToResource(item: VideoHubApiItem): Resource | null {
+  const rawExternal = toSafeHttpUrl(item.external_url);
+  const rawStorage = toSafeHttpUrl(item.video_storage_path);
+  const playUrl = rawStorage || rawExternal;
+  if (!playUrl && !item.video_storage_path) return null;
+  return {
+    id: `vhub-${item.id}`,
+    title: (item.title ?? '').trim() || 'Study Video',
+    course_code: item.course_code ?? (item.item_type === 'uploaded_video' ? 'Uploaded Video' : 'Video Link'),
+    category: item.category || item.topic || 'video_lesson',
+    hub_type: 'video',
+    approval_status: item.is_published === false ? 'pending' : 'approved',
+    external_url: rawExternal,
+    media_url: playUrl,
+    video_url: playUrl,
+    file_url: rawStorage,
+    duration_seconds: item.duration_seconds ?? null,
+    created_at: item.created_at ?? undefined,
   } as Resource;
 }
 
@@ -93,36 +177,68 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
 
   const [topicSuggestions, setTopicSuggestions] = useState<string[]>([]);
   const [loadingTopics, setLoadingTopics] = useState(false);
+  const [programName, setProgramName] = useState<string | null>(null);
+  const [discoverNote, setDiscoverNote] = useState<string | null>(null);
+  const [lastDiscoveredQuery, setLastDiscoveredQuery] = useState<string>('');
+  const discoverSeqRef = useRef(0);
 
   const canContribute = canContributeToHub(profile);
   const isImmediatePublisher = canUploadResources(profile);
 
-  const loadDiscoveredVideos = async (queryText?: string) => {
-    const q = (queryText ?? search).trim() || profile.institution_name || 'university lecture study';
+  const loadDiscoveredVideos = async (
+    queryText?: string,
+    topicOverride?: string,
+    programOverride?: string | null
+  ) => {
+    const seq = ++discoverSeqRef.current;
+    const activeTopic =
+      topicOverride !== undefined
+        ? topicOverride
+        : categoryFilter !== 'all'
+          ? formatCategoryLabel(categoryFilter)
+          : '';
+    const trimmedSearch = (queryText ?? search).trim();
+    const fallbackAnchor =
+      (programOverride !== undefined ? programOverride : programName)?.trim() ||
+      profile.institution_name ||
+      'university lecture';
+    const q = [trimmedSearch, activeTopic].filter(Boolean).join(' ').trim() || fallbackAnchor;
     setDiscovering(true);
+    setDiscoverNote(null);
+    setLastDiscoveredQuery(q);
     try {
       const res = await fetch(`/api/video-hub/discover?q=${encodeURIComponent(q)}`, {
         cache: 'no-store',
       });
+      if (seq !== discoverSeqRef.current) return;
       if (!res.ok) {
         setDiscoveredVideos([]);
+        setDiscoverNote('Add YOUTUBE_API_KEY for full YouTube lecture coverage.');
         return;
       }
       const data = await res.json();
+      if (seq !== discoverSeqRef.current) return;
       const rows: DiscoveredVideoItem[] = Array.isArray(data) ? data : data?.items ?? [];
+      const note = typeof data?.note === 'string' && data.note.trim() ? data.note.trim() : null;
       const mapped = rows
-        .filter((r) => r?.url)
         .map((r, idx) =>
           discoveredToResource({
             ...r,
             id: r.id || `disc-${idx}-${r.url}`,
           })
-        );
+        )
+        .filter((r): r is Resource => r !== null);
       setDiscoveredVideos(mapped);
+      setDiscoverNote(note);
     } catch {
-      setDiscoveredVideos([]);
+      if (seq === discoverSeqRef.current) {
+        setDiscoveredVideos([]);
+        setDiscoverNote('Add YOUTUBE_API_KEY for full YouTube lecture coverage.');
+      }
     } finally {
-      setDiscovering(false);
+      if (seq === discoverSeqRef.current) {
+        setDiscovering(false);
+      }
     }
   };
 
@@ -147,22 +263,40 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
     setLoading(true);
     setErrorMessage(null);
     try {
-      const [data, catalog, myRows] = await Promise.all([
+      const token = await getSupabaseAccessToken().catch(() => null);
+      const [data, catalog, myRows, hubApiRes] = await Promise.all([
         fetchHubResources('video'),
         fetchInstitutionsAndPrograms().catch(() => ({ institutions: [], programs: [] })),
         profile.role === 'student'
           ? fetchMyContributedResources(profile.id, 'video').catch(() => [])
           : Promise.resolve([]),
+        fetch('/api/video-hub', {
+          cache: 'no-store',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        })
+          .then(async (res) => {
+            if (!res.ok) return [] as VideoHubApiItem[];
+            const payload = await res.json();
+            return (Array.isArray(payload) ? payload : payload?.items ?? []) as VideoHubApiItem[];
+          })
+          .catch(() => [] as VideoHubApiItem[]),
       ]);
+      const hubMapped = hubApiRes
+        .map((row) => hubApiItemToResource(row))
+        .filter((r): r is Resource => r !== null);
       const mergedVideos =
         profile.role === 'student'
           ? [
               ...myRows.filter((r) => r.approval_status === 'pending'),
               ...data.filter((d) => !myRows.some((m) => m.id === d.id)),
+              ...hubMapped,
             ]
-          : data;
+          : [...data, ...hubMapped];
+      const resolvedProgramName =
+        catalog.programs.find((p) => p.id === profile.program_id)?.name?.trim() || null;
       setVideos(mergedVideos);
       setInstitutions(catalog.institutions);
+      setProgramName(resolvedProgramName);
       setMyContributions(myRows);
     } catch (err) {
       setErrorMessage(
@@ -193,15 +327,13 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
     [videos]
   );
 
-  // Merge database videos first, then live discovered results (deduped by URL)
+  // Merge database videos first, then live discovered results (deduped by canonical URL)
   const combinedFeedVideos = useMemo(() => {
     const seenUrls = new Set<string>();
     const merged: Resource[] = [];
 
     const pushUnique = (item: Resource) => {
-      const key = (item.external_url || item.media_url || item.video_url || item.id)
-        .trim()
-        .toLowerCase();
+      const key = canonicalVideoKey(item);
       if (!key || seenUrls.has(key)) return;
       seenUrls.add(key);
       merged.push(item);
@@ -228,7 +360,12 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
     const seenCourses = new Set<string>();
     combinedFeedVideos.forEach((v) => {
       const code = (v.course_code ?? '').trim();
-      if (code && !seenValues.has(code.toLowerCase()) && !seenCourses.has(code.toLowerCase())) {
+      if (
+        code &&
+        !getShortSourceBadge(code) &&
+        !seenValues.has(code.toLowerCase()) &&
+        !seenCourses.has(code.toLowerCase())
+      ) {
         seenCourses.add(code.toLowerCase());
         items.push({ value: code, label: `${code} (Course / Topic)` });
       }
@@ -238,7 +375,7 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
   }, [combinedFeedVideos]);
 
   const filteredVideos = useMemo(() => {
-    const filtered = filterVideoHubResources(combinedFeedVideos, institutions, {
+    const dbFiltered = filterVideoHubResources(visibleScopeVideos, institutions, {
       search,
       originScope: 'all',
       institutionTag: 'All',
@@ -246,18 +383,21 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
       academicYear: 'all',
     });
 
-    if (filtered.length > 0 || !search.trim()) {
-      return filtered;
-    }
+    const dbKeys = new Set(dbFiltered.map((item) => canonicalVideoKey(item)));
+    const matchingDiscovered = discoveredVideos.filter((item) => {
+      const key = canonicalVideoKey(item);
+      if (dbKeys.has(key)) return false;
+      if (categoryFilter === 'all') return true;
+      const cat = categoryFilter.toLowerCase().trim();
+      return (
+        (item.category ?? '').toLowerCase().includes(cat) ||
+        (item.title ?? '').toLowerCase().includes(formatCategoryLabel(categoryFilter).toLowerCase()) ||
+        (item.category ?? '').toLowerCase() === lastDiscoveredQuery.toLowerCase()
+      );
+    });
 
-    const q = search.trim().toLowerCase();
-    return combinedFeedVideos.filter(
-      (v) =>
-        v.title.toLowerCase().includes(q) ||
-        (v.course_code ?? '').toLowerCase().includes(q) ||
-        (v.category ?? '').toLowerCase().includes(q)
-    );
-  }, [combinedFeedVideos, institutions, search, categoryFilter]);
+    return [...dbFiltered, ...matchingDiscovered];
+  }, [visibleScopeVideos, discoveredVideos, institutions, search, categoryFilter, lastDiscoveredQuery]);
 
   const handleOpenVideo = (video: Resource) => {
     setReportNotice(null);
@@ -269,7 +409,7 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
   const resetFilters = () => {
     setSearch('');
     setCategoryFilter('all');
-    loadDiscoveredVideos('');
+    loadDiscoveredVideos('', '');
   };
 
   const hasActiveFilters = Boolean(search.trim() || categoryFilter !== 'all');
@@ -300,11 +440,12 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
   );
   const activeEntry = activeVideoEntries[activeEntryIndex] ?? activeVideoEntries[0] ?? null;
   const embedInfo = activeEntry ? getEmbeddableVideoInfo(activeEntry.playUrl) : null;
-  const activeWatchUrl =
+  const activeWatchUrl = toSafeHttpUrl(
     activeEntry?.externalUrl ??
-    (activeVideo
-      ? getVideoExternalUrl(activeVideo.media_url, activeVideo.external_url, activeVideo.video_url)
-      : null);
+      (activeVideo
+        ? getVideoExternalUrl(activeVideo.media_url, activeVideo.external_url, activeVideo.video_url)
+        : null)
+  );
 
   return (
     <div className="space-y-6">
@@ -425,7 +566,14 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
             <select
               aria-label="Filter videos by topic"
               value={categoryFilter}
-              onChange={(e) => setCategoryFilter(e.target.value)}
+              onChange={(e) => {
+                const nextCategory = e.target.value;
+                setCategoryFilter(nextCategory);
+                loadDiscoveredVideos(
+                  search,
+                  nextCategory === 'all' ? '' : formatCategoryLabel(nextCategory)
+                );
+              }}
               className="w-full md:w-56 rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-800 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
             >
               <option value="all">All Topics</option>
@@ -460,7 +608,14 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
             </span>
             <div className="flex flex-wrap items-center gap-1.5">
               {topicSuggestions.map((topic) => {
-                const isActive = search.toLowerCase() === topic.toLowerCase();
+                const anchoredQuery = buildAnchoredSubtopicQuery({
+                  currentSearch: search,
+                  programName,
+                  subtopic: topic,
+                });
+                const isActive =
+                  search.toLowerCase() === topic.toLowerCase() ||
+                  search.toLowerCase() === anchoredQuery.toLowerCase();
                 return (
                   <button
                     key={topic}
@@ -468,10 +623,10 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
                     onClick={() => {
                       if (isActive) {
                         setSearch('');
-                        loadDiscoveredVideos('');
+                        loadDiscoveredVideos('', undefined, programName);
                       } else {
-                        setSearch(topic);
-                        loadDiscoveredVideos(topic);
+                        setSearch(anchoredQuery);
+                        loadDiscoveredVideos(anchoredQuery, undefined, programName);
                       }
                     }}
                     className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
@@ -562,6 +717,16 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
         </div>
       )}
 
+      {discoverNote && filteredVideos.length > 0 && (
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+          <span>{discoverNote}</span>
+        </div>
+      )}
+
       {/* Feed List */}
       <section aria-label="Video Hub list" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         {loading && combinedFeedVideos.length === 0 ? (
@@ -581,12 +746,15 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
             <PlaySquare className="h-8 w-8 text-slate-300 mx-auto mb-3" aria-hidden="true" />
             <p className="text-sm font-medium text-slate-900">
               {combinedFeedVideos.length === 0
-                ? 'No videos found yet'
+                ? 'No relevant academic videos found'
                 : 'No matching study items'}
             </p>
             <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
               {combinedFeedVideos.length === 0
-                ? 'Try searching for a topic above or add a real study video link.'
+                ? discoverNote ||
+                  (lastDiscoveredQuery
+                    ? `No verified lecture or tutorial videos matched "${lastDiscoveredQuery}". Try a broader subject term or add a study video link.`
+                    : 'Try searching for a subject or course above, or add a real study video link.')
                 : 'Try clearing your search or topic filter.'}
             </p>
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
@@ -617,17 +785,21 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
           <div className="divide-y divide-slate-100">
             {filteredVideos.map((video) => {
               const entries = normalizeResourceVideos(video);
-              const primaryUrl =
+              const primaryUrl = toSafeHttpUrl(
                 entries[0]?.externalUrl ??
-                getVideoExternalUrl(video.media_url, video.external_url, video.video_url);
+                  getVideoExternalUrl(video.media_url, video.external_url, video.video_url)
+              );
               const primaryEmbed = entries[0] ? getEmbeddableVideoInfo(entries[0].playUrl) : null;
               const canPlayInApp =
                 Boolean(entries[0]) &&
                 primaryEmbed !== null &&
                 primaryEmbed.kind !== 'external';
 
+              const sourceBadge = resolveVideoSourceBadge(video);
               const metaParts: string[] = [];
-              if (video.course_code?.trim()) metaParts.push(video.course_code.trim());
+              if (video.course_code?.trim() && !getShortSourceBadge(video.course_code)) {
+                metaParts.push(video.course_code.trim());
+              }
               if (video.category && video.category !== 'video_lesson') {
                 metaParts.push(formatCategoryLabel(video.category));
               }
@@ -646,6 +818,15 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
                         <h2 className="text-sm sm:text-base font-medium text-slate-900 leading-snug break-words">
                           {video.title}
                         </h2>
+                        {sourceBadge && (
+                          <span
+                            className={`inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-medium shrink-0 ${getSourceBadgeClasses(
+                              sourceBadge
+                            )}`}
+                          >
+                            {sourceBadge}
+                          </span>
+                        )}
                         {video.approval_status && video.approval_status !== 'approved' && (
                           <span className="inline-flex items-center rounded px-2 py-0.5 text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
                             Pending Approval (+2 Days Reward)
@@ -659,7 +840,7 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
                               {idx > 0 && <span aria-hidden="true">·</span>}
                               <span
                                 className={
-                                  idx === 0 && video.course_code?.trim()
+                                  idx === 0 && video.course_code?.trim() && !getShortSourceBadge(video.course_code)
                                     ? 'font-mono font-medium text-slate-700'
                                     : ''
                                 }
@@ -756,18 +937,22 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
             <div className="aspect-video bg-slate-950 shrink-0">
               {!embedFailed &&
               embedInfo &&
+              embedInfo.embedUrl &&
               (embedInfo.kind === 'youtube' ||
                 embedInfo.kind === 'vimeo' ||
-                embedInfo.kind === 'gdrive') ? (
+                embedInfo.kind === 'dailymotion' ||
+                embedInfo.kind === 'gdrive' ||
+                embedInfo.kind === 'archive') ? (
                 <iframe
                   title={activeEntry?.label || activeVideo.title}
                   src={embedInfo.embedUrl}
                   allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                   allowFullScreen
+                  referrerPolicy="strict-origin-when-cross-origin"
                   onError={() => setEmbedFailed(true)}
                   className="h-full w-full border-0"
                 />
-              ) : !embedFailed && embedInfo && embedInfo.kind === 'direct' ? (
+              ) : !embedFailed && embedInfo && embedInfo.kind === 'direct' && embedInfo.embedUrl ? (
                 <video
                   src={embedInfo.embedUrl}
                   controls
@@ -828,6 +1013,15 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
                   </span>
                 </button>
               </div>
+              {activeWatchUrl && !embedFailed && embedInfo && embedInfo.kind !== 'direct' && (
+                <button
+                  type="button"
+                  onClick={() => setEmbedFailed(true)}
+                  className="text-xs font-medium text-slate-600 hover:text-[#1E3A5F] underline underline-offset-2 whitespace-nowrap"
+                >
+                  Video not playing? Open externally
+                </button>
+              )}
             </div>
 
             {reportNotice && (

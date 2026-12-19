@@ -159,7 +159,9 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [threads, setThreads] = useState<KuzipaThread[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string>('');
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
 
   useEffect(() => {
     const loaded = getStoredThreads(profile.id);
@@ -216,6 +218,9 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
     setActiveThreadId(newT.id);
     setMessages([]);
     setChatError(null);
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      setSidebarOpen(false);
+    }
   };
 
   const handleDeleteThread = (e: React.MouseEvent, threadId: string) => {
@@ -254,9 +259,17 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const sendingRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
+  }, [input]);
 
   const { isCoolingDown, cooldownSeconds, startCooldown } = useAiCooldown(3000);
   const subState = computeSubscriptionState(profile);
@@ -657,33 +670,33 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
         ];
 
   return (
-    <div className="space-y-5 min-w-0">
+    <div className="flex flex-col h-full min-h-0 min-w-0 overflow-hidden bg-white lg:bg-transparent lg:h-auto lg:overflow-visible lg:space-y-5">
       {/* Header & Mode Switcher */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4 min-w-0">
-        <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4 min-w-0">
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
-              <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900 leading-tight">
+      <section className="shrink-0 bg-white border-b lg:border border-slate-200 lg:rounded-xl px-3 py-2.5 sm:p-5 lg:p-6 space-y-2.5 lg:space-y-4 min-w-0">
+        <div className="flex items-center justify-between gap-2 lg:flex-row lg:items-start min-w-0">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex items-baseline gap-2 min-w-0">
+              <h1 className="font-display text-lg sm:text-2xl font-semibold tracking-tight text-slate-900 leading-tight truncate min-w-0">
                 Kuzipa
               </h1>
-              <span className="text-xs font-medium text-slate-500 leading-normal">
+              <span className="hidden sm:inline text-xs font-medium text-slate-500 leading-normal truncate min-w-0">
                 General AI &amp; Study Assistant
               </span>
             </div>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 leading-normal">
+            <div className="flex items-center gap-x-1.5 text-[11px] sm:text-xs text-slate-600 leading-normal min-w-0 overflow-hidden">
               <span
-                className={
+                className={`truncate min-w-0 ${
                   subState.isAccessExpired
                     ? 'font-medium text-red-700'
                     : subState.isTrialActive
                     ? 'font-medium text-amber-800'
                     : 'font-medium text-slate-800'
-                }
+                }`}
               >
                 {subState.topBarBadgeLabel}
               </span>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums">
+              <span className="hidden sm:inline" aria-hidden="true">·</span>
+              <span className="hidden sm:inline tabular-nums truncate min-w-0">
                 {loadingResources
                   ? 'Syncing optional study notes…'
                   : resources.length > 0
@@ -692,8 +705,8 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
               </span>
               {lastProviderLabel && (
                 <>
-                  <span aria-hidden="true">·</span>
-                  <span className="text-slate-500 truncate max-w-full">
+                  <span className="hidden md:inline" aria-hidden="true">·</span>
+                  <span className="hidden md:inline text-slate-500 truncate max-w-full">
                     Last reply: {lastProviderLabel}
                   </span>
                 </>
@@ -701,43 +714,45 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar shrink-0">
             {activeTab !== 'live_voice' && (
               <>
                 <button
                   type="button"
                   aria-pressed={useGoogleSearch}
+                  aria-label="Toggle web search"
                   onClick={() => setUseGoogleSearch((prev) => !prev)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg border h-10 w-10 sm:w-auto sm:h-9 sm:px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     useGoogleSearch
                       ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
                       : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
-                  <Globe className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Web Search</span>
+                  <Globe className="h-4 w-4 sm:h-3.5 sm:w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline">Web Search</span>
                 </button>
 
                 <button
                   type="button"
                   aria-pressed={autoSpeakReplies}
+                  aria-label="Toggle auto-speak replies"
                   onClick={() => {
                     const next = !autoSpeakReplies;
                     setAutoSpeakReplies(next);
                     if (!next) stopSpeaking();
                   }}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg border h-10 w-10 sm:w-auto sm:h-9 sm:px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     autoSpeakReplies
                       ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
                       : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   {autoSpeakReplies ? (
-                    <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <Volume2 className="h-4 w-4 sm:h-3.5 sm:w-3.5 shrink-0" aria-hidden="true" />
                   ) : (
-                    <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                    <VolumeX className="h-4 w-4 sm:h-3.5 sm:w-3.5 shrink-0" aria-hidden="true" />
                   )}
-                  <span>Auto-Speak</span>
+                  <span className="hidden sm:inline">Auto-Speak</span>
                 </button>
               </>
             )}
@@ -747,13 +762,13 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
               onClick={loadResources}
               disabled={loadingResources}
               aria-label="Refresh optional study notes"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white h-10 w-10 sm:w-auto sm:h-9 sm:px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <RefreshCw
-                className={`h-3.5 w-3.5 ${loadingResources ? 'animate-spin' : ''}`}
+                className={`h-4 w-4 sm:h-3.5 sm:w-3.5 shrink-0 ${loadingResources ? 'animate-spin' : ''}`}
                 aria-hidden="true"
               />
-              <span>Sync Notes</span>
+              <span className="hidden sm:inline">Sync Notes</span>
             </button>
           </div>
         </div>
@@ -761,65 +776,64 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
         <div
           role="tablist"
           aria-label="Kuzipa study mode"
-          className="grid grid-cols-1 md:grid-cols-3 gap-1.5 p-1.5 bg-slate-100 rounded-lg w-full"
+          className="flex gap-1.5 overflow-x-auto no-scrollbar p-1 bg-slate-100 rounded-lg w-full md:grid md:grid-cols-3 md:overflow-visible"
         >
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'study_router'}
             onClick={() => handleModeSwitch('study_router')}
-            className={`min-w-0 px-3 py-2 text-xs sm:text-sm font-medium rounded-md transition-colors leading-snug text-center break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] ${
+            className={`whitespace-nowrap shrink-0 md:whitespace-normal md:min-w-0 px-3 py-2 text-xs sm:text-sm font-medium rounded-md transition-colors leading-snug text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] ${
               activeTab === 'study_router'
                 ? 'bg-white text-slate-900 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Ask Kuzipa &amp; Study Chat
+            Ask Kuzipa
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'assignment_assistant'}
             onClick={() => handleModeSwitch('assignment_assistant')}
-            className={`min-w-0 px-3 py-2 text-xs sm:text-sm font-medium rounded-md transition-colors leading-snug text-center break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] ${
+            className={`whitespace-nowrap shrink-0 md:whitespace-normal md:min-w-0 px-3 py-2 text-xs sm:text-sm font-medium rounded-md transition-colors leading-snug text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] ${
               activeTab === 'assignment_assistant'
                 ? 'bg-white text-slate-900 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Assignment Assistant (Guidance Only)
+            Assignment Guide
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'live_voice'}
             onClick={() => handleModeSwitch('live_voice')}
-            className={`min-w-0 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-medium rounded-md transition-colors leading-snug text-center break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] ${
+            className={`whitespace-nowrap shrink-0 md:whitespace-normal md:min-w-0 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-medium rounded-md transition-colors leading-snug text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] ${
               activeTab === 'live_voice'
                 ? 'bg-white text-slate-900 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             <Radio className="h-3.5 w-3.5 shrink-0 text-[#1E3A5F]" aria-hidden="true" />
-            <span>Live Voice (Real-Time)</span>
+            <span>Live Voice</span>
           </button>
         </div>
 
         {activeTab === 'assignment_assistant' && (
           <div
             role="note"
-            className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950"
+            className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs sm:text-sm text-amber-950 min-w-0"
           >
             <ShieldAlert
               className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
               aria-hidden="true"
             />
-            <span>
+            <span className="min-w-0 break-words">
               <strong className="font-semibold">
-                Academic Guidance Only — Not for Direct Submission.
+                Guidance Only — Not for Direct Submission.
               </strong>{' '}
-              Kuzipa helps you understand concepts, structure your work, and practice similar
-              problems.
+              Understand concepts and practice similar problems.
             </span>
           </div>
         )}
@@ -827,13 +841,13 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
         {voiceNotice && (
           <div
             role="status"
-            className="flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950"
+            className="flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950 min-w-0"
           >
-            <span>{voiceNotice}</span>
+            <span className="min-w-0 break-words">{voiceNotice}</span>
             <button
               type="button"
               onClick={() => setVoiceNotice(null)}
-              className="p-1 text-amber-800 hover:bg-amber-100 rounded"
+              className="p-1 text-amber-800 hover:bg-amber-100 rounded shrink-0"
               aria-label="Dismiss voice notice"
             >
               <X className="h-3.5 w-3.5" />
@@ -844,7 +858,7 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
         {aiConfigured === false && (
           <div
             role="alert"
-            className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950 leading-normal"
+            className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs sm:text-sm text-amber-950 leading-normal min-w-0"
           >
             <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
             <span className="min-w-0 break-words">
@@ -856,11 +870,11 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
         {resourceError && (
           <div
             role="status"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-700"
+            className="hidden sm:flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-700 min-w-0"
           >
             <div className="flex items-center gap-2 min-w-0">
               <AlertCircle className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
-              <span className="break-words">
+              <span className="break-words min-w-0">
                 Optional study-note sync skipped ({resourceError}). General AI chat still works normally.
               </span>
             </div>
@@ -883,15 +897,17 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
           aiConfigured={liveVoiceConfigured ?? aiConfigured}
         />
       ) : (
-      <div className="bg-white border border-slate-200 rounded-xl flex flex-col md:flex-row min-h-[540px] max-h-[70vh] min-w-0 overflow-hidden shadow-xs">
-        {/* Collapsible Recent Chats Sidebar */}
+      <div className="flex-1 min-h-0 bg-white lg:border lg:border-slate-200 lg:rounded-xl flex flex-col md:flex-row lg:min-h-[540px] lg:max-h-[70vh] min-w-0 overflow-hidden lg:shadow-xs">
+        {/* Collapsible Recent Chats Sidebar (Desktop Rail / Mobile Inline Drawer) */}
         <aside
           aria-label="Recent chats"
-          className={`border-r border-slate-200 bg-slate-50/70 flex flex-col transition-all duration-200 shrink-0 ${
-            sidebarOpen ? 'w-full md:w-72' : 'w-0 md:w-14 overflow-hidden'
+          className={`border-b md:border-b-0 md:border-r border-slate-200 bg-slate-50/70 flex flex-col transition-all duration-200 shrink-0 min-w-0 ${
+            sidebarOpen
+              ? 'max-h-[40%] md:max-h-none w-full md:w-72'
+              : 'hidden md:flex md:w-14 overflow-hidden'
           }`}
         >
-          <div className="p-3.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-white">
+          <div className="shrink-0 px-3 py-2.5 md:p-3.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-white min-w-0">
             {sidebarOpen ? (
               <>
                 <div className="flex items-center gap-2 min-w-0">
@@ -940,8 +956,11 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
                     onClick={() => {
                       setActiveThreadId(t.id);
                       setChatError(null);
+                      if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                        setSidebarOpen(false);
+                      }
                     }}
-                    className={`group relative flex items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-xs font-medium cursor-pointer transition-colors ${
+                    className={`group relative flex items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-xs font-medium cursor-pointer transition-colors min-w-0 ${
                       isActive
                         ? 'bg-[#1E3A5F] text-white shadow-xs'
                         : 'text-slate-700 hover:bg-slate-200/60'
@@ -949,13 +968,13 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
                   >
                     <div className="flex items-center gap-2 min-w-0 flex-1">
                       <MessageSquare className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-white' : 'text-slate-500'}`} />
-                      <span className="truncate">{t.title}</span>
+                      <span className="truncate min-w-0">{t.title}</span>
                     </div>
                     <button
                       type="button"
                       onClick={(e) => handleDeleteThread(e, t.id)}
                       title="Delete chat"
-                      className={`p-1 rounded opacity-0 group-hover:opacity-100 transition-opacity ${
+                      className={`p-1.5 rounded opacity-80 md:opacity-0 md:group-hover:opacity-100 transition-opacity shrink-0 ${
                         isActive ? 'text-white hover:bg-white/20' : 'text-slate-400 hover:text-red-600 hover:bg-slate-200'
                       }`}
                     >
@@ -969,56 +988,56 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
         </aside>
 
         {/* Main Chat Area */}
-        <div className="flex-1 flex flex-col min-w-0 bg-white">
+        <div className="flex-1 min-h-0 flex flex-col min-w-0 bg-white overflow-hidden">
           {!sidebarOpen && (
-            <div className="px-4 py-2 border-b border-slate-200 bg-slate-50/50 flex items-center gap-2">
+            <div className="shrink-0 px-3 py-2 border-b border-slate-200 bg-slate-50/60 flex items-center justify-between gap-2 min-w-0">
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 min-w-0 truncate"
               >
-                <PanelLeftOpen className="h-4 w-4 text-[#1E3A5F]" />
-                <span>Open Recent Chats ({threads.length})</span>
+                <PanelLeftOpen className="h-4 w-4 text-[#1E3A5F] shrink-0" />
+                <span className="truncate">Chats ({threads.length})</span>
               </button>
-              <span aria-hidden="true">·</span>
               <button
                 type="button"
                 onClick={handleNewChat}
-                className="text-xs font-medium text-[#1E3A5F] hover:underline"
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#1E3A5F] hover:underline whitespace-nowrap shrink-0"
               >
-                + New Chat
+                <Plus className="h-3.5 w-3.5 shrink-0" />
+                <span>New Chat</span>
               </button>
             </div>
           )}
 
         {/* Message Feed */}
-        <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5 min-w-0">
+        <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 py-3 sm:p-6 space-y-3 sm:space-y-5 min-w-0">
           {messages.length === 0 ? (
-            <div className="py-6 sm:py-8 max-w-2xl mx-auto text-center space-y-5">
-              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-[#1E3A5F]">
+            <div className="py-4 sm:py-8 max-w-2xl mx-auto text-center space-y-4 min-w-0">
+              <div className="mx-auto flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-[#1E3A5F]">
                 <Sparkles className="h-5 w-5" aria-hidden="true" />
               </div>
-              <div className="space-y-2">
-                <h2 className="font-display text-lg font-semibold text-slate-900 leading-snug">
+              <div className="space-y-1.5 min-w-0">
+                <h2 className="font-display text-base sm:text-lg font-semibold text-slate-900 leading-snug break-words">
                   {mode === 'study_router'
-                    ? 'Ask Kuzipa anything — general questions, concepts, or past papers'
-                    : 'Get structured guidance on your assignment or problem set'}
+                    ? 'Ask Kuzipa anything — concepts, math, or past papers'
+                    : 'Get structured guidance on your assignment'}
                 </h2>
-                <p className="text-sm text-slate-600 leading-normal">
+                <p className="text-xs sm:text-sm text-slate-600 leading-normal break-words">
                   {mode === 'study_router'
-                    ? 'Ask everyday questions, coding or math problems, or exam topics. When matching university notes or past papers exist, Kuzipa weaves them in automatically.'
-                    : 'Type or dictate your assignment prompt or attach a PDF, text note, or photo/diagram below for a step-by-step concept breakdown.'}
+                    ? 'Ask everyday questions, coding or math problems, or exam topics.'
+                    : 'Type your prompt or attach a PDF, text note, or photo below.'}
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-left pt-1">
+              <div className="flex gap-2 overflow-x-auto no-scrollbar pb-1 sm:grid sm:grid-cols-3 sm:gap-3 sm:overflow-visible text-left pt-1">
                 {starterPrompts.map((prompt) => (
                   <button
                     key={prompt}
                     type="button"
                     disabled={sending || isCoolingDown}
                     onClick={() => handleSend(prompt)}
-                    className="min-w-0 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 text-xs leading-normal text-slate-700 hover:bg-white hover:border-[#1E3A5F] hover:text-slate-900 transition-colors text-left break-words disabled:opacity-60 disabled:cursor-not-allowed"
+                    className="whitespace-nowrap shrink-0 sm:whitespace-normal sm:min-w-0 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2.5 sm:p-3.5 text-xs leading-normal text-slate-700 hover:bg-white hover:border-[#1E3A5F] hover:text-slate-900 transition-colors text-left sm:break-words disabled:opacity-60 disabled:cursor-not-allowed"
                   >
                     {prompt}
                   </button>
@@ -1036,7 +1055,7 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
                   }`}
                 >
                   <div
-                    className={`w-full sm:w-auto max-w-full sm:max-w-3xl min-w-0 rounded-xl px-4 py-3.5 text-sm leading-normal break-words [overflow-wrap:anywhere] ${
+                    className={`max-w-[85%] min-w-0 rounded-xl px-3.5 py-2.5 sm:px-4 sm:py-3.5 text-sm leading-normal break-words [overflow-wrap:anywhere] ${
                       msg.role === 'user'
                         ? 'bg-[#1E3A5F] text-white'
                         : 'bg-slate-50 border border-slate-200 text-slate-900'
@@ -1255,21 +1274,21 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
         </div>
 
         {/* Composer */}
-        <div className="border-t border-slate-200 p-4 sm:p-5 bg-slate-50/50 rounded-b-xl space-y-3">
+        <div className="shrink-0 border-t border-slate-200 bg-white px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:p-5 sm:bg-slate-50/50 sm:rounded-b-xl space-y-1.5 min-w-0">
           {mode === 'assignment_assistant' && pendingAttachment && (
-            <div className="flex flex-col gap-1.5">
-              <div className="inline-flex items-center gap-3 self-start rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 max-w-full">
+            <div className="flex flex-col gap-1 min-w-0">
+              <div className="inline-flex items-center gap-2.5 self-start rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 max-w-full min-w-0">
                 {pendingAttachment.previewUrl ? (
                   <img
                     src={pendingAttachment.previewUrl}
                     alt={pendingAttachment.name}
-                    className="h-9 w-9 rounded object-cover shrink-0 bg-slate-100"
+                    className="h-8 w-8 rounded object-cover shrink-0 bg-slate-100"
                   />
                 ) : (
                   <FileText className="h-4 w-4 shrink-0 text-[#1E3A5F]" aria-hidden="true" />
                 )}
-                <div className="min-w-0">
-                  <p className="font-medium truncate max-w-[220px] sm:max-w-xs">
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium truncate max-w-[180px] sm:max-w-xs">
                     {pendingAttachment.name}
                   </p>
                   <p className="text-[11px] font-mono text-slate-500 tabular-nums">
@@ -1283,25 +1302,25 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
                     setPendingAttachment(null);
                     setAttachmentNote(null);
                   }}
-                  className="p-1 rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                  className="h-8 w-8 inline-flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900 shrink-0"
                 >
                   <X className="h-4 w-4" />
                 </button>
               </div>
               {attachmentNote && (
-                <p className="text-xs text-slate-600">{attachmentNote}</p>
+                <p className="text-[11px] text-slate-600 break-words">{attachmentNote}</p>
               )}
             </div>
           )}
 
           {processingAttachment && (
             <div className="inline-flex items-center gap-2 text-xs text-[#1E3A5F]">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
               <span>Reading uploaded assignment file…</span>
             </div>
           )}
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2.5">
+          <div className="flex items-end gap-2 min-w-0">
             {mode === 'assignment_assistant' && (
               <>
                 <input
@@ -1317,10 +1336,10 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
                   disabled={processingAttachment || sending}
                   onClick={() => fileInputRef.current?.click()}
                   aria-label="Attach assignment file or photo"
-                  className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white h-10 w-10 sm:w-auto sm:px-3 text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
                 >
-                  <Paperclip className="h-4 w-4" aria-hidden="true" />
-                  <span>Attach File</span>
+                  <Paperclip className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline">Attach</span>
                 </button>
               </>
             )}
@@ -1329,12 +1348,13 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
               type="button"
               onClick={handleToggleMicrophone}
               disabled={sending}
+              aria-label={isListening ? 'Stop listening' : 'Speak to Kuzipa'}
               title={
                 speechRecognitionSupported
                   ? 'Speak your question to Kuzipa'
                   : 'Browser voice input unsupported — click for details'
               }
-              className={`inline-flex items-center justify-center gap-2 rounded-lg border px-3.5 py-2.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] ${
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg border h-10 w-10 sm:w-auto sm:px-3 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] ${
                 isListening
                   ? 'border-red-500 bg-red-50 text-red-700'
                   : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900'
@@ -1342,38 +1362,40 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
             >
               {isListening ? (
                 <>
-                  <MicOff className="h-4 w-4 animate-pulse" aria-hidden="true" />
-                  <span>Stop Listening</span>
+                  <MicOff className="h-4 w-4 animate-pulse shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline">Stop</span>
                 </>
               ) : (
                 <>
-                  <Mic className="h-4 w-4" aria-hidden="true" />
-                  <span>Speak to Kuzipa</span>
+                  <Mic className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline">Speak</span>
                 </>
               )}
             </button>
 
-            <div className="flex-1">
+            <div className="flex-1 min-w-0">
               <label htmlFor="kuzipa-prompt-input" className="sr-only">
                 Ask Kuzipa a study question
               </label>
               <textarea
+                ref={textareaRef}
                 id="kuzipa-prompt-input"
-                rows={2}
+                rows={1}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder={
                   mode === 'study_router'
-                    ? 'Ask Kuzipa anything — general topics, concepts, math, coding, or past papers…'
-                    : 'Paste or dictate your assignment question or describe what you attached…'
+                    ? 'Ask Kuzipa anything…'
+                    : 'Paste your assignment prompt…'
                 }
-                className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20 resize-none"
+                className="block w-full min-h-[40px] max-h-28 overflow-y-auto rounded-lg border border-slate-300 bg-white px-3 py-2 text-[16px] sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20 resize-none leading-snug"
               />
             </div>
 
             <button
               type="button"
+              aria-label={sending ? 'Sending message' : isCoolingDown ? `Wait ${cooldownSeconds} seconds` : 'Send message'}
               disabled={
                 sending ||
                 isCoolingDown ||
@@ -1381,17 +1403,19 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
                 (!input.trim() && !(mode === 'assignment_assistant' && pendingAttachment))
               }
               onClick={() => handleSend()}
-              className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#162C49] transition-colors disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] focus-visible:ring-offset-2"
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] h-10 w-10 sm:w-auto sm:px-4 text-sm font-medium text-white hover:bg-[#162C49] transition-colors disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] focus-visible:ring-offset-1"
             >
               {sending ? (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                <Loader2 className="h-4 w-4 animate-spin shrink-0" aria-hidden="true" />
               ) : (
-                <Send className="h-4 w-4" aria-hidden="true" />
+                <Send className="h-4 w-4 shrink-0" aria-hidden="true" />
               )}
-              <span>{sending ? 'Sending…' : isCoolingDown ? `Wait ${cooldownSeconds}s` : 'Ask Kuzipa'}</span>
+              <span className="hidden sm:inline">
+                {sending ? 'Sending…' : isCoolingDown ? `Wait ${cooldownSeconds}s` : 'Send'}
+              </span>
             </button>
           </div>
-          <p className="mt-2.5 text-[11px] text-slate-500 leading-snug">
+          <p className="text-[10px] sm:text-[11px] text-slate-500 leading-snug truncate sm:whitespace-normal">
             {KUZIPA_AI_MICRO_NOTICE}
           </p>
         </div>
