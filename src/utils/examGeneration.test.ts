@@ -142,10 +142,16 @@ test('generatePracticeExamFast produces mixed MCQ and short-answer mock exam', a
   });
 
   assert.equal(result.provider, 'groq');
-  assert.equal(result.questions.length, 3);
+  assert.equal(result.questions.length, 11);
   assert.equal(result.questions[0].type, 'mcq');
-  assert.equal(result.questions[1].type, 'short_answer');
-  assert.equal(result.durationMins, 45);
+  assert.equal(result.questions.filter((q) => q.type === 'short_answer').length, 3);
+  assert.equal(result.mcqCount, 8);
+  assert.equal(result.shortAnswerCount, 3);
+  assert.equal(result.totalMarks, 23);
+  assert.equal(result.questionCount, 11);
+  assert.equal(result.durationMins, 30);
+  assert.equal(result.difficulty, 'medium');
+  assert.equal(result.passPercentage, 50);
 });
 
 test('markShortAnswersFast clamps marks and strips raw markdown symbols', async () => {
@@ -195,3 +201,110 @@ test('markShortAnswersFast clamps marks and strips raw markdown symbols', async 
   assert.equal(results[0].whatWasRight.includes('###'), false);
   assert.equal(results[0].missedMarksExplanation.includes('#####'), false);
 });
+
+test('generatePracticeExamFast filters blank options before clamping correct_index and strips school names', async () => {
+  const mockFetch: typeof fetch = async () => {
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                title: 'UniLagos CS101: Data Structures Exam',
+                duration_mins: 120,
+                questions: [
+                  {
+                    type: 'mcq',
+                    prompt: 'At UniLagos, which structure uses LIFO?',
+                    options: ['', '   ', 'Stack', 'Queue'],
+                    correct_index: 5, // Out of bounds after filtering blanks
+                    max_marks: 2,
+                    explanation: 'Stack is Last-In First-Out.',
+                  },
+                  {
+                    type: 'short_answer',
+                    prompt: 'Explain how a queue handles insertion and removal.',
+                    max_marks: 5,
+                    rubric_or_answer: 'FIFO: enqueue at rear, dequeue from front.',
+                  },
+                  {
+                    type: 'short_answer',
+                    prompt: 'Compare linked lists and arrays for memory allocation.',
+                    max_marks: 5,
+                    rubric_or_answer: 'Contiguous vs dynamic node pointers.',
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+  };
+
+  const result = await generatePracticeExamFast({
+    topic: 'UniLagos Stacks',
+    courseCode: 'UNILAGOS',
+    groqKey: 'test-key',
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(result.provider, 'groq');
+  assert.equal(/unilagos/i.test(result.title), false);
+  assert.equal(/unilagos/i.test(result.questions[0].prompt), false);
+  assert.equal(result.courseCode, 'GENERAL');
+  assert.equal(result.questions[0].options.length, 2);
+  assert.equal(result.questions[0].correct_index, 0);
+  assert.equal(result.questions[0].rubric_or_answer, 'Stack');
+  assert.equal(result.durationMins, 30);
+  assert.equal(result.difficulty, 'medium');
+  assert.equal(result.totalMarks, 24);
+});
+
+test('generatePracticeExamFast scales across 30/45/60/90/120 min presets and easy/medium/hard difficulty', async () => {
+  const failingFetch: typeof fetch = async () => {
+    throw new Error('Offline fallback check');
+  };
+
+  const easy30 = await generatePracticeExamFast({
+    topic: 'Linear Algebra',
+    courseCode: 'MA110',
+    durationMins: 30,
+    difficulty: 'easy',
+    fetchImpl: failingFetch,
+  });
+  assert.equal(easy30.provider, 'fallback');
+  assert.equal(easy30.durationMins, 30);
+  assert.equal(easy30.difficulty, 'easy');
+  assert.equal(easy30.mcqCount, 8);
+  assert.equal(easy30.shortAnswerCount, 3);
+  assert.equal(easy30.totalMarks, 20);
+
+  const med60 = await generatePracticeExamFast({
+    topic: 'Macroeconomics',
+    courseCode: 'EC202',
+    durationMins: 60,
+    difficulty: 'medium',
+    fetchImpl: failingFetch,
+  });
+  assert.equal(med60.durationMins, 60);
+  assert.equal(med60.difficulty, 'medium');
+  assert.equal(med60.mcqCount, 12);
+  assert.equal(med60.shortAnswerCount, 5);
+  assert.equal(med60.totalMarks, 42);
+
+  const hard120 = await generatePracticeExamFast({
+    topic: 'Financial Econometrics',
+    courseCode: 'EC410',
+    durationMins: 120,
+    difficulty: 'hard',
+    fetchImpl: failingFetch,
+  });
+  assert.equal(hard120.durationMins, 120);
+  assert.equal(hard120.difficulty, 'hard');
+  assert.equal(hard120.mcqCount, 20);
+  assert.equal(hard120.shortAnswerCount, 10);
+  assert.equal(hard120.totalMarks, 120);
+});
+

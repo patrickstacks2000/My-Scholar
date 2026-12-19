@@ -4,8 +4,12 @@ import {
   ArrowLeft,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  Download,
+  FileText,
   GraduationCap,
   Loader2,
   Lock,
@@ -23,12 +27,16 @@ import {
   createLecturerShortCourse,
   fetchMyShortCourseEnrollments,
   fetchShortCourses,
+  generateShortCourseSlides,
   markPracticeExamShortAnswers,
   savePracticeAttempt,
-  submitManualCheckoutPayment,
   updateShortCourseModuleProgress,
 } from '../lib/supabase';
-import type { Profile } from '../utils/academic';
+import {
+  getSavedCoursesForProfile,
+  resourceMatchesSavedCourses,
+  type Profile,
+} from '../utils/academic';
 import {
   buildExamMarkingReport,
   type ShortAnswerAiFeedback,
@@ -37,6 +45,9 @@ import {
   canCreateShortCourses,
   computeEnrollmentProgress,
   filterShortCourses,
+  FINAL_EXAM_POLICY_BADGE,
+  formatDifficultyLabel,
+  formatDurationLabel,
   getInstructorBadgeLabel,
   MAX_SHORT_COURSE_ZMW,
   MIN_SHORT_COURSE_ZMW,
@@ -44,23 +55,21 @@ import {
   SHORT_COURSE_CATEGORIES,
   validateShortCourseForm,
   type ShortCourse,
+  type ShortCourseDifficultyFilter,
+  type ShortCourseDurationFilter,
   type ShortCourseEnrollment,
   type ShortCourseModule,
+  type ShortCourseSlide,
+  type ShortCourseSlideSectionType,
 } from '../utils/shortCourses';
-import {
-  computeSubscriptionState,
-  ENABLED_PAYMENT_METHODS,
-  formatPaymentSubmittedBanner,
-  normalizeZambianPhoneInput,
-  validateCheckoutPaymentInput,
-  type PaymentMethodId,
-} from '../utils/subscription';
+import { CatalogAssessmentsPanel } from './CatalogAssessmentsPanel';
+import { formatPendingVerificationReceipt } from '../utils/subscription';
 import { formatZmw } from '../utils/tuition';
 import {
   KUZIPA_AI_MICRO_NOTICE,
   PRACTICE_EXAM_MARKING_DISCLAIMER,
 } from '../utils/legalDocs';
-import { MobileMoneyCheckoutSection } from './MobileMoneyCheckoutSection';
+import { GeneralPaymentRequestForm } from './GeneralPaymentRequestForm';
 import { MarkdownContent } from './MarkdownContent';
 import { useAiCooldown } from '../utils/rateLimit';
 import {
@@ -79,7 +88,19 @@ interface DraftModule {
   keyTakeaways: string;
   quizPrompt: string;
   quizRubric: string;
+  slides?: ShortCourseSlide[];
+  worksheetOutline?: string;
 }
+
+const SLIDE_SECTION_LABELS: Record<ShortCourseSlideSectionType, string> = {
+  objectives: 'Objectives & Prerequisites',
+  concepts: 'Core Concepts',
+  worked_example: 'Worked Example',
+  edge_cases: 'Edge Cases & Pitfalls',
+  checklist: 'Audit Checklist',
+  exercise: 'Applied Exercise',
+  summary: 'Module Synthesis',
+};
 
 export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
   const [courses, setCourses] = useState<ShortCourse[]>([]);
@@ -90,22 +111,18 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
 
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
+  const [durationFilter, setDurationFilter] = useState<ShortCourseDurationFilter>('all');
+  const [difficultyFilter, setDifficultyFilter] = useState<ShortCourseDifficultyFilter>('all');
+  const [showRecommendedOnly, setShowRecommendedOnly] = useState(false);
 
   // Enrollment modal
   const [enrollTarget, setEnrollTarget] = useState<ShortCourse | null>(null);
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethodId>(
-    ENABLED_PAYMENT_METHODS[0]?.id ?? 'airtel_money'
-  );
-  const [payerPhone, setPayerPhone] = useState(
-    normalizeZambianPhoneInput(profile.phone_number)
-  );
-  const [paymentReference, setPaymentReference] = useState('');
-  const [enrollError, setEnrollError] = useState<string | null>(null);
-  const [enrolling, setEnrolling] = useState(false);
 
   // Classroom / Slide Deck view
   const [activeCourseId, setActiveCourseId] = useState<string | null>(null);
   const [activeModuleIndex, setActiveModuleIndex] = useState(0);
+  const [activeSlideIndex, setActiveSlideIndex] = useState(0);
+  const [showSpeakerNotes, setShowSpeakerNotes] = useState(false);
   const [updatingProgress, setUpdatingProgress] = useState(false);
   const [moduleAnswer, setModuleAnswer] = useState('');
   const [checkingQuiz, setCheckingQuiz] = useState(false);
@@ -140,9 +157,10 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
     },
   ]);
   const [creatingCourse, setCreatingCourse] = useState(false);
+  const [generatingSlidesIdx, setGeneratingSlidesIdx] = useState<number | null>(null);
 
   const allowCreate = canCreateShortCourses(profile);
-  const subState = computeSubscriptionState(profile);
+  const savedCourses = useMemo(() => getSavedCoursesForProfile(profile), [profile]);
   const { isCoolingDown, cooldownSeconds, startCooldown } = useAiCooldown(3000);
 
   const loadData = async () => {
@@ -180,10 +198,27 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
     return Array.from(set);
   }, [courses]);
 
-  const filteredCourses = useMemo(
-    () => filterShortCourses(courses, search, categoryFilter),
-    [courses, search, categoryFilter]
-  );
+  const filteredCourses = useMemo(() => {
+    const base = filterShortCourses(
+      courses,
+      search,
+      categoryFilter,
+      durationFilter,
+      difficultyFilter
+    );
+    if (!showRecommendedOnly || savedCourses.length === 0) return base;
+    return base.filter((c) =>
+      resourceMatchesSavedCourses(
+        {
+          course_code: c.track_code ?? '',
+          title: c.title,
+          category: c.category,
+          extracted_text: c.summary ?? '',
+        },
+        savedCourses
+      )
+    );
+  }, [courses, search, categoryFilter, durationFilter, difficultyFilter, showRecommendedOnly, savedCourses]);
 
   const activeCourse = useMemo(
     () => courses.find((c) => c.id === activeCourseId) ?? null,
@@ -205,51 +240,8 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
 
   const handleOpenEnrollment = (course: ShortCourse) => {
     setErrorMessage(null);
-    setEnrollError(null);
     setNoticeMessage(null);
-    setPaymentMethod(ENABLED_PAYMENT_METHODS[0]?.id ?? 'airtel_money');
-    setPayerPhone(normalizeZambianPhoneInput(profile.phone_number));
-    setPaymentReference('');
     setEnrollTarget(course);
-  };
-
-  const handleConfirmEnroll = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!enrollTarget) return;
-
-    const validationErr = validateCheckoutPaymentInput({
-      paymentMethod,
-      payerPhone,
-      paymentReference,
-    });
-    if (validationErr) {
-      setEnrollError(validationErr);
-      return;
-    }
-
-    setEnrolling(true);
-    setEnrollError(null);
-    try {
-      const submitted = await submitManualCheckoutPayment({
-        userId: profile.id,
-        plan: `short_course:${enrollTarget.id}`,
-        amountZmw: Number(enrollTarget.price_zmw),
-        paymentMethod,
-        payerPhone,
-        paymentReference,
-      });
-      setEnrollTarget(null);
-      setPaymentReference('');
-      setNoticeMessage(formatPaymentSubmittedBanner(submitted.paymentReference));
-    } catch (err) {
-      setEnrollError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to submit payment. Please check your reference and try again.'
-      );
-    } finally {
-      setEnrolling(false);
-    }
   };
 
   const handleToggleModuleComplete = async (mod: ShortCourseModule) => {
@@ -283,6 +275,8 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
 
   const selectSlide = (nextIndex: number) => {
     setActiveModuleIndex(nextIndex);
+    setActiveSlideIndex(0);
+    setShowSpeakerNotes(false);
     setModuleAnswer('');
     setQuizFeedback(null);
     setQuizCheckError(null);
@@ -290,6 +284,42 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
     setSlideQuestion('');
     setSlideAnswer(null);
     setSlideAskError(null);
+  };
+
+  const handleDownloadWorkbook = (
+    course: ShortCourse,
+    mod: ShortCourseModule,
+    modIdx: number
+  ) => {
+    const outline =
+      mod.worksheetOutline ||
+      [
+        `# ${course.track_code || course.title} — Module ${modIdx + 1}: ${mod.title}`,
+        '',
+        mod.content,
+        '',
+        '## Key Takeaways',
+        mod.keyTakeaways,
+        '',
+        '## Practice Prompt',
+        mod.quizPrompt,
+        '',
+        '## Grading Rubric',
+        mod.quizRubric,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+    const blob = new Blob([outline], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    const prefix = (course.track_code || 'short-course').toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+    link.download = `${prefix}-module-${modIdx + 1}-workbook.md`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const openSlideDeck = (course: ShortCourse, initialSlideIndex = 0) => {
@@ -476,6 +506,8 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           keyTakeaways: m.keyTakeaways.trim(),
           quizPrompt: m.quizPrompt.trim(),
           quizRubric: m.quizRubric.trim(),
+          ...(m.slides && m.slides.length > 0 ? { slides: m.slides } : {}),
+          ...(m.worksheetOutline ? { worksheetOutline: m.worksheetOutline } : {}),
         }));
 
       const created = await createLecturerShortCourse({
@@ -514,20 +546,75 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
     }
   };
 
+  const handleGenerateSlidesForDraftModule = async (modIdx: number) => {
+    const targetMod = draftModules[modIdx];
+    if (!targetMod || !newTitle.trim()) {
+      setErrorMessage('Enter the Short Course Title before generating AI slides.');
+      return;
+    }
+    setGeneratingSlidesIdx(modIdx);
+    setErrorMessage(null);
+    try {
+      const result = await generateShortCourseSlides({
+        title: newTitle.trim(),
+        summary: newSummary.trim() || targetMod.title,
+        moduleTitle: targetMod.title.trim() || `Module ${modIdx + 1}`,
+        durationWeeks: 3,
+      });
+      setDraftModules((prev) =>
+        prev.map((m, i) =>
+          i === modIdx
+            ? {
+                ...m,
+                content:
+                  m.content.trim() ||
+                  result.slides
+                    .slice(0, 3)
+                    .map((s) => `${s.title}: ${s.body}`)
+                    .join('\n\n'),
+                slides: result.slides,
+                worksheetOutline: result.worksheetOutline || m.worksheetOutline,
+              }
+            : m
+        )
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to generate slides right now.'
+      );
+    } finally {
+      setGeneratingSlidesIdx(null);
+    }
+  };
+
+  // Strict entitlement rule: Monthly ZMW 30 subscription NEVER unlocks paid Short Courses.
   const hasFullActiveCourseAccess = Boolean(
     activeCourse &&
-      (Boolean(activeEnrollment) || subState.hasActivePaidPlan || profile.role === 'admin')
+      (Boolean(activeEnrollment) ||
+        profile.role === 'admin' ||
+        (Boolean(activeCourse.lecturer_id) && activeCourse.lecturer_id === profile.id))
   );
   const currentMod = activeCourse ? activeModules[activeModuleIndex] ?? activeModules[0] ?? null : null;
-  const isSlideLocked = Boolean(activeCourse && activeModuleIndex >= 2 && !hasFullActiveCourseAccess);
+  const currentModSlides = currentMod?.slides ?? [];
+  const currentSlide =
+    currentModSlides.length > 0
+      ? currentModSlides[activeSlideIndex] ?? currentModSlides[0]
+      : null;
+  const isSlideLocked = Boolean(
+    activeCourse &&
+      !hasFullActiveCourseAccess &&
+      (activeModuleIndex >= 1 || (currentModSlides.length > 0 && activeSlideIndex >= 2))
+  );
   const isQuizLocked = !hasFullActiveCourseAccess;
   const isModDone = Boolean(
     currentMod && activeProgress && activeProgress.completedIds.includes(currentMod.id)
   );
   const slideProgressPct =
-    activeModules.length > 0
-      ? Math.round(((activeModuleIndex + 1) / activeModules.length) * 100)
-      : 0;
+    currentModSlides.length > 0
+      ? Math.round(((activeSlideIndex + 1) / currentModSlides.length) * 100)
+      : activeModules.length > 0
+        ? Math.round(((activeModuleIndex + 1) / activeModules.length) * 100)
+        : 0;
 
   return (
     <>
@@ -549,18 +636,33 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
               <span>Back to Short Courses</span>
             </button>
             <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900">
+              {activeCourse.track_code ? `${activeCourse.track_code}: ` : ''}
               {activeCourse.title}
             </h1>
             <p className="mt-1 text-sm text-slate-600">
               {getInstructorBadgeLabel(activeCourse)} · {activeCourse.category || 'Short Course'}
+              {activeCourse.difficulty ? ` · ${formatDifficultyLabel(activeCourse.difficulty)}` : ''}
+              {activeCourse.duration_weeks ? ` · ${formatDurationLabel(activeCourse.duration_weeks)}` : ''}
               {!hasFullActiveCourseAccess && ' · Free Preview (Slides 1–2)'}
             </p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-900">
+                {FINAL_EXAM_POLICY_BADGE}
+              </span>
+              {activeCourse.assessment_plan && (
+                <span className="text-xs text-slate-500">
+                  {activeCourse.assessment_plan}
+                </span>
+              )}
+            </div>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 shrink-0 min-w-[200px] space-y-1.5">
+          <div className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 shrink-0 min-w-[210px] space-y-1.5">
             <div className="flex items-center justify-between gap-3 text-xs text-slate-600 tabular-nums">
               <span>
-                Slide {activeModules.length > 0 ? activeModuleIndex + 1 : 0} of {activeModules.length}
+                {currentModSlides.length > 0
+                  ? `Module ${activeModuleIndex + 1} · Slide ${activeSlideIndex + 1}/${currentModSlides.length}`
+                  : `Module ${activeModules.length > 0 ? activeModuleIndex + 1 : 0} of ${activeModules.length}`}
               </span>
               <span className="font-semibold text-slate-900">{slideProgressPct}%</span>
             </div>
@@ -572,7 +674,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
             </div>
             {activeEnrollment && (
               <p className="text-[11px] text-slate-500 tabular-nums">
-                {activeProgress.completedCount}/{activeProgress.totalModules} slides marked done
+                {activeProgress.completedCount}/{activeProgress.totalModules} modules marked done
               </p>
             )}
           </div>
@@ -589,15 +691,16 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Slide Deck Outline */}
+          {/* Course Modules Outline */}
           <aside className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-4 space-y-2 self-start">
             <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500 px-2 pb-1">
-              Slide Deck ({activeModules.length} slides)
+              Course Modules ({activeModules.length})
             </h2>
             {activeModules.map((mod, idx) => {
               const done = Boolean(activeEnrollment && activeProgress.completedIds.includes(mod.id));
               const selected = idx === activeModuleIndex;
-              const locked = idx >= 2 && !hasFullActiveCourseAccess;
+              const locked = idx >= 1 && !hasFullActiveCourseAccess;
+              const slideCount = mod.slides?.length ?? 0;
               return (
                 <button
                   key={mod.id}
@@ -611,16 +714,17 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                 >
                   <div className="min-w-0 space-y-0.5">
                     <span className="line-clamp-2">{mod.title}</span>
-                    {!hasFullActiveCourseAccess && idx < 2 && (
-                      <span className="block text-[11px] font-medium text-emerald-700">
-                        Free Preview
-                      </span>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                      {slideCount > 0 && <span>{slideCount} slides</span>}
+                      {!hasFullActiveCourseAccess && idx === 0 && (
+                        <span className="font-medium text-emerald-700">Free Preview (Slides 1–2)</span>
+                      )}
+                    </div>
                   </div>
                   {locked ? (
                     <Lock
                       className="h-4 w-4 text-amber-600 shrink-0 mt-0.5"
-                      aria-label="Locked slide"
+                      aria-label="Locked module"
                     />
                   ) : done ? (
                     <CheckCircle2
@@ -633,49 +737,92 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
             })}
           </aside>
 
-          {/* Active Slide & Quiz */}
+          {/* Active Module Slide Deck & Quiz */}
           <div className="lg:col-span-8 space-y-5">
             {currentMod ? (
               <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-                  <div>
+                  <div className="min-w-0">
                     <p className="text-xs font-mono text-slate-500">
-                      SLIDE {activeModuleIndex + 1} / {activeModules.length}
+                      MODULE {activeModuleIndex + 1} / {activeModules.length}
+                      {currentModSlides.length > 0 &&
+                        ` · SLIDE ${activeSlideIndex + 1} OF ${currentModSlides.length}`}
                     </p>
                     <h2 className="font-display text-xl font-semibold text-slate-900">
                       {currentMod.title}
                     </h2>
                   </div>
 
-                  {activeEnrollment && !isSlideLocked && (
-                    <button
-                      type="button"
-                      disabled={updatingProgress}
-                      onClick={() => handleToggleModuleComplete(currentMod)}
-                      className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
-                        isModDone
-                          ? 'border border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
-                          : 'bg-[#1E3A5F] text-white hover:bg-[#162C49]'
-                      }`}
-                    >
-                      <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                      <span>{isModDone ? 'Completed' : 'Mark Slide Done'}</span>
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!isSlideLocked && (currentMod.worksheetOutline || currentMod.content) && (
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadWorkbook(activeCourse, currentMod, activeModuleIndex)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        <Download className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
+                        <span>Download Workbook</span>
+                      </button>
+                    )}
+
+                    {activeEnrollment && !isSlideLocked && (
+                      <button
+                        type="button"
+                        disabled={updatingProgress}
+                        onClick={() => handleToggleModuleComplete(currentMod)}
+                        className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
+                          isModDone
+                            ? 'border border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                            : 'bg-[#1E3A5F] text-white hover:bg-[#162C49]'
+                        }`}
+                      >
+                        <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                        <span>{isModDone ? 'Completed' : 'Mark Module Done'}</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
+
+                {currentModSlides.length > 0 && (
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                    {currentModSlides.map((slideItem, sIdx) => {
+                      const slideLockedItem =
+                        !hasFullActiveCourseAccess && (activeModuleIndex >= 1 || sIdx >= 2);
+                      const isCurrentSlide = sIdx === activeSlideIndex;
+                      return (
+                        <button
+                          key={slideItem.id}
+                          type="button"
+                          onClick={() => setActiveSlideIndex(sIdx)}
+                          title={slideItem.title}
+                          className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-mono transition-colors shrink-0 ${
+                            isCurrentSlide
+                              ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white font-semibold'
+                              : slideLockedItem
+                                ? 'border-amber-200 bg-amber-50/70 text-amber-800 hover:border-amber-400'
+                                : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-[#1E3A5F]'
+                          }`}
+                        >
+                          <span>{sIdx + 1}</span>
+                          {slideLockedItem && <Lock className="h-2.5 w-2.5" aria-hidden="true" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {isSlideLocked ? (
                   <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-6 text-center space-y-4">
                     <Lock className="h-7 w-7 text-amber-700 mx-auto" aria-hidden="true" />
                     <div className="space-y-1.5 max-w-md mx-auto">
                       <h3 className="font-display text-lg font-semibold text-slate-900">
-                        Unlock Slide {activeModuleIndex + 1} &amp; Course Quiz
+                        Unlock Full Slide Deck &amp; Graded Assessments
                       </h3>
                       <p className="text-sm text-slate-700 leading-relaxed">
-                        Slides 1–2 are unlocked as a free preview. Enroll in this short course for{' '}
+                        Module 1 Slides 1–2 are available as a free preview. Enroll in this short course for{' '}
                         <span className="font-semibold">{formatZmw(activeCourse.price_zmw)}</span>{' '}
-                        or activate the ZMW 30/month Unlimited Subscription to unlock all slides and
-                        Kuzipa-graded quizzes.
+                        to unlock all modules, worked examples, downloadable workbooks, and graded quizzes.
+                        Monthly ZMW 30 subscriptions do not unlock paid short courses.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
@@ -688,7 +835,10 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                       </button>
                       <button
                         type="button"
-                        onClick={() => selectSlide(0)}
+                        onClick={() => {
+                          selectSlide(0);
+                          setActiveSlideIndex(0);
+                        }}
                         className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                       >
                         Back to Free Preview (Slide 1)
@@ -697,30 +847,123 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                   </div>
                 ) : (
                   <>
-                    <MarkdownContent text={currentMod.content} />
+                    {currentSlide ? (
+                      <div className="space-y-4">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center rounded-md border border-[#1E3A5F]/20 bg-[#1E3A5F]/5 px-2.5 py-0.5 text-xs font-semibold text-[#1E3A5F]">
+                            {SLIDE_SECTION_LABELS[currentSlide.sectionType] ?? 'Lesson Slide'}
+                          </span>
+                          <h3 className="font-display text-lg font-semibold text-slate-900">
+                            {currentSlide.title}
+                          </h3>
+                        </div>
 
-                    {currentMod.keyTakeaways && (
-                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-1.5">
-                        <p className="text-xs font-semibold text-slate-900">
-                          Key Exam &amp; Study Takeaways
-                        </p>
-                        <MarkdownContent
-                          text={currentMod.keyTakeaways}
-                          className="text-sm text-slate-700"
-                        />
+                        <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-5 space-y-4">
+                          <MarkdownContent text={currentSlide.body} />
+
+                          {currentSlide.keyPoints.length > 0 && (
+                            <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-2">
+                              <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                                Key Slide Takeaways
+                              </p>
+                              <ul className="space-y-1.5 text-sm text-slate-800 list-disc pl-4">
+                                {currentSlide.keyPoints.map((kp, kpIdx) => (
+                                  <li key={kpIdx}>{kp}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+
+                        {activeSlideIndex === 0 &&
+                          (currentMod.learningObjectives?.length || currentMod.prerequisites?.length) && (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                              {currentMod.learningObjectives && currentMod.learningObjectives.length > 0 && (
+                                <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-1.5">
+                                  <p className="text-xs font-semibold text-emerald-900">
+                                    Module Learning Objectives
+                                  </p>
+                                  <ul className="space-y-1 text-xs text-emerald-950 list-disc pl-4">
+                                    {currentMod.learningObjectives.map((obj, oIdx) => (
+                                      <li key={oIdx}>{obj}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                              {currentMod.prerequisites && currentMod.prerequisites.length > 0 && (
+                                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1.5">
+                                  <p className="text-xs font-semibold text-slate-800">
+                                    Prerequisites
+                                  </p>
+                                  <ul className="space-y-1 text-xs text-slate-700 list-disc pl-4">
+                                    {currentMod.prerequisites.map((pre, pIdx) => (
+                                      <li key={pIdx}>{pre}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                        {currentSlide.speakerNotes && (
+                          <div className="rounded-lg border border-slate-200 bg-white">
+                            <button
+                              type="button"
+                              onClick={() => setShowSpeakerNotes((prev) => !prev)}
+                              className="w-full flex items-center justify-between gap-2 px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                            >
+                              <span className="inline-flex items-center gap-1.5">
+                                <FileText className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
+                                <span>Speaker Notes &amp; Study Guidance</span>
+                              </span>
+                              {showSpeakerNotes ? (
+                                <ChevronUp className="h-4 w-4 text-slate-500" />
+                              ) : (
+                                <ChevronDown className="h-4 w-4 text-slate-500" />
+                              )}
+                            </button>
+                            {showSpeakerNotes && (
+                              <div className="px-4 pb-3.5 pt-1 text-xs sm:text-sm text-slate-600 border-t border-slate-100 leading-relaxed">
+                                {currentSlide.speakerNotes}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
+                    ) : (
+                      <>
+                        <MarkdownContent text={currentMod.content} />
+
+                        {currentMod.keyTakeaways && (
+                          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-1.5">
+                            <p className="text-xs font-semibold text-slate-900">
+                              Key Exam &amp; Study Takeaways
+                            </p>
+                            <MarkdownContent
+                              text={currentMod.keyTakeaways}
+                              className="text-sm text-slate-700"
+                            />
+                          </div>
+                        )}
+                      </>
                     )}
 
-                    {/* Previous / Next Slide Controls */}
-                    <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                    {/* Previous / Next Slide & Module Controls */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
                       <button
                         type="button"
-                        disabled={activeModuleIndex <= 0}
-                        onClick={() => selectSlide(Math.max(0, activeModuleIndex - 1))}
+                        disabled={activeSlideIndex <= 0 && activeModuleIndex <= 0}
+                        onClick={() => {
+                          if (currentModSlides.length > 0 && activeSlideIndex > 0) {
+                            setActiveSlideIndex((prev) => prev - 1);
+                          } else if (activeModuleIndex > 0) {
+                            selectSlide(activeModuleIndex - 1);
+                          }
+                        }}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
                       >
                         <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-                        <span>Previous Slide</span>
+                        <span>Previous</span>
                       </button>
 
                       <button
@@ -734,13 +977,24 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
 
                       <button
                         type="button"
-                        disabled={activeModuleIndex >= activeModules.length - 1}
-                        onClick={() =>
-                          selectSlide(Math.min(activeModules.length - 1, activeModuleIndex + 1))
+                        disabled={
+                          (currentModSlides.length === 0 || activeSlideIndex >= currentModSlides.length - 1) &&
+                          activeModuleIndex >= activeModules.length - 1
                         }
+                        onClick={() => {
+                          if (currentModSlides.length > 0 && activeSlideIndex < currentModSlides.length - 1) {
+                            setActiveSlideIndex((prev) => prev + 1);
+                          } else if (activeModuleIndex < activeModules.length - 1) {
+                            selectSlide(activeModuleIndex + 1);
+                          }
+                        }}
                         className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
                       >
-                        <span>Next Slide</span>
+                        <span>
+                          {currentModSlides.length > 0 && activeSlideIndex < currentModSlides.length - 1
+                            ? 'Next Slide'
+                            : 'Next Module'}
+                        </span>
                         <ChevronRight className="h-4 w-4" aria-hidden="true" />
                       </button>
                     </div>
@@ -828,8 +1082,8 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                             <div className="flex items-start gap-2.5 text-sm text-amber-950">
                               <Lock className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
                               <span>
-                                Graded course quizzes require enrollment in this short course or an
-                                active ZMW 30/month Unlimited Subscription.
+                                Graded course quizzes require verified enrollment in this short
+                                course (the monthly ZMW 30 plan covers hubs and Kuzipa AI only).
                               </span>
                             </div>
                             <button
@@ -986,6 +1240,15 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
             )}
           </div>
         </div>
+
+        {(activeCourse.track_code || (activeCourse.assessments_config && activeCourse.assessments_config.length > 0)) && (
+          <CatalogAssessmentsPanel
+            courseId={activeCourse.id}
+            trackCode={activeCourse.track_code}
+            hasAccess={hasFullActiveCourseAccess}
+            isAdmin={profile.role === 'admin'}
+          />
+        )}
       </div>
       ) : (
       <div className="space-y-6">
@@ -996,7 +1259,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
             Short Courses
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Focused, high-yield academic bootcamps taught by Kuzipa AI or verified lecturers (ZMW 25–100).
+            Focused, course-scoped short courses taught by Kuzipa AI or verified lecturers (ZMW 45–149).
           </p>
         </div>
 
@@ -1065,9 +1328,9 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
         </div>
       )}
 
-      {/* Search & Category Filter */}
+      {/* Search & Filters */}
       <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-        <div className="sm:col-span-8 relative">
+        <div className="sm:col-span-5 relative">
           <Search
             className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
             aria-hidden="true"
@@ -1077,11 +1340,11 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
             aria-label="Search short courses"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search by title, category, Kuzipa AI, or lecturer…"
+            placeholder="Search by code (e.g., FIN-101), title, or category…"
             className="w-full rounded-lg border border-slate-300 bg-white pl-10 pr-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
           />
         </div>
-        <div className="sm:col-span-4">
+        <div className="sm:col-span-3">
           <select
             aria-label="Filter short courses by category"
             value={categoryFilter}
@@ -1096,7 +1359,60 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
             ))}
           </select>
         </div>
+        <div className="sm:col-span-2">
+          <select
+            aria-label="Filter short courses by duration"
+            value={durationFilter}
+            onChange={(e) => setDurationFilter(e.target.value as ShortCourseDurationFilter)}
+            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+          >
+            <option value="all">All Durations</option>
+            <option value="2_4_weeks">2–4 weeks</option>
+            <option value="6_weeks">6 weeks</option>
+          </select>
+        </div>
+        <div className="sm:col-span-2">
+          <select
+            aria-label="Filter short courses by difficulty"
+            value={difficultyFilter}
+            onChange={(e) => setDifficultyFilter(e.target.value as ShortCourseDifficultyFilter)}
+            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+          >
+            <option value="all">All Levels</option>
+            <option value="foundation">Foundation</option>
+            <option value="intermediate">Intermediate</option>
+            <option value="advanced">Advanced</option>
+          </select>
+        </div>
       </div>
+
+      {savedCourses.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-slate-600">Personalize:</span>
+          <button
+            type="button"
+            onClick={() => setShowRecommendedOnly(true)}
+            className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+              showRecommendedOnly
+                ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                : 'border-slate-200 bg-white text-slate-700 hover:border-[#1E3A5F]'
+            }`}
+          >
+            Recommended for Your Courses ({savedCourses.map((c) => c.code).slice(0, 3).join(', ')})
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowRecommendedOnly(false)}
+            className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+              !showRecommendedOnly
+                ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                : 'border-slate-200 bg-white text-slate-700 hover:border-[#1E3A5F]'
+            }`}
+          >
+            All Courses
+          </button>
+        </div>
+      )}
 
       {/* Course Cards */}
       {loading ? (
@@ -1122,7 +1438,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           </p>
           <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
             {allowCreate
-              ? 'Publish the first lecturer-led short course (ZMW 25–100) using the Create Short Course button.'
+              ? 'Publish a lecturer-led short course (ZMW 45–149) using the Create Short Course button.'
               : 'Check back soon for new Kuzipa AI and lecturer-led exam prep bootcamps.'}
           </p>
           {allowCreate && (
@@ -1174,10 +1490,25 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                   </div>
 
                   <div>
-                    <p className="text-xs font-medium text-slate-500">
-                      {course.category || 'Academic Bootcamp'}
-                    </p>
-                    <h2 className="mt-1 font-display text-lg font-semibold text-slate-900 leading-snug">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                      {course.track_code && (
+                        <span className="font-mono font-semibold text-[#1E3A5F]">
+                          {course.track_code}
+                        </span>
+                      )}
+                      {course.difficulty && (
+                        <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
+                          {formatDifficultyLabel(course.difficulty)}
+                        </span>
+                      )}
+                      {course.duration_weeks && (
+                        <span className="text-[11px] font-medium text-slate-600">
+                          {formatDurationLabel(course.duration_weeks)}
+                        </span>
+                      )}
+                      <span>{course.category || 'Academic Bootcamp'}</span>
+                    </div>
+                    <h2 className="mt-1.5 font-display text-lg font-semibold text-slate-900 leading-snug">
                       {course.title}
                     </h2>
                   </div>
@@ -1186,10 +1517,23 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                     {course.summary}
                   </p>
 
+                  <div className="space-y-1.5">
+                    <span className="inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900">
+                      {FINAL_EXAM_POLICY_BADGE}
+                    </span>
+                    {course.assessment_plan && (
+                      <p className="text-[11px] text-slate-500">
+                        {course.assessment_plan}
+                      </p>
+                    )}
+                  </div>
+
                   {progress.isEnrolled && (
                     <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 flex items-center justify-between">
                       <span className="font-medium">
-                        {progress.isCompleted ? 'Completed' : 'Enrolled'}
+                        {progress.isCompleted
+                          ? 'Completed (Certificate Eligible)'
+                          : 'Enrolled'}
                       </span>
                       <span className="font-mono tabular-nums">
                         {progress.completedCount}/{progress.totalModules} ({progress.percentComplete}%)
@@ -1206,7 +1550,9 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                     <p className="text-xs text-slate-500">One-time access</p>
                   </div>
 
-                  {progress.isEnrolled || subState.hasActivePaidPlan || profile.role === 'admin' ? (
+                  {progress.isEnrolled ||
+                  profile.role === 'admin' ||
+                  (Boolean(course.lecturer_id) && course.lecturer_id === profile.id) ? (
                     <button
                       type="button"
                       onClick={() => openCourse(course)}
@@ -1263,7 +1609,6 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
               <button
                 type="button"
                 aria-label="Close enrollment dialog"
-                disabled={enrolling}
                 onClick={() => setEnrollTarget(null)}
                 className="p-2 rounded-lg text-slate-500 hover:bg-slate-100"
               >
@@ -1271,20 +1616,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
               </button>
             </div>
 
-            <form onSubmit={handleConfirmEnroll} noValidate className="p-6 space-y-4">
-              {enrollError && (
-                <div
-                  role="alert"
-                  className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-3 text-sm text-red-800"
-                >
-                  <AlertCircle
-                    className="h-4 w-4 shrink-0 mt-0.5 text-red-600"
-                    aria-hidden="true"
-                  />
-                  <span>{enrollError}</span>
-                </div>
-              )}
-
+            <div className="p-6 space-y-4">
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
                 <p className="font-semibold text-slate-900 text-sm">{enrollTarget.title}</p>
                 <p className="mt-1 font-display text-xl font-semibold text-[#1E3A5F] tabular-nums">
@@ -1292,48 +1624,26 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                 </p>
               </div>
 
-              <MobileMoneyCheckoutSection
-                amountZmw={Number(enrollTarget.price_zmw)}
-                purposeLabel={enrollTarget.title}
-                paymentMethod={paymentMethod}
-                onSelectMethod={(next) => {
-                  setPaymentMethod(next);
-                  setEnrollError(null);
-                }}
-                payerPhone={payerPhone}
-                onChangePhone={setPayerPhone}
-                paymentReference={paymentReference}
-                onChangeReference={setPaymentReference}
+              <GeneralPaymentRequestForm
+                defaultAmountZmw={Number(enrollTarget.price_zmw)}
+                defaultCategory="short_course"
+                defaultPurpose={`Short Course Enrollment: ${enrollTarget.title}`}
+                planHint={`short_course:${enrollTarget.id}`}
+                defaultPhone={profile.phone_number}
+                submitLabel={`Submit Payment (${formatZmw(enrollTarget.price_zmw)})`}
                 idPrefix="enroll"
-                disabled={enrolling}
-                compactColumns
+                onCancel={() => setEnrollTarget(null)}
+                onSubmitted={(submitted) => {
+                  setNoticeMessage(
+                    formatPendingVerificationReceipt(
+                      Number(submitted.amount_zmw),
+                      submitted.payment_purpose || `Short Course Enrollment: ${enrollTarget.title}`,
+                      submitted.reference_code ?? submitted.payment_reference
+                    )
+                  );
+                }}
               />
-
-              <div className="pt-2 flex items-center justify-end gap-3 border-t border-slate-200">
-                <button
-                  type="button"
-                  disabled={enrolling}
-                  onClick={() => setEnrollTarget(null)}
-                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={enrolling}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49] disabled:opacity-60 whitespace-nowrap"
-                >
-                  {enrolling ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      <span>Submitting Payment…</span>
-                    </>
-                  ) : (
-                    <span>Submit Payment ({formatZmw(enrollTarget.price_zmw)})</span>
-                  )}
-                </button>
-              </div>
-            </form>
+            </div>
           </div>
         </div>
       )}
@@ -1434,7 +1744,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                     htmlFor="sc-price"
                     className="block text-sm font-medium text-slate-800 mb-1"
                   >
-                    Price (ZMW 25–100)
+                    Price (ZMW 45–149, strictly under 150)
                   </label>
                   <input
                     id="sc-price"
@@ -1481,22 +1791,47 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                     key={mod.id}
                     className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2.5"
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-slate-700">
                         Module {idx + 1}
+                        {mod.slides && mod.slides.length > 0 && (
+                          <span className="ml-2 text-emerald-700">
+                            ({mod.slides.length} slides ready)
+                          </span>
+                        )}
                       </span>
-                      {draftModules.length > 1 && (
+                      <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() =>
-                            setDraftModules((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                          className="p-1 text-slate-500 hover:text-red-700"
-                          aria-label={`Remove module ${idx + 1}`}
+                          disabled={generatingSlidesIdx === idx}
+                          onClick={() => handleGenerateSlidesForDraftModule(idx)}
+                          className="inline-flex items-center gap-1 rounded-md border border-[#1E3A5F]/30 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-[#1E3A5F]/5 disabled:opacity-50"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          {generatingSlidesIdx === idx ? (
+                            <>
+                              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                              <span>Generating 14+ Slides…</span>
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles className="h-3 w-3" aria-hidden="true" />
+                              <span>Generate Deep Slides</span>
+                            </>
+                          )}
                         </button>
-                      )}
+                        {draftModules.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDraftModules((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="p-1 text-slate-500 hover:text-red-700"
+                            aria-label={`Remove module ${idx + 1}`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     <input

@@ -27,11 +27,11 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlanOption[] = [
     billingLabel: 'ZMW 30 / month',
     badgeLabel: 'Subscribed · ZMW 30/mo',
     summary:
-      '7-day free trial for new scholars, then one simple ZMW 30/month plan with full access across the platform.',
+      '7-day free trial for new scholars, then ZMW 30/month for standard File Hub, Video Hub, Quizlets, Practice Exams, and Kuzipa AI. Paid Short Courses & paid materials require separate unlocks.',
     features: [
-      'Full File Hub PDFs, textbooks, and past papers across institutions',
-      'Video Hub lectures, recorded seminars, and worked tutorials',
-      'Kuzipa AI tutor, Assignment Assistant, Quizlets & AI Exam Marking',
+      'Standard File Hub PDFs, textbooks, and past papers across institutions',
+      'Standard Video Hub lectures, recorded seminars, and worked tutorials',
+      'Kuzipa AI tutor, Assignment Assistant, Quizlets & AI Exam Marking (excludes paid Short Courses & paid study materials)',
     ],
   },
 ];
@@ -203,7 +203,7 @@ export function computeSubscriptionState(
       topBarBadgeLabel: 'Subscribed · ZMW 30/mo',
       detailLabel: 'MyScholar Monthly · ZMW 30/mo',
       scopeDescription:
-        'Full monthly access to File Hub, Video Hub, Quizlets, Practice Exams, and Kuzipa AI.',
+        'Monthly access to standard File Hub, Video Hub, Quizlets, Practice Exams, and Kuzipa AI (paid Short Courses & paid study materials require separate payment).',
     };
   }
 
@@ -292,3 +292,105 @@ export function validateUpgradePaymentInput(params: {
     paymentReference: params.paymentReference ?? '',
   });
 }
+
+export type PaymentCategory =
+  | 'subscription'
+  | 'short_course'
+  | 'paid_material'
+  | 'exam_unlock'
+  | 'general';
+
+export const PAYMENT_CATEGORIES: Array<{
+  id: PaymentCategory;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: 'subscription',
+    label: 'Subscription',
+    description: 'Monthly platform access (activates 30 days on verification)',
+  },
+  {
+    id: 'short_course',
+    label: 'Short Course',
+    description: '2–6 week certificate course enrollment (separate from ZMW 30 monthly)',
+  },
+  {
+    id: 'paid_material',
+    label: 'Paid Study Material',
+    description: 'One-time unlock for paid File Hub or Video Hub materials',
+  },
+  {
+    id: 'exam_unlock',
+    label: 'Exam Unlock',
+    description: 'Practice exam packs or assessment reset request',
+  },
+  {
+    id: 'general',
+    label: 'General Payment',
+    description: 'Other student service or custom amount request',
+  },
+];
+
+export interface GeneralPaymentRequest {
+  id: string;
+  user_id: string;
+  amount_zmw: number;
+  payment_purpose: string | null;
+  payment_category: PaymentCategory | string;
+  reference_code: string | null;
+  plan?: string | null;
+  payer_phone?: string | null;
+  payment_reference?: string | null;
+  status: string;
+  verification_status: 'pending_verification' | 'verified' | 'rejected' | string;
+  verified_by?: string | null;
+  verified_at?: string | null;
+  created_at?: string | null;
+}
+
+export function normalizePaymentCategory(raw: unknown): PaymentCategory {
+  const val = String(raw ?? '').trim().toLowerCase();
+  if (
+    val === 'subscription' ||
+    val === 'short_course' ||
+    val === 'paid_material' ||
+    val === 'exam_unlock' ||
+    val === 'general'
+  ) {
+    return val;
+  }
+  return 'general';
+}
+
+export function validateGeneralPaymentRequest(params: {
+  amountZmw: number | string;
+  paymentPurpose: string;
+  paymentCategory?: string;
+  referenceCode?: string | null;
+}): string | null {
+  const parsedAmount = Number(params.amountZmw);
+  if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+    return 'Enter a valid positive amount in ZMW.';
+  }
+  if (!String(params.paymentPurpose ?? '').trim()) {
+    return 'Please state what this payment is for.';
+  }
+  if (!String(params.referenceCode ?? '').trim()) {
+    return 'Reference / SMS Code is mandatory.';
+  }
+  return null;
+}
+
+export function formatPendingVerificationReceipt(
+  amountZmw: number,
+  purpose: string,
+  referenceCode?: string | null
+): string {
+  const cleanAmount = Number.isFinite(amountZmw) ? amountZmw.toFixed(2) : '0.00';
+  const cleanPurpose = purpose.trim();
+  const cleanRef = referenceCode?.trim();
+  const refSegment = cleanRef ? ` (Ref: ${cleanRef})` : '';
+  return `Pending Admin Verification — Your ZMW ${cleanAmount} request for "${cleanPurpose}"${refSegment} has been logged. Access activates once an admin verifies it.`;
+}
+

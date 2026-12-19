@@ -52,12 +52,13 @@ import {
 import { getSafeExternalHttpUrl } from '../utils/tuition';
 import { InitialsAvatar } from './InitialsAvatar';
 import { SocialHubInbox } from './SocialHubInbox';
+import { PeerStudyRoomsView } from './PeerStudyRoomsView';
 
 interface SocialHubViewProps {
   profile: Profile;
 }
 
-type SocialSubTab = 'feed' | 'groups' | 'directory' | 'inbox';
+type SocialSubTab = 'feed' | 'groups' | 'directory' | 'inbox' | 'study_rooms';
 type PostTypeFilter = 'all' | PostType;
 
 async function getSocialHubAccessToken(): Promise<string | null> {
@@ -477,6 +478,17 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
         </button>
         <button
           type="button"
+          onClick={() => setSubTab('study_rooms')}
+          className={`pb-3 text-sm font-medium border-b-2 transition-colors ${
+            subTab === 'study_rooms'
+              ? 'border-[#1E3A5F] text-[#1E3A5F]'
+              : 'border-transparent text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          Study Rooms &amp; Battles
+        </button>
+        <button
+          type="button"
           onClick={() => setSubTab('directory')}
           className={`pb-3 text-sm font-medium border-b-2 transition-colors ${
             subTab === 'directory'
@@ -504,6 +516,8 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
           )}
         </button>
       </div>
+
+      {subTab === 'study_rooms' && <PeerStudyRoomsView />}
 
       {/* Sub-Tab 1: Feed & Shared Links */}
       {subTab === 'feed' && (

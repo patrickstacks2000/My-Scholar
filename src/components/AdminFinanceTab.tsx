@@ -49,7 +49,19 @@ export function AdminFinanceTab({
 
   const paymentsList = overview.payments ?? [];
   const pendingPayments = useMemo(
-    () => paymentsList.filter((p) => (p.status || 'pending').toLowerCase() === 'pending'),
+    () =>
+      paymentsList.filter((p) => {
+        const st = String(p.status || 'pending').toLowerCase();
+        const vst = String(p.verification_status || '').toLowerCase();
+        return (
+          (st === 'pending' || vst === 'pending_verification') &&
+          st !== 'approved' &&
+          st !== 'completed' &&
+          st !== 'rejected' &&
+          vst !== 'verified' &&
+          vst !== 'rejected'
+        );
+      }),
     [paymentsList]
   );
 
@@ -75,9 +87,9 @@ export function AdminFinanceTab({
 
   return (
     <div className="space-y-6" data-testid="admin-finance-tab">
-      {/* 0. Airtel Money Payment Approval Queue */}
+      {/* 0. General Payment Verification Queue */}
       <section
-        aria-label="Manual Mobile Money Payments Queue"
+        aria-label="General Payment Verification Requests Queue"
         className="bg-white border border-slate-200 rounded-xl overflow-hidden"
         data-testid="admin-payments-queue"
       >
@@ -85,30 +97,56 @@ export function AdminFinanceTab({
           <div className="flex items-center gap-2">
             <CreditCard className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
             <h3 className="font-display text-sm font-semibold text-slate-900">
-              Airtel Money Payment Approvals ({pendingPayments.length} pending)
+              Payment Verification Requests ({pendingPayments.length} pending)
             </h3>
           </div>
           <p className="text-xs text-slate-600">
-            Verify the Airtel Money SMS Reference before approving to activate ZMW 30/mo subscriptions or Short Courses.
+            Review submitted ZMW amounts, payment categories, purposes, and mandatory Reference / SMS codes before approving or rejecting.
           </p>
         </div>
 
         {paymentsList.length === 0 ? (
           <p className="px-5 py-6 text-xs text-slate-500">
-            No mobile money payment submissions recorded yet.
+            No payment verification requests recorded yet.
           </p>
         ) : (
           <div className="divide-y divide-slate-100">
-            {paymentsList.slice(0, 25).map((payment) => {
+            {paymentsList.slice(0, 40).map((payment) => {
               const statusLower = String(payment.status || 'pending').toLowerCase();
-              const isPending = statusLower === 'pending';
+              const verLower = String(payment.verification_status || '').toLowerCase();
+              const isVerified =
+                statusLower === 'approved' ||
+                statusLower === 'completed' ||
+                verLower === 'verified';
+              const isRejected = statusLower === 'rejected' || verLower === 'rejected';
+              const isPending = !isVerified && !isRejected;
               const busy = actingPaymentId === payment.id;
+
               const payerLabel = payment.payer
                 ? `${payment.payer.full_name || payment.payer.username} (@${payment.payer.username})`
-                : `User ${payment.user_id.slice(0, 8)}`;
-              const planLabel = payment.plan.startsWith('short_course:')
-                ? `Short Course (${payment.plan.slice('short_course:'.length).slice(0, 8)}…)`
-                : 'Unlimited Monthly (ZMW 30/mo)';
+                : `User ${String(payment.user_id || '').slice(0, 8)}`;
+
+              const planText = typeof payment.plan === 'string' ? payment.plan : '';
+              const fallbackPurpose = planText.startsWith('short_course:')
+                ? `Short Course (${planText.slice('short_course:'.length).slice(0, 8)}…)`
+                : planText.startsWith('paid_material:')
+                  ? `Paid Material (${planText.slice('paid_material:'.length).slice(0, 8)}…)`
+                  : planText === 'tier_2' || planText === 'tier_1' || planText === 'monthly'
+                    ? 'Monthly Subscription (ZMW 30/mo)'
+                    : 'General Payment Request';
+              const purposeText = payment.payment_purpose?.trim() || fallbackPurpose;
+              const categoryText = (
+                payment.payment_category ||
+                (planText.startsWith('short_course:')
+                  ? 'short_course'
+                  : planText.startsWith('paid_material:')
+                    ? 'paid_material'
+                    : planText
+                      ? 'subscription'
+                      : 'general')
+              ).replace(/_/g, ' ');
+              const refText =
+                payment.reference_code?.trim() || payment.payment_reference?.trim() || null;
 
               return (
                 <div
@@ -120,29 +158,48 @@ export function AdminFinanceTab({
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-sm text-slate-900">{payerLabel}</span>
-                      <span className="font-mono text-xs font-semibold text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-2 py-0.5">
-                        Ref: {payment.payment_reference}
-                      </span>
-                      <span className="font-mono text-xs font-semibold text-slate-900">
+                      <span className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
                         {formatZmw(payment.amount_zmw)}
                       </span>
+                      <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium capitalize text-slate-700">
+                        {categoryText}
+                      </span>
+                      {refText ? (
+                        <span className="font-mono text-xs font-semibold text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-2 py-0.5">
+                          Ref: {refText}
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded px-2 py-0.5">
+                          Missing Ref Code
+                        </span>
+                      )}
                       <span
                         className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                          statusLower === 'approved'
+                          isVerified
                             ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
-                            : statusLower === 'rejected'
+                            : isRejected
                               ? 'bg-red-50 border border-red-200 text-red-700'
                               : 'bg-amber-100 border border-amber-300 text-amber-900'
                         }`}
                       >
                         {isPending && <Clock className="h-3 w-3" aria-hidden="true" />}
-                        <span className="capitalize">{statusLower}</span>
+                        <span>
+                          {isVerified
+                            ? 'Verified'
+                            : isRejected
+                              ? 'Rejected'
+                              : 'Pending Verification'}
+                        </span>
                       </span>
                     </div>
-                    <p className="text-xs text-slate-600">
-                      {planLabel} · Airtel Phone: {payment.payer_phone || 'Not provided'}
+                    <p className="text-xs font-medium text-slate-800">
+                      Purpose: <span className="font-normal text-slate-700">{purposeText}</span>
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      {payment.payer?.email ? `${payment.payer.email} · ` : ''}
+                      {payment.payer_phone ? `Phone: ${payment.payer_phone} · ` : ''}
                       {payment.created_at
-                        ? ` · Submitted ${new Date(payment.created_at).toLocaleString()}`
+                        ? `Submitted ${new Date(payment.created_at).toLocaleString()}`
                         : ''}
                     </p>
                   </div>
@@ -169,7 +226,7 @@ export function AdminFinanceTab({
                         ) : (
                           <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                         )}
-                        <span>Approve &amp; Activate</span>
+                        <span>Approve &amp; Verify</span>
                       </button>
                     </div>
                   )}

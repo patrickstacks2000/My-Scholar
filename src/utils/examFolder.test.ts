@@ -3,11 +3,21 @@ import assert from 'node:assert/strict';
 import {
   buildExamMarkingReport,
   computeExamMaxScore,
+  computePracticeExamMetrics,
+  DEFAULT_PASS_PERCENTAGE,
+  EXAM_DIFFICULTIES,
+  EXAM_DURATION_PRESETS,
+  extractExamReportFromAttempt,
   filterPracticeExams,
   filterQuizlets,
   formatTimerSeconds,
+  getExamBlueprint,
   normalizePracticeExamQuestions,
   normalizeQuizletQuestions,
+  sanitizeAndValidatePracticeExam,
+  sanitizeAndValidateQuizlet,
+  stripUnverifiedInstitutionMentions,
+  type PracticeAttempt,
   type PracticeExam,
   type Quizlet,
 } from './examFolder';
@@ -141,3 +151,180 @@ test('formatTimerSeconds renders MM:SS and HH:MM:SS cleanly', () => {
   assert.equal(formatTimerSeconds(3665), '01:01:05');
   assert.equal(formatTimerSeconds(-4), '00:00');
 });
+
+test('sanitizeAndValidateQuizlet strips unverified school names but preserves verified institution items', () => {
+  const unverified = sanitizeAndValidateQuizlet({
+    id: 'q-unv',
+    title: 'UNILAGOS EC101: Demand Drill',
+    course_code: 'UNZA',
+    topic: 'Mulungushi Microeconomics',
+    program_id: null,
+    institution_id: null,
+    duration_mins: 999,
+    questions_json: [
+      {
+        id: '1',
+        prompt: 'At UniLagos, what shifts the demand curve?',
+        options: ['', 'Consumer income', 'Price of the good itself'],
+        correct_index: 1,
+        explanation: 'UNZA notes emphasize income shifts demand.',
+      },
+    ],
+  });
+
+  assert.equal(unverified.course_code, 'GENERAL');
+  assert.equal(/unilagos|unza|mulungushi/i.test(unverified.title), false);
+  assert.equal(/unilagos|unza|mulungushi/i.test(unverified.topic ?? ''), false);
+  assert.equal(unverified.question_count, 1);
+  assert.equal(unverified.total_marks, 1);
+  assert.equal(unverified.pass_percentage, DEFAULT_PASS_PERCENTAGE);
+  assert.equal(unverified.duration_mins, 5);
+  const qs = normalizeQuizletQuestions(unverified.questions_json);
+  assert.equal(qs[0].options.length, 2);
+  assert.equal(qs[0].correct_index, 1);
+  assert.equal(/unilagos|unza/i.test(qs[0].prompt), false);
+
+  const verified = sanitizeAndValidateQuizlet({
+    id: 'q-ver',
+    title: 'UNZA EC101 Verified Drill',
+    course_code: 'EC101',
+    topic: 'Macro Basics',
+    program_id: 'prog-1',
+    institution_id: 'inst-unza-verified',
+    questions_json: [
+      {
+        id: '1',
+        prompt: 'Verified UNZA prompt?',
+        options: ['A', 'B'],
+        correct_index: 0,
+        explanation: 'Verified explanation.',
+      },
+    ],
+  });
+  assert.equal(verified.title, 'UNZA EC101 Verified Drill');
+  assert.equal(verified.course_code, 'EC101');
+});
+
+test('sanitizeAndValidatePracticeExam recomputes marks, counts, and normalizes duration', () => {
+  const exam = sanitizeAndValidatePracticeExam({
+    id: 'e-norm',
+    title: 'UniLagos CS202 Mock Exam',
+    course_code: 'CS202',
+    academic_year: 2026,
+    duration_mins: 90, // Way too long for 1 MCQ + 1 short answer
+    program_id: null,
+    institution_id: null,
+    questions_json: [
+      {
+        id: 'm1',
+        type: 'mcq',
+        prompt: 'What is Big-O of hash lookup?',
+        options: ['O(1)', 'O(n^2)'],
+        correct_index: 0,
+        max_marks: 2,
+      },
+      {
+        id: 's1',
+        type: 'short_answer',
+        prompt: 'Explain collision resolution.',
+        max_marks: 6,
+        rubric_or_answer: 'Chaining or open addressing.',
+      },
+    ],
+  });
+
+  assert.equal(/unilagos/i.test(exam.title), false);
+  assert.equal(exam.question_count, 2);
+  assert.equal(exam.mcq_count, 1);
+  assert.equal(exam.short_answer_count, 1);
+  assert.equal(exam.total_marks, 8);
+  assert.equal(exam.duration_mins, 10);
+  assert.equal(exam.pass_percentage, DEFAULT_PASS_PERCENTAGE);
+
+  const metrics = computePracticeExamMetrics(
+    normalizePracticeExamQuestions(exam.questions_json),
+    exam.duration_mins
+  );
+  assert.equal(metrics.totalMarks, 8);
+  assert.equal(metrics.durationMins, 10);
+});
+
+test('extractExamReportFromAttempt recomputes stale totals from questionResults', () => {
+  const attempt: PracticeAttempt = {
+    id: 'att-1',
+    user_id: 'user-1',
+    attempt_type: 'practice_exam',
+    reference_id: 'e1',
+    course_code: 'EC101',
+    score_awarded: 99, // stale/bad
+    max_score: 50, // stale/bad
+    answers_json: {},
+    completed_at: '2026-12-19T00:00:00.000Z',
+    ai_feedback_json: {
+      totalScore: 99,
+      maxScore: 50,
+      percentage: 198,
+      questionResults: [
+        {
+          questionId: 'm1',
+          type: 'mcq',
+          prompt: 'Q1',
+          studentAnswerText: 'A',
+          awardedMarks: 2,
+          maxMarks: 2,
+          whatWasRight: 'Correct',
+          missedMarksExplanation: '',
+          modelKeyPointSummary: 'A',
+        },
+        {
+          questionId: 's1',
+          type: 'short_answer',
+          prompt: 'Q2',
+          studentAnswerText: 'Partial',
+          awardedMarks: 9, // over max 4 -> clamped to 4
+          maxMarks: 4,
+          whatWasRight: 'Good',
+          missedMarksExplanation: 'Minor gap',
+          modelKeyPointSummary: 'Key point',
+        },
+      ],
+    },
+  };
+
+  const report = extractExamReportFromAttempt(attempt);
+  assert.ok(report);
+  assert.equal(report.mcqScore, 2);
+  assert.equal(report.shortAnswerScore, 4);
+  assert.equal(report.totalScore, 6);
+  assert.equal(report.maxScore, 6);
+  assert.equal(report.percentage, 100);
+});
+
+test('getExamBlueprint covers all 30/45/60/90/120 duration presets and easy/medium/hard difficulties', () => {
+  assert.deepEqual([...EXAM_DURATION_PRESETS], [30, 45, 60, 90, 120]);
+  assert.deepEqual([...EXAM_DIFFICULTIES], ['easy', 'medium', 'hard']);
+
+  const easy45 = getExamBlueprint(45, 'easy');
+  assert.equal(easy45.durationMins, 45);
+  assert.equal(easy45.difficulty, 'easy');
+  assert.equal(easy45.mcqCount, 10);
+  assert.equal(easy45.shortAnswerCount, 4);
+  assert.equal(easy45.totalMarks, 26);
+
+  const hard90 = getExamBlueprint(90, 'hard');
+  assert.equal(hard90.durationMins, 90);
+  assert.equal(hard90.difficulty, 'hard');
+  assert.equal(hard90.mcqCount, 15);
+  assert.equal(hard90.shortAnswerCount, 7);
+  assert.equal(hard90.mcqMarksEach, 2);
+  assert.equal(hard90.shortAnswerMarksEach, 8);
+  assert.equal(hard90.totalMarks, 86);
+});
+
+test('stripUnverifiedInstitutionMentions removes Zambian and regional campus names from unofficial docs', () => {
+  const sample = 'Evelyn Hone & Cavendish University NIPA LMMU Cost Accounting Notes';
+  const cleaned = stripUnverifiedInstitutionMentions(sample);
+  assert.equal(/evelyn hone|cavendish|nipa|lmmu/i.test(cleaned), false);
+  assert.ok(cleaned.includes('Cost Accounting Notes'));
+});
+

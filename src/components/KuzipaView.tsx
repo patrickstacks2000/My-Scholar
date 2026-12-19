@@ -39,6 +39,7 @@ import {
 import {
   formatCategoryLabel,
   formatDurationSeconds,
+  getSavedCoursesForProfile,
   type Profile,
   type Resource,
 } from '../utils/academic';
@@ -653,9 +654,26 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
     }
   };
 
-  const firstCourseCode = resources.find((r) => r.course_code)?.course_code;
+  const savedCourses = getSavedCoursesForProfile(profile);
+  const [showAllTopics, setShowAllTopics] = useState(false);
+  const firstCourseCode =
+    (!showAllTopics && savedCourses[0]?.code) || resources.find((r) => r.course_code)?.course_code;
+  const personalizedCoursePrompts =
+    !showAllTopics && savedCourses.length > 0
+      ? savedCourses.slice(0, 3).map((course) =>
+          mode === 'study_router'
+            ? `Explain core exam concepts and build a focused revision plan for ${course.code}${
+                course.title && course.title !== course.code ? ` (${course.title})` : ''
+              }.`
+            : `Walk me through the methodology and rubric expectations for an assignment in ${course.code}${
+                course.title && course.title !== course.code ? ` (${course.title})` : ''
+              }.`
+        )
+      : null;
+
   const starterPrompts =
-    mode === 'study_router'
+    personalizedCoursePrompts ??
+    (mode === 'study_router'
       ? [
           'Explain the difference between nominal GDP and real GDP with a simple example.',
           firstCourseCode
@@ -667,7 +685,7 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
           'Break down my assignment question and suggest a clear essay outline.',
           'Explain the core method for this problem using a similar practice example.',
           'Check my understanding of the main theory required for this task.',
-        ];
+        ]);
 
   return (
     <div className="flex flex-col h-full min-h-0 min-w-0 overflow-hidden bg-white lg:bg-transparent lg:h-auto lg:overflow-visible lg:space-y-5">
@@ -1029,6 +1047,33 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
                     : 'Type your prompt or attach a PDF, text note, or photo below.'}
                 </p>
               </div>
+
+              {savedCourses.length > 0 && (
+                <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowAllTopics(false)}
+                    className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      !showAllTopics
+                        ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-[#1E3A5F]'
+                    }`}
+                  >
+                    Your Courses ({savedCourses.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowAllTopics(true)}
+                    className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      showAllTopics
+                        ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-[#1E3A5F]'
+                    }`}
+                  >
+                    All Topics
+                  </button>
+                </div>
+              )}
 
               <div className="flex gap-2 overflow-x-auto no-scrollbar pb-1 sm:grid sm:grid-cols-3 sm:gap-3 sm:overflow-visible text-left pt-1">
                 {starterPrompts.map((prompt) => (

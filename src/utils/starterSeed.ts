@@ -1,4 +1,9 @@
-import type { PracticeExam, Quizlet } from './examFolder.ts';
+import {
+  sanitizeAndValidatePracticeExam,
+  sanitizeAndValidateQuizlet,
+  type PracticeExam,
+  type Quizlet,
+} from './examFolder.ts';
 import type { ShortCourse } from './shortCourses.ts';
 
 export const STARTER_QUIZLET_IDS = {
@@ -659,8 +664,8 @@ export function buildStarterSeedPayload(): {
   shortCourses: ShortCourse[];
 } {
   return {
-    quizlets: STARTER_QUIZLETS,
-    practiceExams: STARTER_PRACTICE_EXAMS,
+    quizlets: STARTER_QUIZLETS.map((q) => sanitizeAndValidateQuizlet(q)),
+    practiceExams: STARTER_PRACTICE_EXAMS.map((e) => sanitizeAndValidatePracticeExam(e)),
     shortCourses: STARTER_SHORT_COURSES,
   };
 }

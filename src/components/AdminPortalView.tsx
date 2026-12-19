@@ -49,6 +49,7 @@ import {
   updateResourceByAdmin,
   updateShortCourseByAdmin,
   updateUserAccessByAdmin,
+  verifyPaymentRequestByAdmin,
   type AdminOverviewPayload,
   type AdminPaymentRecord,
   type AdminResourceRow,
@@ -666,15 +667,18 @@ export function AdminPortalView({
     setErrorMessage(null);
     setNoticeMessage(null);
     try {
-      const result = await decidePaymentByAdmin(tok, payment.id, decision);
+      const action = decision === 'approve' ? 'verify' : 'reject';
+      const result = await verifyPaymentRequestByAdmin(tok, payment.id, action);
       if (result.updatedProfile) {
         onProfileMutated?.(result.updatedProfile);
       }
       await loadOverview();
+      const refLabel =
+        payment.reference_code ?? payment.payment_reference ?? payment.payment_purpose ?? payment.id.slice(0, 8);
       setNoticeMessage(
         decision === 'approve'
-          ? `Approved payment Ref ${payment.payment_reference} and activated access.`
-          : `Rejected payment Ref ${payment.payment_reference}.`
+          ? `Verified payment (${refLabel}) and updated user access.`
+          : `Rejected payment request (${refLabel}).`
       );
     } catch (err) {
       setErrorMessage(

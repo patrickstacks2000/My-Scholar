@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Clock3, Lock, Send, Sparkles } from 'lucide-react';
-import { askKuzipa as askKuzipaService, submitManualCheckoutPayment } from '../lib/supabase';
+import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock3, Download, Lock, Send, Sparkles } from 'lucide-react';
+import { askKuzipa as askKuzipaService } from '../lib/supabase';
 import type { Profile } from '../utils/academic';
-import { courseApi, type StudioAssessment, type StudioQuestion } from '../utils/courseStudioApi';
-import { ENABLED_PAYMENT_METHODS, normalizeZambianPhoneInput, validateCheckoutPaymentInput } from '../utils/subscription';
+import { courseApi, CourseApiError, type StudioAssessment, type StudioQuestion } from '../utils/courseStudioApi';
+import { FINAL_EXAM_POLICY_BADGE, type ShortCourseSlide } from '../utils/shortCourses';
+import { formatPendingVerificationReceipt } from '../utils/subscription';
+import { GeneralPaymentRequestForm } from './GeneralPaymentRequestForm';
 import { MarkdownContent } from './MarkdownContent';
 
 interface PlayerModule {
@@ -16,6 +18,8 @@ interface PlayerModule {
   is_preview: boolean;
   locked: boolean;
   file_url: string | null;
+  slides?: ShortCourseSlide[];
+  worksheetOutline?: string;
 }
 
 interface PlayerCourse {
@@ -43,6 +47,8 @@ interface ActiveAttempt {
 export function CoursePlayerView({ slug, profile }: { slug: string; profile: Profile }) {
   const [course, setCourse] = useState<PlayerCourse | null>(null);
   const [activeModule, setActiveModule] = useState(0);
+  const [activeSlideIndex, setActiveSlideIndex] = useState(0);
+  const [showSpeakerNotes, setShowSpeakerNotes] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -51,13 +57,10 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
   const [remainingSeconds, setRemainingSeconds] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const submissionLock = useRef(false);
-  const [result, setResult] = useState<{ score: number; max_score: number; score_pct: number; passed: boolean; needs_review: boolean } | null>(null);
+  const [result, setResult] = useState<{ score: number; max_score: number; score_pct: number; passed: boolean; certificate_eligible?: boolean; locked?: boolean; needs_review: boolean } | null>(null);
   const [askQuestion, setAskQuestion] = useState('');
   const [askAnswer, setAskAnswer] = useState('');
   const [asking, setAsking] = useState(false);
-  const [paymentMethod, setPaymentMethod] = useState(ENABLED_PAYMENT_METHODS[0]?.id ?? 'airtel_money');
-  const [payerPhone, setPayerPhone] = useState(normalizeZambianPhoneInput(profile.phone_number));
-  const [paymentReference, setPaymentReference] = useState('');
 
   const loadCourse = async () => {
     setLoading(true);
@@ -80,11 +83,30 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
   }, [slug, profile.id]);
 
   const currentModule = course?.modules[activeModule] ?? null;
+  const currentSlides = currentModule?.slides ?? [];
+  const currentSlide =
+    currentSlides.length > 0 ? currentSlides[activeSlideIndex] ?? currentSlides[0] : null;
   const locked = Boolean(currentModule?.locked && !course?.enrolled);
   const lessonContext = useMemo(() => (course?.modules ?? [])
     .filter((module) => !module.locked)
     .map((module) => `${module.title}\n${module.content || module.summary}`)
     .join('\n\n'), [course]);
+
+  const downloadWorkbook = () => {
+    if (!course || !currentModule) return;
+    const text =
+      currentModule.worksheetOutline ||
+      `# ${course.title} — ${currentModule.title}\n\n${currentModule.content || currentModule.summary}`;
+    const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${course.slug || 'course'}-module-${activeModule + 1}-workbook.md`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
 
   const submitAnswers = async () => {
     if (!attempt || submissionLock.current) return;
@@ -92,7 +114,7 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
     setSubmitting(true);
     setError('');
     try {
-      const response = await courseApi<{ score: number; max_score: number; score_pct: number; passed: boolean; needs_review: boolean }>(
+      const response = await courseApi<{ score: number; max_score: number; score_pct: number; passed: boolean; certificate_eligible?: boolean; locked?: boolean; needs_review: boolean }>(
         `/api/course-assessments/${attempt.assessment.id}/attempts/${attempt.id}/submit`,
         { method: 'POST', body: JSON.stringify({ answers }) },
       );
@@ -100,6 +122,9 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
       setAttempt(null);
     } catch (reason) {
       submissionLock.current = false;
+      if (reason instanceof CourseApiError && reason.code === 'FINAL_EXAM_LOCKED') {
+        setAttempt(null);
+      }
       setError(reason instanceof Error ? reason.message : 'Unable to submit assessment.');
     } finally {
       setSubmitting(false);
@@ -136,34 +161,6 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
     }
   };
 
-  const submitEnrollmentRequest = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!course) return;
-    const validation = validateCheckoutPaymentInput({ paymentMethod, payerPhone, paymentReference });
-    if (validation) {
-      setError(validation);
-      return;
-    }
-    setSubmitting(true);
-    setError('');
-    try {
-      const submitted = await submitManualCheckoutPayment({
-        userId: profile.id,
-        plan: `short_course:${course.id}`,
-        amountZmw: course.price_zmw,
-        paymentMethod,
-        payerPhone,
-        paymentReference,
-      });
-      setPaymentReference('');
-      setNotice(`Payment reference ${submitted.paymentReference} submitted for verification. Enrollment unlocks after approval.`);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Unable to submit payment.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
   const askKuzipa = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!course || !askQuestion.trim() || asking) return;
@@ -195,17 +192,20 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
         <p className="text-xs font-semibold uppercase tracking-wide text-[#1E3A5F]">{course.institution_code} · {course.instructor_type === 'kuzipa' ? 'Kuzipa AI-taught' : course.instructor_display_name || 'Lecturer-led'}</p>
         <h1 className="mt-2 font-display text-3xl font-semibold text-slate-900">{course.title}</h1>
         <p className="mt-2 max-w-3xl text-sm text-slate-600">{course.summary}</p>
-        {!course.enrolled && <p className="mt-3 text-sm font-medium text-slate-700">Preview available · Full course enrollment {`ZMW ${course.price_zmw}`}</p>}
+        <span className="mt-3 inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-900">
+          {FINAL_EXAM_POLICY_BADGE}
+        </span>
+        {!course.enrolled && <p className="mt-3 text-sm font-medium text-slate-700">Preview available · Full course enrollment {`ZMW ${course.price_zmw}`} (excluded from ZMW 30 monthly subscription)</p>}
       </header>
       {error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
       {notice && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{notice}</p>}
-      {result && <div role="status" className="rounded-lg border border-slate-200 bg-white p-4 text-sm">Score: {result.score}/{result.max_score} ({result.score_pct}%). {result.needs_review ? 'Short answers are awaiting lecturer review; this score is preliminary.' : result.passed ? 'Pass score achieved.' : 'Pass score not achieved.'}</div>}
+      {result && <div role="status" className={`rounded-lg border p-4 text-sm ${result.passed ? 'border-emerald-200 bg-emerald-50 text-emerald-950' : 'border-amber-200 bg-amber-50 text-amber-950'}`}>Score: {result.score}/{result.max_score} ({result.score_pct}%). {result.needs_review ? 'Short answers are awaiting lecturer review; this score is preliminary.' : result.passed ? (result.certificate_eligible ? 'Passed (≥ 75%). Certificate unlocked!' : 'Pass score achieved.') : (result.locked ? 'Final Exam locked after 1 attempt. Pass mark (75%) not achieved; contact an administrator for a reset.' : 'Pass score not achieved.')}</div>}
 
       <div className="grid gap-5 lg:grid-cols-[270px_1fr]">
         <nav className="space-y-2 rounded-xl border border-slate-200 bg-white p-4" aria-label="Course modules">
           <h2 className="mb-2 text-sm font-semibold">Course modules</h2>
           {course.modules.map((module, index) => (
-            <button type="button" key={module.id} onClick={() => setActiveModule(index)} className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-sm ${index === activeModule ? 'border-[#1E3A5F] bg-blue-50' : 'border-slate-200'}`}>
+            <button type="button" key={module.id} onClick={() => { setActiveModule(index); setActiveSlideIndex(0); setShowSpeakerNotes(false); }} className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-sm ${index === activeModule ? 'border-[#1E3A5F] bg-blue-50' : 'border-slate-200'}`}>
               <span>{index + 1}. {module.title}</span>
               {module.locked && !course.enrolled && <Lock className="h-4 w-4 shrink-0 text-amber-700" aria-label="Locked" />}
             </button>
@@ -214,24 +214,79 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
         </nav>
 
         <div className="space-y-5">
-          <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-7">
+          <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-7 space-y-4">
             {currentModule && !locked ? <>
-              <p className="text-xs uppercase tracking-wide text-slate-500">Module {activeModule + 1} of {course.modules.length}</p>
-              <h2 className="mt-1 text-xl font-semibold text-slate-900">{currentModule.title}</h2>
-              <MarkdownContent text={currentModule.content || currentModule.summary || 'Lesson notes are not available yet.'} className="mt-4" />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs uppercase tracking-wide text-slate-500">Module {activeModule + 1} of {course.modules.length}{currentSlides.length > 0 ? ` · Slide ${activeSlideIndex + 1} of ${currentSlides.length}` : ''}</p>
+                  <h2 className="mt-1 text-xl font-semibold text-slate-900">{currentModule.title}</h2>
+                </div>
+                <button type="button" onClick={downloadWorkbook} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">
+                  <Download className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
+                  <span>Download Workbook</span>
+                </button>
+              </div>
+              {currentSlide ? (
+                <div className="space-y-3">
+                  <div className="flex gap-1.5 overflow-x-auto pb-1">
+                    {currentSlides.map((s, sIdx) => (
+                      <button key={s.id} type="button" onClick={() => setActiveSlideIndex(sIdx)} className={`rounded-md border px-2.5 py-1 text-xs font-mono ${sIdx === activeSlideIndex ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white' : 'border-slate-200 bg-slate-50 text-slate-700'}`}>
+                        {sIdx + 1}
+                      </button>
+                    ))}
+                  </div>
+                  <h3 className="text-base font-semibold text-slate-900">{currentSlide.title}</h3>
+                  <MarkdownContent text={currentSlide.body} />
+                  {currentSlide.keyPoints.length > 0 && (
+                    <ul className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1 text-sm text-slate-700 list-disc pl-6">
+                      {currentSlide.keyPoints.map((kp, kpIdx) => <li key={kpIdx}>{kp}</li>)}
+                    </ul>
+                  )}
+                  {currentSlide.speakerNotes && (
+                    <div className="rounded-lg border border-slate-200">
+                      <button type="button" onClick={() => setShowSpeakerNotes((p) => !p)} className="w-full flex items-center justify-between px-3 py-2 text-xs font-semibold text-slate-700">
+                        <span>Speaker Notes</span>
+                        {showSpeakerNotes ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                      </button>
+                      {showSpeakerNotes && <p className="px-3 pb-3 text-xs text-slate-600">{currentSlide.speakerNotes}</p>}
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+                    <button type="button" disabled={activeSlideIndex <= 0} onClick={() => setActiveSlideIndex((p) => Math.max(0, p - 1))} className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium disabled:opacity-40"><ChevronLeft className="h-3.5 w-3.5" />Prev Slide</button>
+                    <button type="button" disabled={activeSlideIndex >= currentSlides.length - 1} onClick={() => setActiveSlideIndex((p) => Math.min(currentSlides.length - 1, p + 1))} className="inline-flex items-center gap-1 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40">Next Slide<ChevronRight className="h-3.5 w-3.5" /></button>
+                  </div>
+                </div>
+              ) : (
+                <MarkdownContent text={currentModule.content || currentModule.summary || 'Lesson notes are not available yet.'} className="mt-4" />
+              )}
               {currentModule.file_url && <a href={currentModule.file_url} target="_blank" rel="noreferrer" className="mt-4 inline-block text-sm text-[#1E3A5F] underline">Open slide deck PDF{currentModule.page_count ? ` (${currentModule.page_count} pages)` : ''}</a>}
             </> : (
               <div className="py-8 text-center">
                 <Lock className="mx-auto h-7 w-7 text-amber-700" />
                 <h2 className="mt-3 text-lg font-semibold">This module is locked</h2>
-                <p className="mx-auto mt-2 max-w-lg text-sm text-slate-600">Enroll for ZMW {course.price_zmw} to access the remaining course materials and assessments.</p>
-                <form onSubmit={submitEnrollmentRequest} className="mx-auto mt-5 grid max-w-md gap-3 text-left">
-                  <select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value as typeof paymentMethod)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">{ENABLED_PAYMENT_METHODS.map((method) => <option key={method.id} value={method.id}>{method.label}</option>)}</select>
-                  <input required value={payerPhone} onChange={(e) => setPayerPhone(e.target.value)} placeholder="Mobile money number" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-                  <input required value={paymentReference} onChange={(e) => setPaymentReference(e.target.value)} placeholder="Payment reference" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-                  <button disabled={submitting} className="rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white">Submit payment for verification</button>
-                </form>
-                <button type="button" onClick={() => void loadCourse()} className="mt-3 text-xs text-[#1E3A5F] underline">Check enrollment status</button>
+                <p className="mx-auto mt-2 max-w-lg text-sm text-slate-600">Enroll for ZMW {course.price_zmw} to access the remaining course materials and assessments. Monthly ZMW 30 subscriptions do not unlock paid short courses.</p>
+                <div className="mx-auto mt-5 max-w-lg text-left">
+                  <GeneralPaymentRequestForm
+                    defaultAmountZmw={Number(course.price_zmw)}
+                    defaultCategory="short_course"
+                    defaultPurpose={`Short Course Enrollment: ${course.title}`}
+                    planHint={`short_course:${course.id}`}
+                    defaultPhone={profile.phone_number}
+                    submitLabel="Submit Payment for Verification"
+                    idPrefix="player-enroll"
+                    onSubmitted={(submitted) => {
+                      setError('');
+                      setNotice(
+                        formatPendingVerificationReceipt(
+                          Number(submitted.amount_zmw),
+                          submitted.payment_purpose || `Short Course Enrollment: ${course.title}`,
+                          submitted.reference_code ?? submitted.payment_reference
+                        )
+                      );
+                    }}
+                  />
+                </div>
+                <button type="button" onClick={() => void loadCourse()} className="mt-4 text-xs text-[#1E3A5F] underline">Check enrollment status</button>
               </div>
             )}
           </section>

@@ -17,16 +17,20 @@ import {
   getContributionStatusBadge,
   getEmbeddableVideoInfo,
   getFileKindForPreview,
+  getSavedCoursesForProfile,
   getTierDisplayInfo,
   getVideoExternalUrl,
   isAccountSuspended,
   isApprovedLecturer,
   isStudentRewardEligible,
   maskEmail,
+  MAX_VIDEO_FILE_SIZE_BYTES,
+  normalizeCourseEntries,
   normalizeResourceAttachments,
   normalizeResourceVideos,
   normalizeUsername,
   parseYouTubeUrl,
+  resourceMatchesSavedCourses,
   toSyntheticEmail,
   toYouTubeWatchUrl,
   validateCredentials,
@@ -718,4 +722,143 @@ test('student +2 days contribution reward calculates expiry accurately and preve
     }
   );
 });
+
+test('validateVideoUploadFile enforces 50 MB Supabase limit and videoSourceType upload/link validation', () => {
+  const smallVideo = new File(['data'], 'lecture.mp4', { type: 'video/mp4' });
+  assert.equal(validateVideoUploadFile(smallVideo), null);
+
+  const oversizedVideo = {
+    name: 'long-lecture.mp4',
+    type: 'video/mp4',
+    size: MAX_VIDEO_FILE_SIZE_BYTES + 1,
+  } as unknown as File;
+
+  assert.match(
+    validateVideoUploadFile(oversizedVideo) ?? '',
+    /50 MB direct upload limit.*Large-File External Link/i
+  );
+
+  assert.equal(
+    validateResourceUploadForm({
+      hubType: 'video',
+      category: 'lecture_recording',
+      institutionId: '',
+      programId: '',
+      courseCode: 'FIN101',
+      academicYear: '2026',
+      title: 'Excel Lesson Part 1',
+      file: null,
+      videoUrl: '',
+      videoFiles: [smallVideo],
+      videoSourceType: 'uploaded_file',
+      durationMinutes: '18',
+    }),
+    null
+  );
+
+  assert.match(
+    validateResourceUploadForm({
+      hubType: 'video',
+      category: 'lecture_recording',
+      institutionId: '',
+      programId: '',
+      courseCode: 'FIN101',
+      academicYear: '2026',
+      title: 'Excel Lesson Full Recording',
+      file: null,
+      videoUrl: '',
+      videoFiles: [oversizedVideo],
+      videoSourceType: 'uploaded_file',
+      durationMinutes: '120',
+    }) ?? '',
+    /50 MB direct upload limit/i
+  );
+
+  assert.equal(
+    validateResourceUploadForm({
+      hubType: 'video',
+      category: 'lecture_recording',
+      institutionId: '',
+      programId: '',
+      courseCode: 'FIN101',
+      academicYear: '2026',
+      title: 'Excel Full Recording Link',
+      file: null,
+      videoUrl: 'https://drive.google.com/file/d/1AbCdEfGhIjK/view',
+      videoSourceType: 'external_link',
+      durationMinutes: '90',
+    }),
+    null
+  );
+
+  assert.match(
+    validateResourceUploadForm({
+      hubType: 'video',
+      category: 'lecture_recording',
+      institutionId: '',
+      programId: '',
+      courseCode: 'FIN101',
+      academicYear: '2026',
+      title: 'Missing External Link',
+      file: null,
+      videoUrl: '',
+      videoSourceType: 'external_link',
+      durationMinutes: '90',
+    }) ?? '',
+    /external link to the large video file/i
+  );
+});
+
+test('normalizeCourseEntries, getSavedCoursesForProfile, and resourceMatchesSavedCourses personalize discovery', () => {
+  const normalized = normalizeCourseEntries([
+    { code: ' fin 101 ', title: 'Financial Accounting' },
+    { code: 'FIN 101', title: 'Financial Accounting' },
+    'cs110',
+  ]);
+  assert.deepEqual(normalized, [
+    { code: 'FIN 101', title: 'Financial Accounting' },
+    { code: 'CS110', title: 'CS110' },
+  ]);
+
+  const studentSaved = getSavedCoursesForProfile({
+    role: 'student',
+    enrolled_courses: [{ code: 'DAT-104', title: 'Intro to SQL' }],
+    teachable_courses: [],
+  });
+  assert.deepEqual(studentSaved, [{ code: 'DAT-104', title: 'Intro to SQL' }]);
+
+  const lecturerSaved = getSavedCoursesForProfile({
+    role: 'lecturer',
+    enrolled_courses: [],
+    teachable_courses: [{ code: 'FIN-301', title: '3-Statement Financial Modeling' }],
+  });
+  assert.deepEqual(lecturerSaved, [{ code: 'FIN-301', title: '3-Statement Financial Modeling' }]);
+
+  assert.equal(
+    resourceMatchesSavedCourses(
+      {
+        course_code: 'DAT104',
+        title: 'Relational Joins Lab',
+        category: 'lecture_notes',
+        extracted_text: 'SQL SELECT WHERE',
+      },
+      studentSaved
+    ),
+    true
+  );
+
+  assert.equal(
+    resourceMatchesSavedCourses(
+      {
+        course_code: 'BIO-400',
+        title: 'Molecular Genetics',
+        category: 'lecture_notes',
+        extracted_text: 'RNA transcription',
+      },
+      studentSaved
+    ),
+    false
+  );
+});
+
 

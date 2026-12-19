@@ -48,7 +48,16 @@ import {
   generateFallbackStudyTopics,
   parseTopicSuggestionsFromGroq,
 } from './src/utils/videoHubTopics.ts';
-import type { PracticeExam, Quizlet } from './src/utils/examFolder.ts';
+import {
+  DEFAULT_PASS_PERCENTAGE,
+  normalizeDurationPreset,
+  normalizeExamDifficulty,
+  sanitizeAndValidatePracticeExam,
+  sanitizeAndValidateQuizlet,
+  stripUnverifiedInstitutionMentions,
+  type PracticeExam,
+  type Quizlet,
+} from './src/utils/examFolder.ts';
 import {
   generatePracticeExamFast,
   generateQuizletFast,
@@ -62,6 +71,7 @@ import {
 } from './src/utils/serverRateLimit.ts';
 import { STARTER_PRACTICE_EXAMS, STARTER_QUIZLETS } from './src/utils/starterSeed.ts';
 import { dispatchWhatsAppReminder } from './server/lib/whatsappReminders.ts';
+import { assertPaidAccess } from './server/lib/entitlements.ts';
 import { supabaseAdmin } from './server/lib/supabaseAdmin.ts';
 import campaignsRunDueRouter from './server/routes/campaigns-run-due.ts';
 import directMessagesRouter from './server/routes/direct-messages.ts';
@@ -509,6 +519,31 @@ function extractCredentialBucketPath(docUrlOrPath: string): string {
     }
   }
   return trimmed.replace(/^\/+/, '');
+}
+
+const MAX_VIDEO_FILE_SIZE_BYTES = 50 * 1024 * 1024;
+
+function extractScholarFilesBucketPath(urlOrPath: string): string {
+  const trimmed = urlOrPath.trim();
+  if (!trimmed) return '';
+  const markers = [
+    '/storage/v1/object/public/scholar-files/',
+    '/storage/v1/object/sign/scholar-files/',
+    '/storage/v1/object/authenticated/scholar-files/',
+    '/storage/v1/object/scholar-files/',
+  ];
+  for (const marker of markers) {
+    const idx = trimmed.indexOf(marker);
+    if (idx !== -1) {
+      const rest = trimmed.slice(idx + marker.length).split('?')[0];
+      try {
+        return decodeURIComponent(rest);
+      } catch {
+        return rest;
+      }
+    }
+  }
+  return '';
 }
 
 function classifyGeminiError(err: unknown) {
@@ -1219,7 +1254,11 @@ async function startServer() {
         res.status(500).json({ error: 'Unable to verify payment before approval.' });
         return;
       }
-      if (pendingPayment?.status === 'pending' && pendingPayment.plan.startsWith('short_course:')) {
+      if (
+        pendingPayment?.status === 'pending' &&
+        typeof pendingPayment.plan === 'string' &&
+        pendingPayment.plan.startsWith('short_course:')
+      ) {
         const courseId = pendingPayment.plan.slice('short_course:'.length).trim();
         const { data: course, error: courseLookupError } = await supabaseAdmin
           .from('short_courses')
@@ -1323,7 +1362,7 @@ async function startServer() {
             }
             const legacyRows = (await legacyCheck.json()) as Array<Record<string, unknown>>;
             if (legacyRows.length === 0) {
-              const legacyInsert = await fetch(`${SUPABASE_URL}/rest/v1/short_course_enrollments`, {
+              let legacyInsert = await fetch(`${SUPABASE_URL}/rest/v1/short_course_enrollments`, {
                 method: 'POST',
                 headers,
                 body: JSON.stringify({
@@ -1332,8 +1371,24 @@ async function startServer() {
                   amount_paid_zmw: Number(existingRows[0].amount_zmw),
                   completed_modules: [],
                   completed_at: null,
+                  status: 'active',
+                  payment_verified: true,
+                  payment_id: paymentId,
                 }),
               });
+              if (!legacyInsert.ok) {
+                legacyInsert = await fetch(`${SUPABASE_URL}/rest/v1/short_course_enrollments`, {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({
+                    user_id: existingUserId,
+                    course_id: existingCourseId,
+                    amount_paid_zmw: Number(existingRows[0].amount_zmw),
+                    completed_modules: [],
+                    completed_at: null,
+                  }),
+                });
+              }
               if (!legacyInsert.ok) {
                 res.status(500).json({ error: 'Approved payment exists but legacy enrollment could not be restored.' });
                 return;
@@ -1433,7 +1488,7 @@ async function startServer() {
             const existingEnrolls = (await existingEnrollRes.json()) as Array<Record<string, unknown>>;
 
             if (existingEnrolls.length === 0) {
-              const legacyEnrollmentResponse = await fetch(`${SUPABASE_URL}/rest/v1/short_course_enrollments`, {
+              let legacyEnrollmentResponse = await fetch(`${SUPABASE_URL}/rest/v1/short_course_enrollments`, {
                 method: 'POST',
                 headers,
                 body: JSON.stringify({
@@ -1442,13 +1497,58 @@ async function startServer() {
                   amount_paid_zmw: amountZmw > 0 ? amountZmw : Number(course?.price_zmw) || 25,
                   completed_modules: [],
                   completed_at: null,
+                  status: 'active',
+                  payment_verified: true,
+                  payment_id: paymentId,
                 }),
               });
               if (!legacyEnrollmentResponse.ok) {
+                legacyEnrollmentResponse = await fetch(`${SUPABASE_URL}/rest/v1/short_course_enrollments`, {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({
+                    user_id: userId,
+                    course_id: courseId,
+                    amount_paid_zmw: amountZmw > 0 ? amountZmw : Number(course?.price_zmw) || 25,
+                    completed_modules: [],
+                    completed_at: null,
+                  }),
+                });
+              }
+              if (!legacyEnrollmentResponse.ok) {
                 throw new Error('Payment was approved but the legacy enrollment could not be activated.');
               }
+            } else {
+              await supabaseAdmin
+                .from('short_course_enrollments')
+                .update({
+                  status: 'active',
+                  payment_verified: true,
+                  payment_id: paymentId,
+                })
+                .eq('user_id', userId)
+                .eq('course_id', courseId);
             }
-
+          }
+        } else if (
+          payment.payment_category === 'paid_material' ||
+          plan.startsWith('paid_material:')
+        ) {
+          const resourceId = plan.startsWith('paid_material:')
+            ? plan.slice('paid_material:'.length).trim()
+            : '';
+          if (resourceId && /^[A-Za-z0-9-]+$/.test(resourceId)) {
+            await supabaseAdmin.from('paid_material_unlocks').upsert(
+              {
+                user_id: userId,
+                resource_id: resourceId,
+                payment_id: paymentId,
+                verified: true,
+                verified_by: auth.username || 'Admin',
+                verified_at: nowIso,
+              },
+              { onConflict: 'user_id,resource_id' }
+            );
           }
         }
       }
@@ -2020,7 +2120,12 @@ async function startServer() {
 
     const { key } = getSupabaseServerKey();
     const attachmentsJson = Array.isArray(body.attachments_json) ? body.attachments_json : [];
-    const playlistItemsJson = Array.isArray(body.playlist_items_json) ? body.playlist_items_json : [];
+    const playlistItemsJson =
+      hubType === 'video'
+        ? []
+        : Array.isArray(body.playlist_items_json)
+          ? body.playlist_items_json
+          : [];
     const courseCode =
       typeof body.course_code === 'string' ? body.course_code.trim().toUpperCase() : '';
     const mediaUrl =
@@ -2029,6 +2134,57 @@ async function startServer() {
         : 'https://myscholar.app';
     const videoUrl = typeof body.video_url === 'string' ? body.video_url.trim() : null;
     const externalUrl = typeof body.external_url === 'string' ? body.external_url.trim() : null;
+
+    const rawFileSize =
+      body.file_size_bytes !== undefined && body.file_size_bytes !== null
+        ? Number(body.file_size_bytes)
+        : null;
+    const fileSizeBytes =
+      rawFileSize !== null && Number.isFinite(rawFileSize) && rawFileSize >= 0
+        ? Math.round(rawFileSize)
+        : null;
+
+    const inferredSourceType: 'uploaded_file' | 'external_link' | null =
+      hubType === 'video'
+        ? body.source_type === 'external_link'
+          ? 'external_link'
+          : body.source_type === 'uploaded_file'
+            ? 'uploaded_file'
+            : extractScholarFilesBucketPath(mediaUrl) || extractScholarFilesBucketPath(videoUrl || '')
+              ? 'uploaded_file'
+              : 'external_link'
+        : null;
+
+    if (hubType === 'video') {
+      if (
+        inferredSourceType === 'uploaded_file' &&
+        fileSizeBytes !== null &&
+        fileSizeBytes > MAX_VIDEO_FILE_SIZE_BYTES
+      ) {
+        res.status(413).json({
+          error:
+            'Uploaded video files must be 50 MB or less. Use the Large-File External Link option for files over 50 MB.',
+          code: 'VIDEO_TOO_LARGE',
+        });
+        return;
+      }
+
+      if (inferredSourceType === 'external_link') {
+        const candidateLink = externalUrl || videoUrl || (mediaUrl !== 'https://myscholar.app' ? mediaUrl : '');
+        if (!/^https?:\/\//i.test(candidateLink)) {
+          res.status(400).json({
+            error: 'Provide a valid HTTP/HTTPS link for external video resources.',
+          });
+          return;
+        }
+      }
+    }
+
+    const isPaid = body.is_paid === true;
+    const rawPriceZmw = Number(body.price_zmw ?? 0);
+    const priceZmw = isPaid && Number.isFinite(rawPriceZmw) && rawPriceZmw > 0
+      ? Math.round(rawPriceZmw * 100) / 100
+      : 0;
 
     // Duplicate guard for contributions and hub resources (SHA-256 hash, file name + course code, OR URL)
     try {
@@ -2156,7 +2312,13 @@ async function startServer() {
       is_demo: false,
     };
 
-    const fullPayload = fileSha256 ? { ...basePayload, file_sha256: fileSha256 } : basePayload;
+    const fullPayload: Record<string, unknown> = {
+      ...basePayload,
+      ...(fileSha256 ? { file_sha256: fileSha256 } : {}),
+      ...(inferredSourceType ? { source_type: inferredSourceType } : {}),
+      ...(fileSizeBytes !== null ? { file_size_bytes: fileSizeBytes } : {}),
+      ...(isPaid ? { is_paid: true, price_zmw: priceZmw } : {}),
+    };
 
     try {
       let insertRes = await fetch(`${SUPABASE_URL}/rest/v1/resources`, {
@@ -2185,10 +2347,13 @@ async function startServer() {
           return;
         }
         if (
-          fileSha256 &&
-          (errPayload.code === '42703' ||
-            errPayload.code === 'PGRST204' ||
-            errMsg.includes('file_sha256'))
+          errPayload.code === '42703' ||
+          errPayload.code === 'PGRST204' ||
+          errMsg.includes('file_sha256') ||
+          errMsg.includes('source_type') ||
+          errMsg.includes('file_size_bytes') ||
+          errMsg.includes('is_paid') ||
+          errMsg.includes('price_zmw')
         ) {
           insertRes = await fetch(`${SUPABASE_URL}/rest/v1/resources`, {
             method: 'POST',
@@ -2304,6 +2469,166 @@ async function startServer() {
       res.json({ topics: fallbackTopics });
     } finally {
       clearTimeout(timeoutId);
+    }
+  });
+
+  // Authenticated signed playback URL for approved Video Hub uploads (+ external link resolution)
+  app.get('/api/video-hub/playback/:resourceId', async (req: Request, res: Response) => {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid) {
+      res.status(401).json({ error: 'Please sign in to play Video Hub resources.' });
+      return;
+    }
+
+    const resourceId = String(req.params.resourceId || '').trim();
+    if (!resourceId || !/^[A-Za-z0-9-]+$/.test(resourceId)) {
+      res.status(400).json({ error: 'Invalid video resource ID.' });
+      return;
+    }
+
+    try {
+      const { data: row, error } = await supabaseAdmin
+        .from('resources')
+        .select('*')
+        .eq('id', resourceId)
+        .eq('hub_type', 'video')
+        .maybeSingle();
+
+      if (error || !row) {
+        res.status(404).json({ error: 'Video resource not found.' });
+        return;
+      }
+
+      const isOwner =
+        !identity.isAdmin &&
+        Boolean(identity.userId) &&
+        (row.submitted_by_user_id === identity.userId ||
+          row.contributor_id === identity.userId ||
+          row.uploaded_by === identity.userId);
+
+      if (row.approval_status !== 'approved' && !identity.isAdmin && !isOwner) {
+        res.status(403).json({
+          error: 'This video is pending moderation approval and cannot be played yet.',
+        });
+        return;
+      }
+
+      if (row.is_paid === true) {
+        const paidCheck = await assertPaidAccess(identity, {
+          requiresPaidMaterial: resourceId,
+        });
+        if (!paidCheck.allowed) {
+          res.status(paidCheck.status).json({ error: paidCheck.error, code: paidCheck.code });
+          return;
+        }
+      }
+
+      const sourceUrl = String(row.video_url || row.media_url || row.external_url || '').trim();
+      const attachments = Array.isArray(row.attachments_json)
+        ? (row.attachments_json as Array<{ url?: string }>)
+        : [];
+      const attachmentUrl = attachments.find((a) => typeof a?.url === 'string' && a.url.trim())?.url?.trim() || '';
+      const storagePath =
+        extractScholarFilesBucketPath(sourceUrl) || extractScholarFilesBucketPath(attachmentUrl);
+
+      if (storagePath) {
+        const { data: signed, error: signErr } = await supabaseAdmin.storage
+          .from('scholar-files')
+          .createSignedUrl(storagePath, 3600);
+        if (signErr || !signed?.signedUrl) {
+          res.status(500).json({ error: 'Unable to generate signed playback URL.' });
+          return;
+        }
+        res.json({
+          source_type: 'uploaded_file',
+          signedUrl: signed.signedUrl,
+          expiresIn: 3600,
+          file_size_bytes: typeof row.file_size_bytes === 'number' ? row.file_size_bytes : null,
+        });
+        return;
+      }
+
+      res.json({
+        source_type: 'external_link',
+        externalUrl: row.external_url || row.video_url || row.media_url || null,
+        file_size_bytes: typeof row.file_size_bytes === 'number' ? row.file_size_bytes : null,
+      });
+    } catch (err) {
+      logServerError('videoHub.playback', err);
+      res.status(500).json({ error: 'Unable to load video playback URL.' });
+    }
+  });
+
+  // Strict entitlement check + signed access for paid File Hub / study materials
+  app.get('/api/resources/:resourceId/access', async (req: Request, res: Response) => {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid) {
+      res.status(401).json({ error: 'Please sign in to access this study resource.' });
+      return;
+    }
+
+    const resourceId = String(req.params.resourceId || '').trim();
+    if (!resourceId || !/^[A-Za-z0-9-]+$/.test(resourceId)) {
+      res.status(400).json({ error: 'Invalid resource ID.' });
+      return;
+    }
+
+    try {
+      const { data: row, error } = await supabaseAdmin
+        .from('resources')
+        .select('*')
+        .eq('id', resourceId)
+        .maybeSingle();
+
+      if (error || !row) {
+        res.status(404).json({ error: 'Resource not found.' });
+        return;
+      }
+
+      const isOwner =
+        !identity.isAdmin &&
+        Boolean(identity.userId) &&
+        (row.submitted_by_user_id === identity.userId ||
+          row.contributor_id === identity.userId ||
+          row.uploaded_by === identity.userId);
+
+      if (row.approval_status !== 'approved' && !identity.isAdmin && !isOwner) {
+        res.status(403).json({ error: 'This resource is awaiting moderation approval.' });
+        return;
+      }
+
+      if (row.is_paid === true) {
+        const paidCheck = await assertPaidAccess(identity, {
+          requiresPaidMaterial: resourceId,
+        });
+        if (!paidCheck.allowed) {
+          res.status(paidCheck.status).json({ error: paidCheck.error, code: paidCheck.code });
+          return;
+        }
+      }
+
+      const candidateUrl = String(row.media_url || row.external_url || row.video_url || '').trim();
+      const storagePath = extractScholarFilesBucketPath(candidateUrl);
+      if (storagePath) {
+        const { data: signed } = await supabaseAdmin.storage
+          .from('scholar-files')
+          .createSignedUrl(storagePath, 3600);
+        res.json({
+          allowed: true,
+          signedUrl: signed?.signedUrl || candidateUrl,
+          is_paid: row.is_paid === true,
+        });
+        return;
+      }
+
+      res.json({
+        allowed: true,
+        externalUrl: row.external_url || candidateUrl,
+        is_paid: row.is_paid === true,
+      });
+    } catch (err) {
+      logServerError('resources.access', err);
+      res.status(500).json({ error: 'Unable to verify resource access.' });
     }
   });
 
@@ -3109,7 +3434,79 @@ async function startServer() {
       if (dbRes.ok) {
         const rows = (await dbRes.json()) as Array<Record<string, unknown>>;
         if (Array.isArray(rows) && rows.length > 0) {
-          res.json({ starterSets: rows });
+          const normalizedRows = rows.map((row) => {
+            const setType = String(row.set_type ?? '');
+            const hasVerifiedInstitution =
+              typeof row.institution_id === 'string' && row.institution_id.trim().length > 0;
+
+            if (setType === 'quizlet') {
+              const sanitized = sanitizeAndValidateQuizlet({
+                id: String(row.id ?? ''),
+                title: String(row.title ?? 'Revision Quizlet'),
+                course_code: String(row.course_code ?? 'GENERAL'),
+                topic: typeof row.topic === 'string' ? row.topic : null,
+                program_id: typeof row.program_id === 'string' ? row.program_id : null,
+                institution_id: hasVerifiedInstitution ? String(row.institution_id) : null,
+                duration_mins:
+                  typeof row.duration_mins === 'number' ? row.duration_mins : undefined,
+                questions_json: row.payload_json,
+                created_at: typeof row.created_at === 'string' ? row.created_at : undefined,
+              });
+              return {
+                ...row,
+                institution_tag: hasVerifiedInstitution ? row.institution_tag ?? null : null,
+                course_code: sanitized.course_code,
+                title: sanitized.title,
+                topic: sanitized.topic,
+                duration_mins: sanitized.duration_mins,
+                question_count: sanitized.question_count,
+                total_marks: sanitized.total_marks,
+                pass_percentage: sanitized.pass_percentage,
+                payload_json: sanitized.questions_json,
+              };
+            }
+
+            if (setType === 'practice_exam') {
+              const sanitized = sanitizeAndValidatePracticeExam({
+                id: String(row.id ?? ''),
+                title: String(row.title ?? 'Practice Exam'),
+                course_code: String(row.course_code ?? 'GENERAL'),
+                academic_year:
+                  typeof row.academic_year === 'number' ? row.academic_year : null,
+                duration_mins:
+                  typeof row.duration_mins === 'number' ? row.duration_mins : null,
+                program_id: typeof row.program_id === 'string' ? row.program_id : null,
+                institution_id: hasVerifiedInstitution ? String(row.institution_id) : null,
+                questions_json: row.payload_json,
+                created_at: typeof row.created_at === 'string' ? row.created_at : undefined,
+              });
+              const cleanTopic =
+                typeof row.topic === 'string'
+                  ? (hasVerifiedInstitution
+                      ? row.topic.trim()
+                      : stripUnverifiedInstitutionMentions(row.topic)) || sanitized.title
+                  : sanitized.title;
+              return {
+                ...row,
+                institution_tag: hasVerifiedInstitution ? row.institution_tag ?? null : null,
+                course_code: sanitized.course_code,
+                title: sanitized.title,
+                topic: cleanTopic,
+                duration_mins: sanitized.duration_mins,
+                question_count: sanitized.question_count,
+                mcq_count: sanitized.mcq_count,
+                short_answer_count: sanitized.short_answer_count,
+                total_marks: sanitized.total_marks,
+                pass_percentage: sanitized.pass_percentage,
+                payload_json: sanitized.questions_json,
+              };
+            }
+
+            // Leave short_course rows and any other types completely untouched
+            return row;
+          });
+
+          res.json({ starterSets: normalizedRows });
           return;
         }
       }
@@ -3119,28 +3516,42 @@ async function startServer() {
 
     res.json({
       starterSets: [
-        ...STARTER_QUIZLETS.map((q) => ({
-          id: q.id,
-          set_type: 'quizlet',
-          institution_tag: 'UNZA',
-          course_code: q.course_code,
-          title: q.title,
-          topic: q.topic,
-          duration_mins: 15,
-          payload_json: q.questions_json,
-          created_at: q.created_at,
-        })),
-        ...STARTER_PRACTICE_EXAMS.map((e) => ({
-          id: e.id,
-          set_type: 'practice_exam',
-          institution_tag: 'UNZA',
-          course_code: e.course_code,
-          title: e.title,
-          topic: e.title,
-          duration_mins: e.duration_mins,
-          payload_json: e.questions_json,
-          created_at: e.created_at,
-        })),
+        ...STARTER_QUIZLETS.map((q) => {
+          const sanitized = sanitizeAndValidateQuizlet(q);
+          return {
+            id: sanitized.id,
+            set_type: 'quizlet',
+            institution_tag: null,
+            course_code: sanitized.course_code,
+            title: sanitized.title,
+            topic: sanitized.topic,
+            duration_mins: sanitized.duration_mins,
+            question_count: sanitized.question_count,
+            total_marks: sanitized.total_marks,
+            pass_percentage: sanitized.pass_percentage,
+            payload_json: sanitized.questions_json,
+            created_at: sanitized.created_at,
+          };
+        }),
+        ...STARTER_PRACTICE_EXAMS.map((e) => {
+          const sanitized = sanitizeAndValidatePracticeExam(e);
+          return {
+            id: sanitized.id,
+            set_type: 'practice_exam',
+            institution_tag: null,
+            course_code: sanitized.course_code,
+            title: sanitized.title,
+            topic: sanitized.title,
+            duration_mins: sanitized.duration_mins,
+            question_count: sanitized.question_count,
+            mcq_count: sanitized.mcq_count,
+            short_answer_count: sanitized.short_answer_count,
+            total_marks: sanitized.total_marks,
+            pass_percentage: sanitized.pass_percentage,
+            payload_json: sanitized.questions_json,
+            created_at: sanitized.created_at,
+          };
+        }),
       ],
     });
   });
@@ -3158,11 +3569,21 @@ async function startServer() {
       return;
     }
 
-    const body = (req.body ?? {}) as { title?: string; courseCode?: string; summary?: string };
+    const body = (req.body ?? {}) as {
+      title?: string;
+      courseCode?: string;
+      summary?: string;
+      moduleTitle?: string;
+      durationWeeks?: number;
+    };
     const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
     const courseCode =
       typeof body.courseCode === 'string' ? body.courseCode.trim().toUpperCase().slice(0, 30) : 'GENERAL';
-    const summary = typeof body.summary === 'string' ? body.summary.trim().slice(0, 400) : '';
+    const summary = typeof body.summary === 'string' ? body.summary.trim().slice(0, 500) : '';
+    const moduleTitle = typeof body.moduleTitle === 'string' ? body.moduleTitle.trim().slice(0, 140) : '';
+    const durationWeeks = Number(body.durationWeeks) >= 6 ? 6 : 3;
+    const batchOneCount = durationWeeks >= 6 ? 8 : 7;
+    const batchTwoCount = durationWeeks >= 6 ? 8 : 7;
 
     if (!title) {
       res.status(400).json({ error: 'Provide a short course title before generating slides.' });
@@ -3176,19 +3597,42 @@ async function startServer() {
       return;
     }
 
-    const systemPrompt = [
-      'You are Kuzipa, a university curriculum designer for My Scholar in Zambia.',
-      'Generate 6 crisp teaching slides for a university short course.',
-      'Use plain clean text in bullet points with ZERO raw markdown hashes (#) or double asterisks (**).',
-      'Output ONLY JSON matching: {"slides":[{"title":"string","body":"string","keyPoints":["string"]}]}',
-    ].join('\n');
-    const userPrompt = `Course Code: ${courseCode}\nShort Course Title: ${title}\nSummary: ${summary || title}`;
+    const requestSlideBatch = async (
+      batchLabel: string,
+      batchInstructions: string,
+      includeWorksheet: boolean
+    ): Promise<{
+      slides: Array<{
+        title: string;
+        sectionType: string;
+        body: string;
+        keyPoints: string[];
+        speakerNotes: string;
+      }>;
+      worksheetOutline?: string;
+    }> => {
+      const systemPrompt = [
+        'You are Kuzipa, a curriculum designer for My Scholar.',
+        'Generate rich, university-grade, neutral course-scoped slides with zero unverified institution names.',
+        'Use clean text with ZERO raw markdown hashes (#) or double asterisks (**).',
+        includeWorksheet
+          ? 'Output ONLY JSON matching: {"slides":[{"title":"string","sectionType":"objectives|concepts|worked_example|pitfalls|checklist|exercise|summary","body":"detailed paragraph(s)","keyPoints":["3-4 crisp bullets"],"speakerNotes":"detailed lecturer guidance"}],"worksheetOutline":"step-by-step downloadable checklist and practice template"}'
+          : 'Output ONLY JSON matching: {"slides":[{"title":"string","sectionType":"objectives|concepts|worked_example|pitfalls|checklist|exercise|summary","body":"detailed paragraph(s)","keyPoints":["3-4 crisp bullets"],"speakerNotes":"detailed lecturer guidance"}]}',
+      ].join('\n');
+      const userPrompt = [
+        `Course Code: ${courseCode}`,
+        `Course Title: ${title}`,
+        moduleTitle ? `Module Focus: ${moduleTitle}` : '',
+        `Summary: ${summary || title}`,
+        `Batch (${batchLabel}): ${batchInstructions}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
 
-    try {
       let rawText = '';
       if (groqKey) {
         const controller = new AbortController();
-        const tid = setTimeout(() => controller.abort(), 10_000);
+        const tid = setTimeout(() => controller.abort(), 14_000);
         try {
           const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
             method: 'POST',
@@ -3203,7 +3647,7 @@ async function startServer() {
                 { role: 'user', content: userPrompt },
               ],
               temperature: 0.25,
-              max_tokens: 1500,
+              max_tokens: 3200,
               response_format: { type: 'json_object' },
             }),
             signal: controller.signal,
@@ -3228,28 +3672,73 @@ async function startServer() {
       }
 
       const parsed = JSON.parse(rawText || '{"slides":[]}') as {
-        slides?: Array<{ title?: string; body?: string; keyPoints?: string[] }>;
+        slides?: Array<{
+          title?: string;
+          sectionType?: string;
+          body?: string;
+          keyPoints?: string[];
+          speakerNotes?: string;
+        }>;
+        worksheetOutline?: string;
       };
-      const cleanSlides = Array.isArray(parsed.slides)
+
+      const slides = Array.isArray(parsed.slides)
         ? parsed.slides
             .filter((s) => s && typeof s.title === 'string' && typeof s.body === 'string')
-            .slice(0, 8)
-            .map((s, idx) => ({
-              id: `slide-${idx + 1}`,
+            .map((s) => ({
               title: s.title!.replace(/^#{1,6}\s*|\*\*/g, '').trim(),
+              sectionType:
+                typeof s.sectionType === 'string' ? s.sectionType.trim() : 'concepts',
               body: s.body!.replace(/^#{1,6}\s*|\*\*/g, '').trim(),
               keyPoints: Array.isArray(s.keyPoints)
-                ? s.keyPoints.map((kp) => String(kp).replace(/^#{1,6}\s*|\*\*/g, '').trim()).filter(Boolean)
+                ? s.keyPoints
+                    .map((kp) => String(kp).replace(/^#{1,6}\s*|\*\*/g, '').trim())
+                    .filter(Boolean)
                 : [],
+              speakerNotes:
+                typeof s.speakerNotes === 'string'
+                  ? s.speakerNotes.replace(/^#{1,6}\s*|\*\*/g, '').trim()
+                  : '',
             }))
         : [];
+
+      return {
+        slides,
+        worksheetOutline:
+          typeof parsed.worksheetOutline === 'string'
+            ? parsed.worksheetOutline.replace(/^#{1,6}\s*|\*\*/g, '').trim()
+            : undefined,
+      };
+    };
+
+    try {
+      const [batch1, batch2] = await Promise.all([
+        requestSlideBatch(
+          'Part 1: Foundations & Worked Examples',
+          `Generate exactly ${batchOneCount} slides covering: (1) Learning objectives & prerequisites, (2-4) Core concept walkthroughs & frameworks, and (5-${batchOneCount}) Worked numerical, formula, or code step-by-step examples.`,
+          false
+        ),
+        requestSlideBatch(
+          'Part 2: Edge Cases, Checklists & Synthesis',
+          `Generate exactly ${batchTwoCount} slides covering: (1-2) Edge cases & common pitfalls, (3-4) Audit & verification checklists, (5-6) Applied mini-exercise & discussion prompts, and (7-${batchTwoCount}) Executive summary & next-step takeaways. Also include worksheetOutline.`,
+          true
+        ),
+      ]);
+
+      const cleanSlides = [...batch1.slides, ...batch2.slides].slice(0, 22).map((s, idx) => ({
+        id: `slide-${idx + 1}`,
+        ...s,
+      }));
 
       if (cleanSlides.length === 0) {
         res.status(502).json({ error: 'Unable to structure slides cleanly. Please try again.' });
         return;
       }
 
-      res.json({ slides: cleanSlides });
+      res.json({
+        slides: cleanSlides,
+        worksheetOutline: batch2.worksheetOutline || '',
+      });
     } catch (err) {
       logServerError('shortCourses.generateSlides', err);
       res.status(502).json({ error: 'AI slide generation could not complete right now.' });
@@ -3363,11 +3852,19 @@ async function startServer() {
       }));
 
     if (items.length === 0) {
-      res.json({ results: [] });
+      res.json({
+        results: [],
+        totalAwardedMarks: 0,
+        totalMaxMarks: 0,
+        percentage: 0,
+        passPercentage: DEFAULT_PASS_PERCENTAGE,
+      });
       return;
     }
 
-    const examTitle = typeof body.examTitle === 'string' ? body.examTitle.trim() : 'Practice Exam';
+    const examTitle =
+      stripUnverifiedInstitutionMentions(typeof body.examTitle === 'string' ? body.examTitle.trim() : '') ||
+      'Practice Exam';
     const courseCode = typeof body.courseCode === 'string' ? body.courseCode.trim().toUpperCase() : 'GENERAL';
 
     try {
@@ -3380,7 +3877,19 @@ async function startServer() {
         groqModel: process.env.GROQ_MODEL?.trim(),
         geminiModel: KUZIPA_MODEL,
       });
-      res.json({ results });
+      const totalAwardedMarks = Math.round(
+        results.reduce((sum, r) => sum + Math.min(r.maxMarks, Math.max(0, Number(r.awardedMarks) || 0)), 0) * 10
+      ) / 10;
+      const totalMaxMarks = results.reduce((sum, r) => sum + Math.max(1, Math.round(Number(r.maxMarks) || 1)), 0);
+      const percentage = totalMaxMarks > 0 ? Math.round((totalAwardedMarks / totalMaxMarks) * 100) : 0;
+
+      res.json({
+        results,
+        totalAwardedMarks,
+        totalMaxMarks,
+        percentage,
+        passPercentage: DEFAULT_PASS_PERCENTAGE,
+      });
     } catch (err) {
       const mapped = classifyGeminiError(err);
       res.status(mapped.status).json({
@@ -3411,9 +3920,10 @@ async function startServer() {
       return;
     }
 
-    const body = (req.body ?? {}) as { topic?: string; courseCode?: string };
+    const body = (req.body ?? {}) as { topic?: string; courseCode?: string; programName?: string };
     const rawTopic = typeof body.topic === 'string' ? body.topic.trim().slice(0, 150) : '';
     const rawCourse = typeof body.courseCode === 'string' ? body.courseCode.trim().toUpperCase().slice(0, 30) : '';
+    const programName = typeof body.programName === 'string' ? body.programName.trim().slice(0, 100) : null;
 
     const topic = rawTopic || 'Core University Study Concepts';
     const courseCode = rawCourse || 'GENERAL';
@@ -3422,13 +3932,14 @@ async function startServer() {
       const generated = await generateQuizletFast({
         topic,
         courseCode,
+        programName,
         groqKey,
         geminiKey,
         groqModel: process.env.GROQ_MODEL?.trim(),
         geminiModel: KUZIPA_MODEL,
       });
 
-      const fallbackQuizlet: Quizlet = {
+      const fallbackQuizlet = sanitizeAndValidateQuizlet({
         id: crypto.randomUUID(),
         title: generated.title,
         course_code: generated.courseCode,
@@ -3437,17 +3948,17 @@ async function startServer() {
         institution_id: null,
         questions_json: generated.questions,
         created_at: new Date().toISOString(),
-      };
+      });
 
       // Background / non-blocking attempt to persist to Supabase
       try {
         const { key } = getSupabaseServerKey();
         const insertPayload = {
-          title: generated.title,
-          course_code: generated.courseCode,
-          topic: generated.topic,
-          questions_json: generated.questions,
-          created_at: new Date().toISOString(),
+          title: fallbackQuizlet.title,
+          course_code: fallbackQuizlet.course_code,
+          topic: fallbackQuizlet.topic,
+          questions_json: fallbackQuizlet.questions_json,
+          created_at: fallbackQuizlet.created_at,
         };
 
         const insertRes = await fetch(`${SUPABASE_URL}/rest/v1/quizlets`, {
@@ -3464,7 +3975,7 @@ async function startServer() {
         if (insertRes.ok) {
           const rows = (await insertRes.json()) as Array<Quizlet>;
           if (Array.isArray(rows) && rows[0]) {
-            res.json({ quizlet: rows[0] });
+            res.json({ quizlet: sanitizeAndValidateQuizlet(rows[0]) });
             return;
           }
         }
@@ -3503,48 +4014,63 @@ async function startServer() {
       return;
     }
 
-    const body = (req.body ?? {}) as { topic?: string; courseCode?: string };
+    const body = (req.body ?? {}) as {
+      topic?: string;
+      courseCode?: string;
+      programName?: string;
+      durationMins?: number;
+      duration_mins?: number;
+      difficulty?: string;
+    };
     const rawTopic = typeof body.topic === 'string' ? body.topic.trim().slice(0, 150) : '';
     const rawCourse = typeof body.courseCode === 'string' ? body.courseCode.trim().toUpperCase().slice(0, 30) : '';
+    const programName = typeof body.programName === 'string' ? body.programName.trim().slice(0, 100) : null;
+    const durationMins = normalizeDurationPreset(body.durationMins ?? body.duration_mins ?? 30);
+    const difficulty = normalizeExamDifficulty(body.difficulty);
 
-    const topic = rawTopic || 'University Exam Topics';
+    const topic = rawTopic || 'Core Course Exam Topics';
     const courseCode = rawCourse || 'GENERAL';
 
     try {
       const generated = await generatePracticeExamFast({
         topic,
         courseCode,
+        programName,
+        durationMins,
+        difficulty,
         groqKey,
         geminiKey,
         groqModel: process.env.GROQ_MODEL?.trim(),
         geminiModel: KUZIPA_MODEL,
       });
 
-      const fallbackExam: PracticeExam = {
+      const fallbackExam = sanitizeAndValidatePracticeExam({
         id: crypto.randomUUID(),
         title: generated.title,
         course_code: generated.courseCode,
         academic_year: generated.academicYear,
         duration_mins: generated.durationMins,
+        difficulty: generated.difficulty,
         program_id: null,
         institution_id: null,
         questions_json: generated.questions,
         created_at: new Date().toISOString(),
-      };
+      });
 
       // Background / non-blocking attempt to persist to Supabase
       try {
         const { key } = getSupabaseServerKey();
         const insertPayload = {
-          title: generated.title,
-          course_code: generated.courseCode,
-          academic_year: generated.academicYear,
-          duration_mins: generated.durationMins,
-          questions_json: generated.questions,
-          created_at: new Date().toISOString(),
+          title: fallbackExam.title,
+          course_code: fallbackExam.course_code,
+          academic_year: fallbackExam.academic_year,
+          duration_mins: fallbackExam.duration_mins,
+          difficulty: fallbackExam.difficulty ?? difficulty,
+          questions_json: fallbackExam.questions_json,
+          created_at: fallbackExam.created_at,
         };
 
-        const insertRes = await fetch(`${SUPABASE_URL}/rest/v1/practice_exams`, {
+        let insertRes = await fetch(`${SUPABASE_URL}/rest/v1/practice_exams`, {
           method: 'POST',
           headers: {
             apikey: key,
@@ -3555,10 +4081,29 @@ async function startServer() {
           body: JSON.stringify(insertPayload),
         });
 
+        if (!insertRes.ok) {
+          const { difficulty: _omitDiff, ...legacyPayload } = insertPayload;
+          insertRes = await fetch(`${SUPABASE_URL}/rest/v1/practice_exams`, {
+            method: 'POST',
+            headers: {
+              apikey: key,
+              Authorization: `Bearer ${key}`,
+              'Content-Type': 'application/json',
+              Prefer: 'return=representation',
+            },
+            body: JSON.stringify(legacyPayload),
+          });
+        }
+
         if (insertRes.ok) {
           const rows = (await insertRes.json()) as Array<PracticeExam>;
           if (Array.isArray(rows) && rows[0]) {
-            res.json({ exam: rows[0] });
+            res.json({
+              exam: sanitizeAndValidatePracticeExam({
+                ...rows[0],
+                difficulty: rows[0].difficulty ?? fallbackExam.difficulty ?? difficulty,
+              }),
+            });
             return;
           }
         }
@@ -4141,6 +4686,418 @@ async function startServer() {
     }
   });
 
+  // Submit a general manual-verification payment request (no strict tier/amount lock, mandatory reference_code)
+  app.post('/api/payments/request', async (req: Request, res: Response) => {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid || !identity.userId) {
+      res.status(401).json({ error: 'Please sign in to submit a payment request.' });
+      return;
+    }
+
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const userId =
+        identity.isAdmin && typeof body.user_id === 'string' && body.user_id.trim()
+          ? body.user_id.trim()
+          : !identity.isAdmin
+            ? identity.userId
+            : '';
+
+      const rawAmount = Number(body.amount_zmw ?? body.amount);
+      const paymentPurpose = String(body.payment_purpose ?? body.purpose ?? '').trim().slice(0, 300);
+      const rawCategory = String(body.payment_category ?? 'general').trim().toLowerCase();
+      const paymentCategory = [
+        'subscription',
+        'short_course',
+        'paid_material',
+        'exam_unlock',
+        'general',
+      ].includes(rawCategory)
+        ? rawCategory
+        : 'general';
+
+      const referenceCode = String(
+        body.reference_code ?? body.sms_code ?? body.payment_reference ?? ''
+      )
+        .trim()
+        .slice(0, 120);
+
+      if (!referenceCode) {
+        res.status(400).json({ error: 'Reference / SMS Code is mandatory.' });
+        return;
+      }
+
+      const rawResourceId =
+        typeof body.resource_id === 'string' && body.resource_id.trim()
+          ? body.resource_id.trim()
+          : '';
+      const rawCourseId =
+        typeof body.course_id === 'string' && body.course_id.trim()
+          ? body.course_id.trim()
+          : '';
+      const optionalPlan =
+        typeof body.plan === 'string' && body.plan.trim()
+          ? body.plan.trim().slice(0, 120)
+          : paymentCategory === 'paid_material' && rawResourceId
+            ? `paid_material:${rawResourceId}`.slice(0, 120)
+            : paymentCategory === 'short_course' && rawCourseId
+              ? `short_course:${rawCourseId}`.slice(0, 120)
+              : paymentCategory;
+      const optionalPhone =
+        typeof body.payer_phone === 'string' && body.payer_phone.trim()
+          ? body.payer_phone.trim().slice(0, 40)
+          : null;
+
+      if (!userId || !Number.isFinite(rawAmount) || rawAmount <= 0) {
+        res.status(400).json({ error: 'Provide a valid user and positive ZMW amount.' });
+        return;
+      }
+      if (!paymentPurpose) {
+        res.status(400).json({ error: 'Please state what this payment is for.' });
+        return;
+      }
+
+      const amountZmw = Math.round(rawAmount * 100) / 100;
+
+      const { data, error } = await supabaseAdmin
+        .from('payments')
+        .insert({
+          user_id: userId,
+          amount_zmw: amountZmw,
+          payment_purpose: paymentPurpose,
+          payment_category: paymentCategory,
+          reference_code: referenceCode,
+          plan: optionalPlan,
+          payer_phone: optionalPhone,
+          payment_reference: referenceCode,
+          provider: 'airtel_money',
+          status: 'pending',
+          verification_status: 'pending_verification',
+        })
+        .select()
+        .single();
+
+      if (error) {
+        res.status(400).json({
+          error:
+            error.code === '23505'
+              ? 'This payment reference code has already been submitted.'
+              : error.message,
+          code: error.code,
+        });
+        return;
+      }
+
+      res.status(201).json({ request: data });
+    } catch (err) {
+      logServerError('payments.request', err);
+      res.status(500).json({ error: 'Failed to create payment request.' });
+    }
+  });
+
+  // Get signed-in user's own payment verification requests
+  app.get('/api/payments/my-requests', async (req: Request, res: Response) => {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid || !identity.userId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    try {
+      let query = supabaseAdmin
+        .from('payments')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(50);
+
+      if (!identity.isAdmin) {
+        query = query.eq('user_id', identity.userId);
+      }
+
+      const { data, error } = await query;
+      if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+      }
+
+      res.json({ requests: data ?? [] });
+    } catch (err) {
+      logServerError('payments.myRequests', err);
+      res.status(500).json({ error: 'Unable to load payment requests.' });
+    }
+  });
+
+  // Admin: list all general payment verification requests with payer details
+  app.get('/api/payments/requests', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req.headers.authorization);
+    if (!auth.valid) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    try {
+      const [paymentsRes, profilesRes] = await Promise.all([
+        supabaseAdmin
+          .from('payments')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(200),
+        supabaseAdmin
+          .from('profiles')
+          .select('id, username, full_name, email'),
+      ]);
+
+      if (paymentsRes.error) {
+        res.status(500).json({ error: paymentsRes.error.message });
+        return;
+      }
+
+      const profileById = new Map(
+        (profilesRes.data ?? []).map((p) => [String(p.id), p])
+      );
+      const requests = (paymentsRes.data ?? []).map((row) => {
+        const payer = profileById.get(String(row.user_id || ''));
+        return {
+          ...row,
+          payer: payer
+            ? {
+                id: String(payer.id),
+                username: String(payer.username || ''),
+                full_name: payer.full_name ? String(payer.full_name) : null,
+                email: payer.email ? String(payer.email) : null,
+              }
+            : null,
+        };
+      });
+
+      res.json({ requests });
+    } catch (err) {
+      logServerError('payments.adminList', err);
+      res.status(500).json({ error: 'Failed to load payment requests.' });
+    }
+  });
+
+  // Admin approves/verifies or rejects a manual payment request and activates linked access
+  app.post('/api/payments/:id/verify', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req.headers.authorization);
+    if (!auth.valid) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const paymentId = String(req.params.id || '').trim();
+    if (!paymentId || !/^[A-Za-z0-9-]+$/.test(paymentId)) {
+      res.status(400).json({ error: 'Invalid payment ID.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { action?: string; course_id?: string; resource_id?: string };
+    const rawAction = String(body.action ?? '').trim().toLowerCase();
+    const normalizedAction =
+      rawAction === 'verify' || rawAction === 'approve'
+        ? 'verify'
+        : rawAction === 'reject'
+          ? 'reject'
+          : null;
+
+    if (!normalizedAction) {
+      res.status(400).json({ error: 'action must be "verify" or "reject".' });
+      return;
+    }
+
+    try {
+      const { data: existing, error: lookupError } = await supabaseAdmin
+        .from('payments')
+        .select('*')
+        .eq('id', paymentId)
+        .maybeSingle();
+
+      if (lookupError) {
+        res.status(500).json({ error: lookupError.message });
+        return;
+      }
+      if (!existing) {
+        res.status(404).json({ error: 'Payment request not found.' });
+        return;
+      }
+
+      if (
+        existing.status !== 'pending' &&
+        existing.verification_status !== 'pending_verification'
+      ) {
+        res.status(409).json({
+          error: `Payment was already ${String(existing.verification_status || existing.status)}.`,
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const verifiedBy = auth.username || 'Admin';
+      const nextStatus = normalizedAction === 'verify' ? 'completed' : 'rejected';
+      const nextVerificationStatus = normalizedAction === 'verify' ? 'verified' : 'rejected';
+
+      const { data: updatedPayment, error: updateError } = await supabaseAdmin
+        .from('payments')
+        .update({
+          status: nextStatus,
+          verification_status: nextVerificationStatus,
+          verified_by: verifiedBy,
+          verified_at: nowIso,
+          reviewed_by: verifiedBy,
+          reviewed_at: nowIso,
+        })
+        .eq('id', paymentId)
+        .select()
+        .single();
+
+      if (updateError) {
+        res.status(500).json({ error: updateError.message });
+        return;
+      }
+
+      const userId = typeof updatedPayment.user_id === 'string' ? updatedPayment.user_id.trim() : '';
+      const category = String(updatedPayment.payment_category || 'general').trim().toLowerCase();
+      const planStr = typeof updatedPayment.plan === 'string' ? updatedPayment.plan.trim() : '';
+      const amountZmw = Number(updatedPayment.amount_zmw) || 0;
+      let updatedProfile: Record<string, unknown> | null = null;
+
+      if (normalizedAction === 'verify' && userId) {
+        if (
+          category === 'subscription' ||
+          planStr === 'subscription' ||
+          planStr === 'tier_2' ||
+          planStr === 'tier_1' ||
+          planStr === 'monthly'
+        ) {
+          const { data: profData } = await supabaseAdmin
+            .from('profiles')
+            .select('id, subscription_ends_at')
+            .eq('id', userId)
+            .maybeSingle();
+
+          const nextEndsAt = extendIsoDateByDays(
+            profData?.subscription_ends_at as string | null | undefined,
+            30
+          );
+
+          const { data: patchedProf } = await supabaseAdmin
+            .from('profiles')
+            .update({
+              subscription_tier: 'tier_2',
+              subscription_ends_at: nextEndsAt,
+            })
+            .eq('id', userId)
+            .select()
+            .maybeSingle();
+
+          if (patchedProf) {
+            updatedProfile = patchedProf as Record<string, unknown>;
+          }
+
+          await supabaseAdmin
+            .from('subscriptions')
+            .upsert(
+              {
+                user_id: userId,
+                plan: 'tier_2',
+                status: 'active',
+                amount_zmw: amountZmw > 0 ? amountZmw : 30,
+                started_at: nowIso,
+                expires_at: nextEndsAt,
+                updated_at: nowIso,
+              },
+              { onConflict: 'user_id' }
+            );
+        } else if (category === 'short_course' || planStr.startsWith('short_course:')) {
+          const courseId = planStr.startsWith('short_course:')
+            ? planStr.slice('short_course:'.length).trim()
+            : typeof body.course_id === 'string'
+              ? body.course_id.trim()
+              : '';
+          if (courseId && /^[A-Za-z0-9-]+$/.test(courseId)) {
+            try {
+              await supabaseAdmin.rpc('activate_paid_short_course_enrollment', {
+                p_user_id: userId,
+                p_course_id: courseId,
+                p_payment_id: paymentId,
+              });
+            } catch {
+              // Fallback to legacy enrollment table insert below
+            }
+
+            const { data: existingLegacy } = await supabaseAdmin
+              .from('short_course_enrollments')
+              .select('id')
+              .eq('user_id', userId)
+              .eq('course_id', courseId)
+              .maybeSingle();
+
+            if (!existingLegacy) {
+              const { error: enrollInsErr } = await supabaseAdmin
+                .from('short_course_enrollments')
+                .insert({
+                  user_id: userId,
+                  course_id: courseId,
+                  amount_paid_zmw: amountZmw > 0 ? amountZmw : 45,
+                  completed_modules: [],
+                  completed_at: null,
+                  status: 'active',
+                  payment_verified: true,
+                  payment_id: paymentId,
+                });
+              if (enrollInsErr) {
+                await supabaseAdmin.from('short_course_enrollments').insert({
+                  user_id: userId,
+                  course_id: courseId,
+                  amount_paid_zmw: amountZmw > 0 ? amountZmw : 45,
+                  completed_modules: [],
+                  completed_at: null,
+                });
+              }
+            } else {
+              await supabaseAdmin
+                .from('short_course_enrollments')
+                .update({
+                  status: 'active',
+                  payment_verified: true,
+                  payment_id: paymentId,
+                })
+                .eq('user_id', userId)
+                .eq('course_id', courseId);
+            }
+          }
+        } else if (category === 'paid_material' || planStr.startsWith('paid_material:')) {
+          const resourceId = planStr.startsWith('paid_material:')
+            ? planStr.slice('paid_material:'.length).trim()
+            : typeof body.resource_id === 'string'
+              ? body.resource_id.trim()
+              : '';
+          if (resourceId && /^[A-Za-z0-9-]+$/.test(resourceId)) {
+            await supabaseAdmin.from('paid_material_unlocks').upsert(
+              {
+                user_id: userId,
+                resource_id: resourceId,
+                payment_id: paymentId,
+                verified: true,
+                verified_by: verifiedBy,
+                verified_at: nowIso,
+              },
+              { onConflict: 'user_id,resource_id' }
+            );
+          }
+        }
+      }
+
+      res.json({
+        payment: updatedPayment,
+        updatedProfile,
+      });
+    } catch (err) {
+      logServerError('payments.verify', err);
+      res.status(500).json({ error: 'Failed to verify payment request.' });
+    }
+  });
+
   // Resumable Exam Drafts
   app.get('/api/exam-draft', async (req: Request, res: Response) => {
     const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
@@ -4190,6 +5147,44 @@ async function startServer() {
     } catch (err) {
       logServerError('examDraft.save', err);
       res.status(500).json({ error: 'Unable to save exam draft.' });
+    }
+  });
+
+  app.patch('/api/profile/tour', async (req: Request, res: Response) => {
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid || !identity.userId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { tour_dismissed?: unknown };
+    const dismissed = Boolean(body.tour_dismissed);
+    const { key } = getSupabaseServerKey();
+    try {
+      const resp = await fetch(
+        `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(identity.userId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            apikey: key,
+            Authorization: `Bearer ${key}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ tour_dismissed: dismissed }),
+        }
+      );
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        if (errText.toLowerCase().includes('tour_dismissed') || errText.includes('42703') || errText.includes('PGRST204')) {
+          res.json({ ok: true, persisted: false });
+          return;
+        }
+        res.status(resp.status).json({ error: 'Unable to save tour preference.' });
+        return;
+      }
+      res.json({ ok: true, persisted: true, tour_dismissed: dismissed });
+    } catch (err) {
+      logServerError('profile.tour', err);
+      res.json({ ok: true, persisted: false });
     }
   });
 

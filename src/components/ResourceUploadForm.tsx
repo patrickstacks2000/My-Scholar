@@ -22,6 +22,7 @@ import {
 } from '../lib/supabase';
 import {
   FILE_HUB_CATEGORIES,
+  MAX_VIDEO_FILE_SIZE_BYTES,
   STUDY_MATERIAL_ACCEPT,
   VIDEO_FILE_ACCEPT,
   VIDEO_HUB_CATEGORIES,
@@ -40,6 +41,7 @@ import {
   type Program,
   type Resource,
   type ResourceAttachment,
+  type ResourceSourceType,
 } from '../utils/academic';
 import {
   FILE_HUB_UPLOAD_INSTITUTION_TAGS,
@@ -94,7 +96,7 @@ export function ResourceUploadForm({
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
-  const [institutionTag, setInstitutionTag] = useState<FileHubInstitutionTag>('UNZA');
+  const [institutionTag, setInstitutionTag] = useState<FileHubInstitutionTag>('Other');
   const [institutionId, setInstitutionId] = useState<string>(profile.institution_id ?? '');
   const [programId, setProgramId] = useState<string>(profile.program_id ?? '');
   const [courseCode, setCourseCode] = useState('');
@@ -108,15 +110,17 @@ export function ResourceUploadForm({
   const [extractionProgress, setExtractionProgress] = useState<string | null>(null);
   const [extractionNotice, setExtractionNotice] = useState<string | null>(null);
 
-  // Video Hub multi-link + video file states
+  // Video Hub source mode: 50 MB direct upload vs Large-File External Link (> 50 MB)
+  const [videoSourceMode, setVideoSourceMode] = useState<ResourceSourceType>('uploaded_file');
   const [videoUrl, setVideoUrl] = useState('');
-  const [primaryVideoLabel, setPrimaryVideoLabel] = useState('');
-  const [extraVideoEntries, setExtraVideoEntries] = useState<
-    Array<{ url: string; label: string }>
-  >([]);
   const [selectedVideoFiles, setSelectedVideoFiles] = useState<File[]>([]);
+  const [oversizedVideoFileName, setOversizedVideoFileName] = useState<string | null>(null);
   const [thumbnailUrl, setThumbnailUrl] = useState('');
   const [durationMinutes, setDurationMinutes] = useState('');
+
+  // Optional paid material flag (lecturers & admins only)
+  const [isPaidMaterial, setIsPaidMaterial] = useState(false);
+  const [priceZmwInput, setPriceZmwInput] = useState('');
 
   // Shared extracted_text (PDF extracted text or Video topic summary/transcript)
   const [extractedText, setExtractedText] = useState('');
@@ -139,11 +143,6 @@ export function ResourceUploadForm({
         const matched = data.institutions.find((i) => i.id === profile.institution_id);
         if (matched) {
           setInstitutionTag(normalizeInstitutionTag(matched.short_code || matched.name));
-        }
-      } else if (data.institutions.length > 0 && !institutionId) {
-        const defaultUnza = findInstitutionIdForTag(data.institutions, 'UNZA');
-        if (defaultUnza) {
-          setInstitutionId(defaultUnza);
         }
       }
     } catch (err) {
@@ -286,29 +285,30 @@ export function ResourceUploadForm({
     const picked = Array.from(event.target.files ?? []);
     event.target.value = '';
     setErrorMessage(null);
+    setOversizedVideoFileName(null);
     if (picked.length === 0) return;
 
-    for (const vf of picked) {
-      const err = validateVideoUploadFile(vf);
-      if (err) {
-        setErrorMessage(err);
-        return;
-      }
+    const firstFile = picked[0];
+    if (firstFile.size > MAX_VIDEO_FILE_SIZE_BYTES) {
+      setOversizedVideoFileName(firstFile.name);
+      setSelectedVideoFiles([]);
+      setErrorMessage(
+        `"${firstFile.name}" (${formatFileSize(firstFile.size)}) exceeds the 50 MB direct upload limit. Switch to the Large-File External Link tab instead.`
+      );
+      return;
     }
 
-    setSelectedVideoFiles((prev) => {
-      const next = [...prev];
-      for (const vf of picked) {
-        if (!next.some((existing) => existing.name === vf.name && existing.size === vf.size)) {
-          next.push(vf);
-        }
-      }
-      return next;
-    });
+    const err = validateVideoUploadFile(firstFile);
+    if (err) {
+      setErrorMessage(err);
+      return;
+    }
 
-    if (!title.trim() && picked[0]) {
+    setSelectedVideoFiles([firstFile]);
+
+    if (!title.trim()) {
       setTitle(
-        picked[0].name
+        firstFile.name
           .replace(/\.[a-z0-9]+$/i, '')
           .replace(/[_-]+/g, ' ')
           .trim()
@@ -321,10 +321,12 @@ export function ResourceUploadForm({
     setSuccessMessage(null);
 
     const cleanedExternalLinks = externalFileLinks.map((u) => u.trim()).filter(Boolean);
-    const extraVideoItems = extraVideoEntries
-      .map((entry) => ({ url: entry.url.trim(), label: entry.label.trim() }))
-      .filter((entry) => Boolean(entry.url));
-    const allVideoUrls = [videoUrl.trim(), ...extraVideoItems.map((e) => e.url)].filter(Boolean);
+    const activeVideoUrls =
+      hubType === 'video' && videoSourceMode === 'external_link' && videoUrl.trim()
+        ? [videoUrl.trim()]
+        : [];
+    const activeVideoFiles =
+      hubType === 'video' && videoSourceMode === 'uploaded_file' ? selectedVideoFiles : [];
 
     const effectiveInstitutionId = originScope === 'local' ? institutionId : '';
     const effectiveProgramId = originScope === 'local' ? programId : '';
@@ -344,15 +346,24 @@ export function ResourceUploadForm({
       file: selectedFiles[0] ?? null,
       files: selectedFiles,
       externalLinks: cleanedExternalLinks,
-      videoUrl,
-      videoUrls: allVideoUrls,
-      videoFiles: selectedVideoFiles,
+      videoUrl: videoSourceMode === 'external_link' ? videoUrl : '',
+      videoUrls: activeVideoUrls,
+      videoFiles: activeVideoFiles,
+      videoSourceType: hubType === 'video' ? videoSourceMode : undefined,
       durationMinutes,
     });
 
     if (validationError) {
       setErrorMessage(validationError);
       return;
+    }
+
+    const parsedPaidPrice = Number(priceZmwInput);
+    if (isDirectPublisher && isPaidMaterial) {
+      if (!Number.isFinite(parsedPaidPrice) || parsedPaidPrice <= 0) {
+        setErrorMessage('Enter a valid positive ZMW price for paid material.');
+        return;
+      }
     }
 
     if (!confirmedRights) {
@@ -367,9 +378,9 @@ export function ResourceUploadForm({
     setUploadProgress('Computing file fingerprint (SHA-256)…');
 
     try {
-      const candidateFiles = hubType === 'file' ? selectedFiles : selectedVideoFiles;
+      const candidateFiles = hubType === 'file' ? selectedFiles : activeVideoFiles;
       const candidateFileNames = candidateFiles.map((f) => f.name);
-      const candidateUrls = hubType === 'file' ? cleanedExternalLinks : allVideoUrls;
+      const candidateUrls = hubType === 'file' ? cleanedExternalLinks : activeVideoUrls;
       const fileSha256 = await computeFilesPrimarySha256(candidateFiles);
 
       setUploadProgress('Checking for duplicate submissions…');
@@ -401,7 +412,8 @@ export function ResourceUploadForm({
       let resolvedThumbnailUrl: string | null = thumbnailUrl.trim() || null;
       let durationSeconds: number | null = null;
       let attachmentsJson: ResourceAttachment[] = [];
-      let playlistItemsJson: ResourceAttachment[] = [];
+      let sourceType: ResourceSourceType | null = null;
+      let fileSizeBytes: number | null = null;
 
       if (hubType === 'file') {
         const uploadedList: ResourceAttachment[] = [];
@@ -432,70 +444,55 @@ export function ResourceUploadForm({
         attachmentsJson = [...uploadedList, ...linkAttachments];
         mediaUrl = uploadedList[0]?.url ?? linkAttachments[0]?.url ?? '';
         externalUrl = linkAttachments[0]?.url ?? null;
+        sourceType = uploadedList.length > 0 ? 'uploaded_file' : 'external_link';
+        fileSizeBytes =
+          uploadedList.reduce((sum, item) => sum + (item.size_bytes || 0), 0) || null;
         resolvedThumbnailUrl = null;
       } else {
-        const videoEntries: ResourceAttachment[] = [];
+        sourceType = videoSourceMode;
 
-        const rawVideoEntries: Array<{ url: string; label: string }> = [];
-        if (videoUrl.trim()) {
-          rawVideoEntries.push({
-            url: videoUrl.trim(),
-            label: primaryVideoLabel.trim() || `${title.trim()} (Part 1)`,
-          });
-        }
-        for (let idx = 0; idx < extraVideoItems.length; idx += 1) {
-          const extra = extraVideoItems[idx];
-          rawVideoEntries.push({
-            url: extra.url,
-            label: extra.label || `Part ${rawVideoEntries.length + 1}`,
-          });
-        }
-
-        for (const item of rawVideoEntries) {
-          const parsed = parseYouTubeUrl(item.url);
-          const resolvedPlayUrl = parsed.isYouTube ? parsed.embedUrl : item.url;
-          const resolvedExternalUrl = toYouTubeWatchUrl(item.url) ?? item.url;
-          if (!mediaUrl) {
-            mediaUrl = resolvedPlayUrl;
-            primaryVideoUrl = resolvedExternalUrl;
-            externalUrl = resolvedExternalUrl;
-            if (parsed.thumbnailUrl && !resolvedThumbnailUrl) {
-              resolvedThumbnailUrl = parsed.thumbnailUrl;
-            }
-          }
-          videoEntries.push({
-            name: item.label,
-            url: resolvedPlayUrl,
-            type: 'video/external',
-            size_bytes: 0,
-            is_external: true,
-            institution_tag: effectiveInstitutionTag,
-          });
-        }
-
-        for (let i = 0; i < selectedVideoFiles.length; i += 1) {
-          const vf = selectedVideoFiles[i];
-          setUploadProgress(
-            `Uploading video ${i + 1} of ${selectedVideoFiles.length}: ${vf.name}…`
-          );
+        if (videoSourceMode === 'uploaded_file') {
+          const vf = activeVideoFiles[0];
+          setUploadProgress(`Uploading video file (${formatFileSize(vf.size)}): ${vf.name}…`);
           const uploadedVideo = await uploadFileToScholarFiles({
             file: vf,
             institutionShortCode: shortCode,
             courseCode,
           });
-          if (!mediaUrl) {
-            mediaUrl = uploadedVideo.url;
-            primaryVideoUrl = uploadedVideo.url;
-            externalUrl = uploadedVideo.url;
+          mediaUrl = uploadedVideo.url;
+          primaryVideoUrl = uploadedVideo.url;
+          externalUrl = null;
+          fileSizeBytes = vf.size;
+          attachmentsJson = [
+            {
+              ...uploadedVideo,
+              is_external: false,
+              institution_tag: effectiveInstitutionTag,
+            },
+          ];
+        } else {
+          const cleanLink = activeVideoUrls[0];
+          const parsed = parseYouTubeUrl(cleanLink);
+          const resolvedPlayUrl = parsed.isYouTube ? parsed.embedUrl : cleanLink;
+          const resolvedExternalUrl = toYouTubeWatchUrl(cleanLink) ?? cleanLink;
+          mediaUrl = resolvedPlayUrl;
+          primaryVideoUrl = resolvedExternalUrl;
+          externalUrl = resolvedExternalUrl;
+          fileSizeBytes = null;
+          if (parsed.thumbnailUrl && !resolvedThumbnailUrl) {
+            resolvedThumbnailUrl = parsed.thumbnailUrl;
           }
-          videoEntries.push({
-            ...uploadedVideo,
-            institution_tag: effectiveInstitutionTag,
-          });
+          attachmentsJson = [
+            {
+              name: title.trim(),
+              url: resolvedExternalUrl,
+              type: 'video/external',
+              size_bytes: 0,
+              is_external: true,
+              institution_tag: effectiveInstitutionTag,
+            },
+          ];
         }
-
-        playlistItemsJson = videoEntries;
-        attachmentsJson = videoEntries;
 
         if (durationMinutes.trim()) {
           durationSeconds = Math.round(Number(durationMinutes) * 60);
@@ -507,7 +504,6 @@ export function ResourceUploadForm({
         primaryVideoUrl?.trim() ||
         externalUrl?.trim() ||
         attachmentsJson.find((item) => item.url?.trim())?.url?.trim() ||
-        playlistItemsJson.find((item) => item.url?.trim())?.url?.trim() ||
         'https://myscholar.app';
 
       setUploadProgress(
@@ -523,12 +519,16 @@ export function ResourceUploadForm({
         academicYear: parsedAcademicYear,
         mediaUrl: guaranteedMediaUrl,
         videoUrl: primaryVideoUrl,
-        playlistItemsJson,
+        playlistItemsJson: [],
         thumbnailUrl: resolvedThumbnailUrl,
         durationSeconds,
         extractedText,
         attachmentsJson,
         externalUrl,
+        sourceType,
+        fileSizeBytes,
+        isPaid: isDirectPublisher && isPaidMaterial,
+        priceZmw: isDirectPublisher && isPaidMaterial ? parsedPaidPrice : null,
         uploadedBy: profile.id,
         contributorId: profile.id,
         submittedByUserId: profile.id,
@@ -544,6 +544,8 @@ export function ResourceUploadForm({
         institution_tag: effectiveInstitutionTag,
         origin_scope: created.origin_scope ?? originScope,
         approval_status: created.approval_status ?? approvalStatus,
+        source_type: created.source_type ?? sourceType,
+        file_size_bytes: created.file_size_bytes ?? fileSizeBytes,
         submitted_by_user_id: created.submitted_by_user_id ?? profile.id,
         submitted_by_role: created.submitted_by_role ?? profile.role,
         reward_granted: created.reward_granted ?? false,
@@ -559,13 +561,14 @@ export function ResourceUploadForm({
       setSelectedFiles([]);
       setExternalFileLinks(['']);
       setVideoUrl('');
-      setPrimaryVideoLabel('');
-      setExtraVideoEntries([]);
       setSelectedVideoFiles([]);
+      setOversizedVideoFileName(null);
       setThumbnailUrl('');
       setDurationMinutes('');
       setExtractedText('');
       setExtractionNotice(null);
+      setIsPaidMaterial(false);
+      setPriceZmwInput('');
       setConfirmedRights(false);
       onSuccess(createdWithMeta);
     } catch (err) {
@@ -673,13 +676,57 @@ export function ResourceUploadForm({
               }`}
               aria-hidden="true"
             />
-            <span className="text-sm font-medium">Video Hub (Links / Video Files)</span>
+            <span className="text-sm font-medium">Video Hub (Max 50 MB File / Large-File Link)</span>
           </button>
         </div>
       </fieldset>
 
       {hubType === 'video' ? (
         <div className="space-y-4 border-t border-slate-200 pt-5">
+          {/* Source Mode Tabs: 50 MB Direct File Upload vs Large-File External Link */}
+          <fieldset>
+            <legend className="block text-sm font-medium text-slate-800 mb-2">
+              Video Source
+            </legend>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-1 bg-slate-100 rounded-xl">
+              <button
+                type="button"
+                aria-pressed={videoSourceMode === 'uploaded_file'}
+                onClick={() => {
+                  setVideoSourceMode('uploaded_file');
+                  setErrorMessage(null);
+                  setOversizedVideoFileName(null);
+                }}
+                className={`flex items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-xs sm:text-sm font-medium transition-colors ${
+                  videoSourceMode === 'uploaded_file'
+                    ? 'bg-white text-[#1E3A5F] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Film className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Upload Video File (Max 50 MB)</span>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={videoSourceMode === 'external_link'}
+                onClick={() => {
+                  setVideoSourceMode('external_link');
+                  setErrorMessage(null);
+                  setOversizedVideoFileName(null);
+                }}
+                className={`flex items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-xs sm:text-sm font-medium transition-colors ${
+                  videoSourceMode === 'external_link'
+                    ? 'bg-white text-[#1E3A5F] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Link2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Large-File External Link (&gt; 50 MB)</span>
+              </button>
+            </div>
+          </fieldset>
+
           <div>
             <label
               htmlFor="upload-title"
@@ -697,212 +744,184 @@ export function ResourceUploadForm({
             />
           </div>
 
-          <div>
-            <label
-              htmlFor="upload-video-url"
-              className="block text-sm font-medium text-slate-800 mb-1.5"
-            >
-              Video Link (YouTube, TikTok, Facebook, or any web link)
-            </label>
-            <div className="relative">
-              <Link2
-                className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                aria-hidden="true"
-              />
+          {videoSourceMode === 'uploaded_file' ? (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="upload-video-files"
+                  className="block text-sm font-medium text-slate-800"
+                >
+                  Select Video File (MP4, WebM, MOV — max 50 MB)
+                </label>
+                <span className="text-xs font-mono text-slate-500">50 MB limit</span>
+              </div>
               <input
-                id="upload-video-url"
-                type="url"
-                value={videoUrl}
-                onChange={(e) => handleVideoUrlChange(e.target.value)}
-                placeholder="https://www.youtube.com/watch?v=... or TikTok / Facebook link"
-                className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+                id="upload-video-files"
+                type="file"
+                accept={VIDEO_FILE_ACCEPT}
+                onChange={handleVideoFilesChange}
+                className="block w-full text-sm text-slate-600 file:mr-4 file:rounded-lg file:border file:border-slate-300 file:bg-white file:px-4 file:py-2 file:text-sm file:font-medium file:text-slate-800 hover:file:bg-slate-100 cursor-pointer"
+              />
+              <p className="text-xs text-slate-500">
+                Files up to 50 MB are uploaded to secure storage and streamed via authenticated signed playback links. Larger files should use the Large-File External Link tab.
+              </p>
+
+              {oversizedVideoFileName && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+                  <span>
+                    <strong>{oversizedVideoFileName}</strong> exceeds 50 MB.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVideoSourceMode('external_link');
+                      setOversizedVideoFileName(null);
+                      setErrorMessage(null);
+                    }}
+                    className="rounded-md bg-[#1E3A5F] px-3 py-1.5 font-semibold text-white hover:bg-[#162C49]"
+                  >
+                    Switch to Large-File External Link Tab
+                  </button>
+                </div>
+              )}
+
+              {selectedVideoFiles.length > 0 && (
+                <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white">
+                  {selectedVideoFiles.map((vf, idx) => (
+                    <li
+                      key={`${vf.name}-${vf.size}-${idx}`}
+                      className="flex items-center justify-between gap-3 px-3.5 py-2 text-xs"
+                    >
+                      <div className="min-w-0 flex items-center gap-2">
+                        <Film className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />
+                        <span className="font-medium text-slate-900 truncate">{vf.name}</span>
+                        <span className="font-mono text-slate-500 tabular-nums shrink-0">
+                          {formatFileSize(vf.size)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedVideoFiles([])}
+                        aria-label={`Remove ${vf.name}`}
+                        className="p-1 text-slate-500 hover:text-red-700 rounded"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-2.5">
+              <label
+                htmlFor="upload-video-url"
+                className="block text-sm font-medium text-slate-800"
+              >
+                Large-File External Video Link (&gt; 50 MB)
+              </label>
+              <div className="relative">
+                <Link2
+                  className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  id="upload-video-url"
+                  type="url"
+                  value={videoUrl}
+                  onChange={(e) => handleVideoUrlChange(e.target.value)}
+                  placeholder="https://drive.google.com/... or direct cloud file link (> 50 MB)"
+                  className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+                />
+              </div>
+              <p className="text-xs text-slate-500">
+                Use this tab for recordings larger than 50 MB hosted on Google Drive, OneDrive, Vimeo, or your institutional media server.
+              </p>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <div>
+              <label
+                htmlFor="upload-course-code"
+                className="block text-sm font-medium text-slate-800 mb-1.5"
+              >
+                Course Code (Optional)
+              </label>
+              <input
+                id="upload-course-code"
+                type="text"
+                value={courseCode}
+                onChange={(e) => setCourseCode(e.target.value.toUpperCase())}
+                placeholder="e.g. EC201"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono uppercase text-slate-900 placeholder:normal-case placeholder:font-sans placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="upload-category"
+                className="block text-sm font-medium text-slate-800 mb-1.5"
+              >
+                Topic Category
+              </label>
+              <select
+                id="upload-category"
+                value={category}
+                onChange={(e) => setCategory(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+              >
+                {categoryOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="upload-academic-year"
+                className="block text-sm font-medium text-slate-800 mb-1.5"
+              >
+                Academic Year
+              </label>
+              <input
+                id="upload-academic-year"
+                type="number"
+                min={1990}
+                max={2100}
+                value={academicYear}
+                onChange={(e) => setAcademicYear(e.target.value)}
+                placeholder="2026"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono tabular-nums text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
               />
             </div>
           </div>
 
-          <div>
-            <label
-              htmlFor="upload-course-code"
-              className="block text-sm font-medium text-slate-800 mb-1.5"
-            >
-              Course / Topic Tag (Optional)
-            </label>
-            <input
-              id="upload-course-code"
-              type="text"
-              value={courseCode}
-              onChange={(e) => setCourseCode(e.target.value.toUpperCase())}
-              placeholder="e.g. EC201 or Macroeconomics"
-              className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
-            />
-          </div>
-
           <details className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
             <summary className="cursor-pointer text-xs font-semibold text-slate-700 select-none">
-              More Options (Topic Category, Multi-Part Links, Video File Upload, Notes)
+              Additional Details (Duration &amp; Topic Notes)
             </summary>
 
             <div className="mt-4 space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label
-                    htmlFor="upload-category"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    Topic Category
-                  </label>
-                  <select
-                    id="upload-category"
-                    value={category}
-                    onChange={(e) => setCategory(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
-                  >
-                    {categoryOptions.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="upload-duration-minutes"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    Duration in Minutes (Optional)
-                  </label>
-                  <input
-                    id="upload-duration-minutes"
-                    type="number"
-                    min={1}
-                    step="0.5"
-                    value={durationMinutes}
-                    onChange={(e) => setDurationMinutes(e.target.value)}
-                    placeholder="e.g. 42"
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono tabular-nums text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
-                  />
-                </div>
-              </div>
-
               <div>
                 <label
-                  htmlFor="upload-primary-video-label"
+                  htmlFor="upload-duration-minutes"
                   className="block text-xs font-medium text-slate-700 mb-1"
                 >
-                  Part 1 Label (Optional)
+                  Duration in Minutes (Optional)
                 </label>
                 <input
-                  id="upload-primary-video-label"
-                  type="text"
-                  value={primaryVideoLabel}
-                  onChange={(e) => setPrimaryVideoLabel(e.target.value)}
-                  placeholder="e.g. Part 1 — Core Concepts"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+                  id="upload-duration-minutes"
+                  type="number"
+                  min={1}
+                  step="0.5"
+                  value={durationMinutes}
+                  onChange={(e) => setDurationMinutes(e.target.value)}
+                  placeholder="e.g. 42"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono tabular-nums text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
                 />
-              </div>
-
-              <div className="space-y-2.5">
-                {extraVideoEntries.map((entry, idx) => (
-                  <div
-                    key={`extra-video-${idx}`}
-                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center"
-                  >
-                    <input
-                      type="text"
-                      aria-label={`Part ${idx + 2} label`}
-                      value={entry.label}
-                      onChange={(e) => {
-                        const label = e.target.value;
-                        setExtraVideoEntries((prev) =>
-                          prev.map((item, i) => (i === idx ? { ...item, label } : item))
-                        );
-                      }}
-                      placeholder={`Part ${idx + 2} video name`}
-                      className="sm:col-span-5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
-                    />
-                    <div className="sm:col-span-7 flex items-center gap-2">
-                      <input
-                        type="url"
-                        aria-label={`Additional video link ${idx + 2}`}
-                        value={entry.url}
-                        onChange={(e) => {
-                          const url = e.target.value;
-                          setExtraVideoEntries((prev) =>
-                            prev.map((item, i) => (i === idx ? { ...item, url } : item))
-                          );
-                        }}
-                        placeholder={`Part ${idx + 2} link (https://...)`}
-                        className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExtraVideoEntries((prev) => prev.filter((_, i) => i !== idx))
-                        }
-                        aria-label="Remove additional video link"
-                        className="p-2 rounded-lg border border-slate-200 text-slate-500 hover:text-red-700 hover:bg-red-50"
-                      >
-                        <Trash2 className="h-4 w-4" aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-                <button
-                  type="button"
-                  onClick={() =>
-                    setExtraVideoEntries((prev) => [...prev, { url: '', label: '' }])
-                  }
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1E3A5F] hover:text-[#162C49]"
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Add another video link</span>
-                </button>
-              </div>
-
-              <div>
-                <label
-                  htmlFor="upload-video-files"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  Or Upload Video File(s) (MP4, WebM, MOV — max 50 MB each)
-                </label>
-                <input
-                  id="upload-video-files"
-                  type="file"
-                  multiple
-                  accept={VIDEO_FILE_ACCEPT}
-                  onChange={handleVideoFilesChange}
-                  className="block w-full text-sm text-slate-600 file:mr-4 file:rounded-lg file:border file:border-slate-300 file:bg-white file:px-4 file:py-2 file:text-sm file:font-medium file:text-slate-800 hover:file:bg-slate-100 cursor-pointer"
-                />
-                {selectedVideoFiles.length > 0 && (
-                  <ul className="mt-2.5 divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white">
-                    {selectedVideoFiles.map((vf, idx) => (
-                      <li
-                        key={`${vf.name}-${vf.size}-${idx}`}
-                        className="flex items-center justify-between gap-3 px-3.5 py-2 text-xs"
-                      >
-                        <div className="min-w-0 flex items-center gap-2">
-                          <Film className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />
-                          <span className="font-medium text-slate-900 truncate">{vf.name}</span>
-                          <span className="font-mono text-slate-500 tabular-nums shrink-0">
-                            {formatFileSize(vf.size)}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSelectedVideoFiles((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                          aria-label={`Remove ${vf.name}`}
-                          className="p-1 text-slate-500 hover:text-red-700 rounded"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
               </div>
 
               <div>
@@ -1217,6 +1236,37 @@ export function ResourceUploadForm({
             </div>
           </div>
         </>
+      )}
+
+      {isDirectPublisher && (
+        <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-3.5 py-3 space-y-2.5">
+          <label className="flex items-center gap-2.5 text-xs sm:text-sm font-medium text-slate-800 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={isPaidMaterial}
+              onChange={(e) => setIsPaidMaterial(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F]"
+            />
+            <span>Mark as Paid Material (requires individual purchase, not included in ZMW 30 monthly subscription)</span>
+          </label>
+          {isPaidMaterial && (
+            <div className="max-w-xs">
+              <label htmlFor="upload-paid-price" className="block text-xs font-medium text-slate-700 mb-1">
+                Material Unlock Price (ZMW)
+              </label>
+              <input
+                id="upload-paid-price"
+                type="number"
+                min={1}
+                step="0.5"
+                value={priceZmwInput}
+                onChange={(e) => setPriceZmwInput(e.target.value)}
+                placeholder="e.g. 25"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+              />
+            </div>
+          )}
+        </div>
       )}
 
       {uploadProgress && (

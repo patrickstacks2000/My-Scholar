@@ -2,31 +2,23 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Check,
-  CheckCircle2,
-  Loader2,
+  Clock,
   Lock,
   LogOut,
   RefreshCw,
   X,
 } from 'lucide-react';
-import {
-  fetchProfile,
-  upgradeSubscriptionViaPayment,
-} from '../lib/supabase';
+import { fetchProfile } from '../lib/supabase';
 import type { Profile } from '../utils/academic';
 import {
   computeSubscriptionState,
-  ENABLED_PAYMENT_METHODS,
-  formatPaymentSubmittedBanner,
+  formatPendingVerificationReceipt,
   getPlanOption,
-  normalizeZambianPhoneInput,
   SUBSCRIPTION_PLANS,
-  validateUpgradePaymentInput,
   WHATSAPP_PAYMENT_SUPPORT_NUMBER,
-  type PaymentMethodId,
   type SubscriptionPlanId,
 } from '../utils/subscription';
-import { MobileMoneyCheckoutSection } from './MobileMoneyCheckoutSection';
+import { GeneralPaymentRequestForm } from './GeneralPaymentRequestForm';
 
 interface UpgradePaywallModalProps {
   open: boolean;
@@ -49,81 +41,38 @@ export function UpgradePaywallModal({
   onUpgraded,
   onSignOut,
 }: UpgradePaywallModalProps) {
-  const defaultMethodId = ENABLED_PAYMENT_METHODS[0]?.id ?? 'airtel_money';
   const [selectedPlan, setSelectedPlan] = useState<SubscriptionPlanId>(defaultPlan);
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethodId>(defaultMethodId);
-  const [payerPhone, setPayerPhone] = useState<string>(
-    normalizeZambianPhoneInput(profile.phone_number)
-  );
-  const [paymentReference, setPaymentReference] = useState('');
-  const [submitting, setSubmitting] = useState(false);
   const [checkingStatus, setCheckingStatus] = useState(false);
-  const [submittedRef, setSubmittedRef] = useState<string | null>(null);
+  const [submittedInfo, setSubmittedInfo] = useState<{
+    amountZmw: number;
+    purpose: string;
+    referenceCode: string | null;
+  } | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setSelectedPlan(defaultPlan);
-    setPaymentMethod(ENABLED_PAYMENT_METHODS[0]?.id ?? 'airtel_money');
-    setPayerPhone(normalizeZambianPhoneInput(profile.phone_number));
-    setPaymentReference('');
-    setSubmittedRef(null);
+    setSubmittedInfo(null);
     setStatusNote(null);
     setErrorMessage(null);
-  }, [open, defaultPlan, profile.phone_number]);
+  }, [open, defaultPlan]);
 
   useEffect(() => {
     if (!open || forced) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !submitting) {
+      if (event.key === 'Escape') {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, forced, submitting, onClose]);
+  }, [open, forced, onClose]);
 
   if (!open) return null;
 
   const activePlan = getPlanOption(selectedPlan);
-
-  const handleSubmit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    const validationError = validateUpgradePaymentInput({
-      plan: selectedPlan,
-      paymentMethod,
-      payerPhone,
-      paymentReference,
-    });
-    if (validationError) {
-      setErrorMessage(validationError);
-      return;
-    }
-
-    setSubmitting(true);
-    setErrorMessage(null);
-    setStatusNote(null);
-    try {
-      const result = await upgradeSubscriptionViaPayment({
-        userId: profile.id,
-        plan: selectedPlan,
-        paymentMethod,
-        payerPhone,
-        paymentReference,
-      });
-      setSubmittedRef(result.paymentReference);
-      onPaymentSubmitted(result.paymentReference);
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error
-          ? err.message
-          : 'Payment could not be submitted. Please check your reference and try again.'
-      );
-    } finally {
-      setSubmitting(false);
-    }
-  };
 
   const handleCheckVerificationStatus = async () => {
     setCheckingStatus(true);
@@ -139,7 +88,7 @@ export function UpgradePaywallModal({
         }
       }
       setStatusNote(
-        `Your payment (Ref: ${submittedRef ?? paymentReference}) is still awaiting verification. Need help? WhatsApp ${WHATSAPP_PAYMENT_SUPPORT_NUMBER}.`
+        `Your payment request is still Pending Admin Verification. WhatsApp support: ${WHATSAPP_PAYMENT_SUPPORT_NUMBER}.`
       );
     } catch (err) {
       setErrorMessage(
@@ -157,7 +106,7 @@ export function UpgradePaywallModal({
       aria-labelledby="upgrade-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-slate-950/65"
       onClick={(e) => {
-        if (!forced && !submitting && e.target === e.currentTarget) {
+        if (!forced && e.target === e.currentTarget) {
           onClose();
         }
       }}
@@ -181,8 +130,8 @@ export function UpgradePaywallModal({
             </div>
             <p className="mt-1 text-sm text-slate-600">
               {forced
-                ? 'Pay ZMW 30/month via Airtel Money (Send Money) to restore full study access.'
-                : 'Subscribe for ZMW 30/month via Airtel Money (Send Money) for 30 days of unlimited access.'}
+                ? 'Submit a payment verification request below to restore standard hub access (paid Short Courses & paid materials remain separate).'
+                : 'Submit your payment request for manual admin verification to activate 30 days of standard hub access.'}
             </p>
           </div>
 
@@ -190,7 +139,6 @@ export function UpgradePaywallModal({
             <button
               type="button"
               onClick={onSignOut}
-              disabled={submitting}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
             >
               <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
@@ -200,7 +148,6 @@ export function UpgradePaywallModal({
             <button
               type="button"
               aria-label="Close upgrade modal"
-              disabled={submitting}
               onClick={onClose}
               className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
             >
@@ -209,22 +156,24 @@ export function UpgradePaywallModal({
           )}
         </div>
 
-        {submittedRef ? (
+        {submittedInfo ? (
           <div className="p-6 space-y-5">
             <div
               role="status"
-              className="flex items-start gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-950"
+              className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950"
             >
-              <CheckCircle2
-                className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5"
-                aria-hidden="true"
-              />
+              <Clock className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
               <div className="space-y-1">
-                <p className="font-semibold">
-                  {formatPaymentSubmittedBanner(submittedRef)}
+                <p className="font-semibold">Pending Admin Verification</p>
+                <p className="text-xs sm:text-sm leading-relaxed">
+                  {formatPendingVerificationReceipt(
+                    submittedInfo.amountZmw,
+                    submittedInfo.purpose,
+                    submittedInfo.referenceCode
+                  )}
                 </p>
-                <p className="text-xs text-emerald-800">
-                  Keep your Airtel Money confirmation SMS handy until access is activated.
+                <p className="text-xs text-amber-900/90">
+                  Keep your confirmation message handy until your access activates.
                 </p>
               </div>
             </div>
@@ -240,10 +189,7 @@ export function UpgradePaywallModal({
                 role="alert"
                 className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-3 text-sm text-red-800"
               >
-                <AlertCircle
-                  className="h-4 w-4 shrink-0 mt-0.5 text-red-600"
-                  aria-hidden="true"
-                />
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
                 <span>{errorMessage}</span>
               </div>
             )}
@@ -252,14 +198,13 @@ export function UpgradePaywallModal({
               <button
                 type="button"
                 onClick={() => {
-                  setSubmittedRef(null);
-                  setPaymentReference('');
+                  setSubmittedInfo(null);
                   setStatusNote(null);
                   setErrorMessage(null);
                 }}
                 className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
               >
-                Submit Another Reference
+                Submit Another Request
               </button>
               <button
                 type="button"
@@ -276,145 +221,90 @@ export function UpgradePaywallModal({
             </div>
           </div>
         ) : (
-          <form onSubmit={handleSubmit} noValidate className="p-6 space-y-6">
-            {errorMessage && (
-              <div
-                role="alert"
-                className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-3 text-sm text-red-800"
-              >
-                <AlertCircle
-                  className="h-4 w-4 shrink-0 mt-0.5 text-red-600"
-                  aria-hidden="true"
-                />
-                <span>{errorMessage}</span>
-              </div>
-            )}
-
-            {/* Single Monthly Plan Card */}
+          <div className="p-6 space-y-6">
+            {/* 1. Plan Summary */}
             <fieldset className="space-y-2.5">
               <legend className="text-sm font-medium text-slate-800">
                 1. Subscription Plan
               </legend>
               <div className="grid grid-cols-1 gap-4">
-                {SUBSCRIPTION_PLANS.map((plan) => {
-                  const isSelected = selectedPlan === plan.id;
-                  return (
-                    <div
-                      key={plan.id}
-                      className={`flex flex-col justify-between text-left rounded-xl border p-5 transition-colors ${
-                        isSelected
-                          ? 'border-[#1E3A5F] bg-[#1E3A5F]/[0.04] ring-1 ring-[#1E3A5F]'
-                          : 'border-slate-200 bg-white'
-                      }`}
-                    >
-                      <div>
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <span className="font-display text-base font-semibold text-slate-900">
-                              {plan.name}
-                            </span>
-                            <p className="mt-0.5 text-xs font-medium text-[#1E3A5F]">
-                              7-day free trial included for new accounts
-                            </p>
-                          </div>
-                          <span
-                            className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-[#1E3A5F] bg-[#1E3A5F] text-white"
-                            aria-hidden="true"
-                          >
-                            <Check className="h-3.5 w-3.5" />
+                {SUBSCRIPTION_PLANS.map((plan) => (
+                  <div
+                    key={plan.id}
+                    className="flex flex-col justify-between text-left rounded-xl border border-[#1E3A5F] bg-[#1E3A5F]/[0.04] ring-1 ring-[#1E3A5F] p-5"
+                  >
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <span className="font-display text-base font-semibold text-slate-900">
+                            {plan.name}
                           </span>
+                          <p className="mt-0.5 text-xs font-medium text-[#1E3A5F]">
+                            7-day free trial included for new accounts
+                          </p>
                         </div>
-
-                        <p className="mt-3 font-display text-2xl font-bold text-slate-900 tabular-nums">
-                          {plan.billingLabel}
-                        </p>
-
-                        <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-                          {plan.summary}
-                        </p>
+                        <span
+                          className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-[#1E3A5F] bg-[#1E3A5F] text-white"
+                          aria-hidden="true"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                        </span>
                       </div>
 
-                      <ul className="mt-4 pt-3.5 border-t border-slate-200/80 space-y-2 text-xs text-slate-700">
-                        {plan.features.map((feat) => (
-                          <li key={feat} className="flex items-start gap-2">
-                            <Check
-                              className="h-3.5 w-3.5 text-[#1E3A5F] shrink-0 mt-0.5"
-                              aria-hidden="true"
-                            />
-                            <span>{feat}</span>
-                          </li>
-                        ))}
-                      </ul>
+                      <p className="mt-3 font-display text-2xl font-bold text-slate-900 tabular-nums">
+                        {plan.billingLabel}
+                      </p>
+
+                      <p className="mt-2 text-sm text-slate-600 leading-relaxed">
+                        {plan.summary}
+                      </p>
                     </div>
-                  );
-                })}
+
+                    <ul className="mt-4 pt-3.5 border-t border-slate-200/80 space-y-2 text-xs text-slate-700">
+                      {plan.features.map((feat) => (
+                        <li key={feat} className="flex items-start gap-2">
+                          <Check
+                            className="h-3.5 w-3.5 text-[#1E3A5F] shrink-0 mt-0.5"
+                            aria-hidden="true"
+                          />
+                          <span>{feat}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
               </div>
             </fieldset>
 
-            {/* 2. Airtel Money Checkout Instructions & Inputs */}
+            {/* 2. General Payment Request Form */}
             <div className="space-y-2.5">
               <p className="text-sm font-medium text-slate-800">
-                2. Mobile Money Transfer &amp; Verification
+                2. Submit Payment Verification Request
               </p>
-              <MobileMoneyCheckoutSection
-                amountZmw={activePlan.priceZmw}
-                purposeLabel="Unlimited Monthly Subscription"
-                paymentMethod={paymentMethod}
-                onSelectMethod={(next) => {
-                  setPaymentMethod(next);
-                  setErrorMessage(null);
-                }}
-                payerPhone={payerPhone}
-                onChangePhone={setPayerPhone}
-                paymentReference={paymentReference}
-                onChangeReference={setPaymentReference}
+              <GeneralPaymentRequestForm
+                defaultAmountZmw={activePlan.priceZmw}
+                defaultCategory="subscription"
+                defaultPurpose="MyScholar Monthly Subscription (30 days)"
+                planHint="tier_2"
+                defaultPhone={profile.phone_number}
+                submitLabel="Submit Payment Request"
                 idPrefix="upgrade"
-                disabled={submitting}
+                onCancel={!forced ? onClose : undefined}
+                onSubmitted={(req) => {
+                  const refLabel = req.reference_code ?? req.payment_reference ?? 'Manual Verification';
+                  setSubmittedInfo({
+                    amountZmw: Number(req.amount_zmw),
+                    purpose: req.payment_purpose || 'MyScholar Monthly Subscription',
+                    referenceCode: req.reference_code ?? req.payment_reference ?? null,
+                  });
+                  onPaymentSubmitted(refLabel);
+                }}
               />
             </div>
-
-            {/* Footer Summary & Submit */}
-            <div className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-              <div className="text-sm text-slate-600">
-                Total due:{' '}
-                <span className="font-display font-semibold text-slate-900 tabular-nums">
-                  ZMW {activePlan.priceZmw}
-                </span>{' '}
-                <span className="text-xs text-slate-500">(30 days access once verified)</span>
-              </div>
-
-              <div className="flex items-center justify-end gap-2.5">
-                {!forced && (
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={onClose}
-                    className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
-                  >
-                    Cancel
-                  </button>
-                )}
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#162C49] transition-colors disabled:opacity-60 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] focus-visible:ring-offset-2"
-                >
-                  {submitting ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      <span>Submitting Payment…</span>
-                    </>
-                  ) : (
-                    <span>
-                      Submit ZMW {activePlan.priceZmw} Payment
-                    </span>
-                  )}
-                </button>
-              </div>
-            </div>
-          </form>
+          </div>
         )}
       </div>
     </div>
   );
 }
+

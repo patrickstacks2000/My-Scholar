@@ -2,27 +2,37 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  Award,
   BarChart3,
+  BookOpenCheck,
+  CalendarDays,
   ExternalLink,
   FileText,
+  Layers,
   PlaySquare,
   RefreshCw,
   Sparkles,
   Upload,
 } from 'lucide-react';
 import {
-  Area,
-  AreaChart,
+  Bar,
   CartesianGrid,
-  Legend,
+  ComposedChart,
+  Line,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
 import {
+  ADMIN_SESSION_PROFILE_ID,
   fetchAllAccessibleResources,
+  fetchExamCountdowns,
   fetchInstitutionsAndPrograms,
+  fetchMyShortCourseEnrollments,
+  fetchPracticeAttempts,
+  fetchShortCourses,
+  fetchWeeklyStudyTopics,
 } from '../lib/supabase';
 import {
   canUploadResources,
@@ -34,10 +44,21 @@ import {
   type Program,
   type Resource,
 } from '../utils/academic';
-import { generate7DayEngagementData } from '../utils/engagement';
+import {
+  buildRealAnalyticsBoard,
+  type AnalyticsWindowDays,
+} from '../utils/engagement';
+import type { PracticeAttempt } from '../utils/examFolder';
+import type { ShortCourse, ShortCourseEnrollment } from '../utils/shortCourses';
+import {
+  getWeekStartIso,
+  type ExamCountdown,
+  type WeeklyStudyTopic,
+} from '../utils/studyCalendar';
 import { computeSubscriptionState } from '../utils/subscription';
 import type { WorkspaceSection } from './AppShell';
 import { UploadResourceModal } from './UploadResourceModal';
+import { StudentAcademicProgressModal } from './StudentAcademicProgressModal';
 
 interface DashboardViewProps {
   profile: Profile;
@@ -48,25 +69,64 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
   const [resources, setResources] = useState<Resource[]>([]);
   const [institution, setInstitution] = useState<Institution | null>(null);
   const [program, setProgram] = useState<Program | null>(null);
+  const [practiceAttempts, setPracticeAttempts] = useState<PracticeAttempt[]>([]);
+  const [shortCourses, setShortCourses] = useState<ShortCourse[]>([]);
+  const [shortCourseEnrollments, setShortCourseEnrollments] = useState<ShortCourseEnrollment[]>([]);
+  const [weeklyTopics, setWeeklyTopics] = useState<WeeklyStudyTopic[]>([]);
+  const [examCountdowns, setExamCountdowns] = useState<ExamCountdown[]>([]);
+  const [analyticsWindow, setAnalyticsWindow] = useState<AnalyticsWindowDays>(7);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [progressModalOpen, setProgressModalOpen] = useState(false);
 
   const loadDashboard = async () => {
     setLoading(true);
     setErrorMessage(null);
     try {
-      const [resourceRows, catalog] = await Promise.all([
+      const isRealUser = Boolean(profile.id && profile.id !== ADMIN_SESSION_PROFILE_ID);
+      const currentWeekIso = getWeekStartIso();
+
+      const [
+        resourceRes,
+        catalogRes,
+        attemptsRes,
+        coursesRes,
+        enrollmentsRes,
+        weeklyRes,
+        countdownsRes,
+      ] = await Promise.allSettled([
         fetchAllAccessibleResources(),
         fetchInstitutionsAndPrograms(),
+        isRealUser ? fetchPracticeAttempts(profile.id) : Promise.resolve([]),
+        fetchShortCourses(),
+        isRealUser ? fetchMyShortCourseEnrollments(profile.id) : Promise.resolve([]),
+        isRealUser
+          ? fetchWeeklyStudyTopics(profile.id, currentWeekIso)
+          : Promise.resolve([]),
+        isRealUser ? fetchExamCountdowns(profile.id) : Promise.resolve([]),
       ]);
-      setResources(resourceRows);
-      setInstitution(
-        catalog.institutions.find((inst) => inst.id === profile.institution_id) ?? null
-      );
-      setProgram(
-        catalog.programs.find((prog) => prog.id === profile.program_id) ?? null
-      );
+
+      if (resourceRes.status === 'fulfilled') {
+        setResources(resourceRes.value);
+      } else {
+        throw resourceRes.reason;
+      }
+
+      if (catalogRes.status === 'fulfilled') {
+        setInstitution(
+          catalogRes.value.institutions.find((inst) => inst.id === profile.institution_id) ?? null
+        );
+        setProgram(
+          catalogRes.value.programs.find((prog) => prog.id === profile.program_id) ?? null
+        );
+      }
+
+      setPracticeAttempts(attemptsRes.status === 'fulfilled' ? attemptsRes.value : []);
+      setShortCourses(coursesRes.status === 'fulfilled' ? coursesRes.value : []);
+      setShortCourseEnrollments(enrollmentsRes.status === 'fulfilled' ? enrollmentsRes.value : []);
+      setWeeklyTopics(weeklyRes.status === 'fulfilled' ? weeklyRes.value : []);
+      setExamCountdowns(countdownsRes.status === 'fulfilled' ? countdownsRes.value : []);
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load dashboard data.'
@@ -78,16 +138,35 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
 
   useEffect(() => {
     loadDashboard();
-  }, [profile.institution_id, profile.program_id]);
+  }, [profile.id, profile.institution_id, profile.program_id]);
 
   const realResources = useMemo(() => filterRealResourcesOnly(resources), [resources]);
   const fileResources = realResources.filter((r) => r.hub_type === 'file');
   const videoResources = realResources.filter((r) => r.hub_type === 'video');
   const subState = computeSubscriptionState(profile);
 
-  const engagementData = useMemo(
-    () => generate7DayEngagementData(realResources, profile),
-    [realResources, profile]
+  const analytics = useMemo(
+    () =>
+      buildRealAnalyticsBoard({
+        profile,
+        resources: realResources,
+        practiceAttempts,
+        shortCourses,
+        shortCourseEnrollments,
+        weeklyTopics,
+        examCountdowns,
+        windowDays: analyticsWindow,
+      }),
+    [
+      profile,
+      realResources,
+      practiceAttempts,
+      shortCourses,
+      shortCourseEnrollments,
+      weeklyTopics,
+      examCountdowns,
+      analyticsWindow,
+    ]
   );
 
   return (
@@ -105,7 +184,9 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
                 : profile.institution_name || (institution ? institution.name : 'University not set')}
             </span>
             <span aria-hidden="true">·</span>
-            <span>{program ? program.name : profile.is_self_employed ? 'Independent' : 'Program not set'}</span>
+            <span>
+              {profile.program_name || (program ? program.name : profile.is_self_employed ? 'Independent' : 'Program not set')}
+            </span>
             {profile.year_of_study && (
               <>
                 <span aria-hidden="true">·</span>
@@ -117,7 +198,15 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 self-start sm:self-auto shrink-0">
+        <div className="flex items-center gap-2.5 self-start sm:self-auto shrink-0 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setProgressModalOpen(true)}
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0 shadow-sm"
+          >
+            <Award className="h-4 w-4" aria-hidden="true" />
+            <span>GPA &amp; Academic Progress</span>
+          </button>
           {canUploadResources(profile) && (
             <button
               type="button"
@@ -142,6 +231,13 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
           </button>
         </div>
       </section>
+
+      <StudentAcademicProgressModal
+        isOpen={progressModalOpen}
+        onClose={() => setProgressModalOpen(false)}
+        studentName={profile.full_name || 'Student'}
+        majorProgram={profile.program_name || program?.name || 'Academic Program'}
+      />
 
       {errorMessage && (
         <div
@@ -234,94 +330,344 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
         </div>
       </section>
 
-      {/* 7-Day User Engagement Trend Chart (Recharts) */}
-      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+      {/* Real Study & Academic Analytics Board */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-slate-100 pb-4">
           <div>
             <div className="flex items-center gap-2">
               <BarChart3 className="h-5 w-5 text-[#1E3A5F]" aria-hidden="true" />
               <h2 className="font-display text-base font-semibold text-slate-900">
-                7-Day User Engagement Trend
+                Real Study &amp; Academic Analytics Board
               </h2>
             </div>
             <p className="mt-1 text-xs text-slate-600">
-              Daily file downloads and video viewing minutes over the past week.
+              Live metrics computed from your saved practice exams, short course enrollments, weekly
+              study plan, and hub resources.
             </p>
           </div>
-          <div className="flex items-center gap-4 text-xs font-medium text-slate-600">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-3 w-3 rounded-full bg-[#1E3A5F]" aria-hidden="true" />
-              <span>File Downloads</span>
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-3 w-3 rounded-full bg-[#10B981]" aria-hidden="true" />
-              <span>Video Minutes</span>
-            </span>
+
+          <div
+            role="group"
+            aria-label="Analytics time range"
+            className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 self-start sm:self-auto"
+          >
+            {([7, 14, 30] as AnalyticsWindowDays[]).map((days) => (
+              <button
+                key={days}
+                type="button"
+                onClick={() => setAnalyticsWindow(days)}
+                aria-pressed={analyticsWindow === days}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  analyticsWindow === days
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {days} Days
+              </button>
+            ))}
           </div>
         </div>
 
-        <div className="h-72 w-full pt-4">
-          <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={engagementData} margin={{ top: 10, right: 20, left: -20, bottom: 0 }}>
-              <defs>
-                <linearGradient id="colorDownloads" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#1E3A5F" stopOpacity={0.35} />
-                  <stop offset="95%" stopColor="#1E3A5F" stopOpacity={0.0} />
-                </linearGradient>
-                <linearGradient id="colorVideoMins" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#10B981" stopOpacity={0.35} />
-                  <stop offset="95%" stopColor="#10B981" stopOpacity={0.0} />
-                </linearGradient>
-              </defs>
-              <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-              <XAxis
-                dataKey="dayLabel"
-                stroke="#64748B"
-                fontSize={12}
-                tickLine={false}
-                axisLine={{ stroke: '#CBD5E1' }}
-              />
-              <YAxis
-                stroke="#64748B"
-                fontSize={12}
-                tickLine={false}
-                axisLine={{ stroke: '#CBD5E1' }}
-                allowDecimals={false}
-              />
-              <Tooltip
-                contentStyle={{
-                  backgroundColor: '#FFFFFF',
-                  borderColor: '#CBD5E1',
-                  borderRadius: '0.75rem',
-                  boxShadow: '0 10px 15px -3px rgba(0, 0, 0, 0.1)',
-                  fontSize: '13px',
-                }}
-                formatter={(value: unknown, name: unknown) => [
-                  value as React.ReactNode,
-                  name === 'downloads' ? 'File Downloads' : 'Video Minutes',
-                ]}
-                labelStyle={{ fontWeight: 600, color: '#0F172A', marginBottom: 4 }}
-              />
-              <Area
-                type="monotone"
-                dataKey="downloads"
-                name="downloads"
-                stroke="#1E3A5F"
-                strokeWidth={2.5}
-                fillOpacity={1}
-                fill="url(#colorDownloads)"
-              />
-              <Area
-                type="monotone"
-                dataKey="videoMinutes"
-                name="videoMinutes"
-                stroke="#10B981"
-                strokeWidth={2.5}
-                fillOpacity={1}
-                fill="url(#colorVideoMins)"
-              />
-            </AreaChart>
-          </ResponsiveContainer>
+        {/* 4 Live KPI Readouts */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="rounded-lg border border-slate-200/80 bg-[#F8F9FB] p-4">
+            <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+              <span>Practice Avg Score</span>
+              <BookOpenCheck className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+            </div>
+            <p className="mt-2 font-display text-2xl font-semibold text-slate-900 tabular-nums">
+              {loading
+                ? '—'
+                : analytics.averagePracticeScorePct !== null
+                  ? `${analytics.averagePracticeScorePct}%`
+                  : '—'}
+            </p>
+            <p className="mt-1 text-xs text-slate-600 tabular-nums">
+              {analytics.totalAttempts === 0
+                ? 'No practice attempts recorded yet'
+                : `${analytics.totalAttempts} attempts (${analytics.quizletAttemptCount} quizlets · ${analytics.practiceExamAttemptCount} exams)`}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200/80 bg-[#F8F9FB] p-4">
+            <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+              <span>Short Course Progress</span>
+              <Layers className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+            </div>
+            <p className="mt-2 font-display text-2xl font-semibold text-slate-900 tabular-nums">
+              {loading
+                ? '—'
+                : analytics.shortCourseAvgProgressPct !== null
+                  ? `${analytics.shortCourseAvgProgressPct}%`
+                  : '0%'}
+            </p>
+            <p className="mt-1 text-xs text-slate-600 tabular-nums">
+              {analytics.enrolledCoursesCount === 0
+                ? 'No active short course enrollments'
+                : `${analytics.enrolledCoursesCount} active · ${analytics.completedCoursesCount} completed`}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200/80 bg-[#F8F9FB] p-4">
+            <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+              <span>Weekly Study Plan</span>
+              <CalendarDays className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+            </div>
+            <p className="mt-2 font-display text-2xl font-semibold text-slate-900 tabular-nums">
+              {loading
+                ? '—'
+                : `${analytics.weeklyCompletedSessions}/${analytics.weeklyTargetSessions}`}
+            </p>
+            <p className="mt-1 text-xs text-slate-600 tabular-nums">
+              {analytics.weeklyTopicsTotal === 0
+                ? 'No study sessions logged this week'
+                : `${analytics.weeklyCompletionPct}% across ${analytics.weeklyTopicsTotal} weekly topics`}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200/80 bg-[#F8F9FB] p-4">
+            <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+              <span>Library &amp; Contributions</span>
+              <Award className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+            </div>
+            <p className="mt-2 font-display text-2xl font-semibold text-slate-900 tabular-nums">
+              {loading ? '—' : analytics.matchingCourseResourcesCount}
+            </p>
+            <p className="mt-1 text-xs text-slate-600 tabular-nums">
+              {analytics.myContributionsCount} your uploads ({analytics.approvedContributionsCount}{' '}
+              approved) · {analytics.upcomingExamsCount} exams ahead
+            </p>
+          </div>
+        </div>
+
+        {/* Real Activity Chart */}
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              Daily Recorded Activity ({analyticsWindow}-Day Window)
+            </p>
+            <div className="flex flex-wrap items-center gap-4 text-xs font-medium text-slate-600">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-xs bg-[#1E3A5F]" aria-hidden="true" />
+                <span>Assessments Completed</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-xs bg-[#10B981]" aria-hidden="true" />
+                <span>Library &amp; Course Events</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-0.5 w-3.5 bg-[#D97706]" aria-hidden="true" />
+                <span>Daily Avg Score (%)</span>
+              </span>
+            </div>
+          </div>
+
+          {!loading && !analytics.hasActivityInWindow ? (
+            <div className="rounded-xl border border-dashed border-slate-200 bg-[#F8F9FB] px-6 py-10 text-center">
+              <p className="text-sm font-medium text-slate-900">
+                No recorded activity in the past {analyticsWindow} days
+              </p>
+              <p className="mt-1 text-xs text-slate-600 max-w-md mx-auto">
+                Complete practice quizzes, enroll in short courses, or log weekly study sessions to
+                populate your activity timeline.
+              </p>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => onNavigate('practice_exams')}
+                  className="rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#162C49] transition-colors"
+                >
+                  Take Practice Exam
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('calendar')}
+                  className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+                >
+                  Log Study Plan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('courses')}
+                  className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+                >
+                  Browse Short Courses
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="h-72 w-full pt-2">
+              <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart
+                  data={analytics.dailySeries}
+                  margin={{ top: 10, right: 12, left: -16, bottom: 0 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                  <XAxis
+                    dataKey="dayLabel"
+                    stroke="#64748B"
+                    fontSize={11}
+                    tickLine={false}
+                    axisLine={{ stroke: '#CBD5E1' }}
+                  />
+                  <YAxis
+                    yAxisId="left"
+                    stroke="#64748B"
+                    fontSize={11}
+                    tickLine={false}
+                    axisLine={{ stroke: '#CBD5E1' }}
+                    allowDecimals={false}
+                  />
+                  <YAxis
+                    yAxisId="right"
+                    orientation="right"
+                    domain={[0, 100]}
+                    stroke="#D97706"
+                    fontSize={11}
+                    tickLine={false}
+                    axisLine={false}
+                    unit="%"
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: '#FFFFFF',
+                      borderColor: '#CBD5E1',
+                      borderRadius: '0.75rem',
+                      boxShadow: '0 10px 15px -3px rgba(0, 0, 0, 0.1)',
+                      fontSize: '12px',
+                    }}
+                    formatter={(value: unknown, name: unknown) => {
+                      if (name === 'avgScorePct') {
+                        return [value === null || value === undefined ? '—' : `${value}%`, 'Avg Score'];
+                      }
+                      if (name === 'practiceAttempts') {
+                        return [value as React.ReactNode, 'Assessments Completed'];
+                      }
+                      return [value as React.ReactNode, 'Library & Course Events'];
+                    }}
+                    labelStyle={{ fontWeight: 600, color: '#0F172A', marginBottom: 4 }}
+                  />
+                  <Bar
+                    yAxisId="left"
+                    dataKey="practiceAttempts"
+                    name="practiceAttempts"
+                    fill="#1E3A5F"
+                    radius={[4, 4, 0, 0]}
+                    maxBarSize={28}
+                  />
+                  <Bar
+                    yAxisId="left"
+                    dataKey="libraryAndCourseEvents"
+                    name="libraryAndCourseEvents"
+                    fill="#10B981"
+                    radius={[4, 4, 0, 0]}
+                    maxBarSize={28}
+                  />
+                  <Line
+                    yAxisId="right"
+                    type="monotone"
+                    dataKey="avgScorePct"
+                    name="avgScorePct"
+                    stroke="#D97706"
+                    strokeWidth={2}
+                    dot={{ r: 3, fill: '#D97706' }}
+                    connectNulls
+                  />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+
+        {/* Course Breakdown & Next Exam Row */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 border-t border-slate-100 pt-5">
+          <div className="lg:col-span-2 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                Course Breakdown (Real Records)
+              </h3>
+              <button
+                type="button"
+                onClick={() => onNavigate('profile')}
+                className="text-xs font-medium text-[#1E3A5F] hover:underline"
+              >
+                Edit Saved Courses
+              </button>
+            </div>
+
+            {analytics.courseBreakdown.length === 0 ? (
+              <p className="text-xs text-slate-600 py-3">
+                Add your courses in Profile or complete an assessment to track course-by-course
+                performance here.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 rounded-lg border border-slate-200/80">
+                {analytics.courseBreakdown.map((row) => (
+                  <div
+                    key={row.courseCode}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs"
+                  >
+                    <span className="font-mono font-semibold text-slate-900">
+                      {row.courseCode}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-600 tabular-nums">
+                      <span>{row.attemptCount} attempts</span>
+                      <span>
+                        Avg:{' '}
+                        <strong className="text-slate-900">
+                          {row.avgScorePct !== null ? `${row.avgScorePct}%` : '—'}
+                        </strong>
+                      </span>
+                      <span>{row.resourceCount} files/videos</span>
+                      {row.shortCourseProgressPct !== null && (
+                        <span className="text-emerald-700 font-medium">
+                          {row.shortCourseProgressPct}% course done
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-lg border border-slate-200/80 bg-[#F8F9FB] p-4 flex flex-col justify-between space-y-3">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                Next Exam Countdown
+              </p>
+              {analytics.nextExam ? (
+                <>
+                  <p className="mt-2 text-sm font-semibold text-slate-900">
+                    {analytics.nextExam.countdown.course_code} ·{' '}
+                    {analytics.nextExam.countdown.exam_title}
+                  </p>
+                  <p
+                    className={`mt-1 text-xs font-medium ${
+                      analytics.nextExam.status.isUrgent ? 'text-amber-700' : 'text-emerald-700'
+                    }`}
+                  >
+                    {analytics.nextExam.status.label} ·{' '}
+                    {new Date(analytics.nextExam.countdown.exam_date).toLocaleDateString()}
+                  </p>
+                </>
+              ) : (
+                <p className="mt-2 text-xs text-slate-600">
+                  No upcoming exams scheduled in Study Calendar yet.
+                </p>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('calendar')}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1E3A5F] hover:text-[#162C49] self-start"
+            >
+              <span>Open Study Calendar</span>
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
         </div>
       </section>
 

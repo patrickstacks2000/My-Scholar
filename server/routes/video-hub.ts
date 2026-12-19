@@ -1,29 +1,8 @@
 import { Router, type Request, type Response } from 'express';
 import { createClient } from '@supabase/supabase-js';
 import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from '../lib/supabaseAdmin.ts';
-import {
-  runMultiSourceVideoDiscovery,
-  type DiscoveredVideoItem,
-  type VideoDiscoveryResponse,
-} from '../../src/utils/videoDiscovery.ts';
 
 const router = Router();
-
-export type { DiscoveredVideoItem, VideoDiscoveryResponse };
-
-export async function discoverVideos(rawQuery: string): Promise<VideoDiscoveryResponse> {
-  return runMultiSourceVideoDiscovery(rawQuery, {
-    youtubeApiKey: process.env.YOUTUBE_API_KEY,
-    maxResults: 16,
-  });
-}
-
-router.get('/api/video-hub/discover', async (req: Request, res: Response) => {
-  res.setHeader('Cache-Control', 'no-store');
-  const q = typeof req.query.q === 'string' ? req.query.q : '';
-  const payload = await discoverVideos(q);
-  res.json(payload);
-});
 
 router.get('/api/video-hub', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -61,7 +40,6 @@ router.get('/api/video-hub', async (req: Request, res: Response) => {
       .order('created_at', { ascending: false });
 
     if (userId) {
-      // Rely on explicit OR filter when owner column exists, and fall back to RLS-scoped select if schema differs
       const withOwner = await client
         .from('video_hub_items')
         .select('*')
@@ -69,7 +47,9 @@ router.get('/api/video-hub', async (req: Request, res: Response) => {
         .order('created_at', { ascending: false });
 
       if (!withOwner.error) {
-        const rows = (withOwner.data ?? []).map((row) => normalizeHubRow(row as Record<string, unknown>));
+        const rows = (withOwner.data ?? []).map((row) =>
+          normalizeHubRow(row as Record<string, unknown>)
+        );
         res.json({ items: rows });
         return;
       }
@@ -81,7 +61,9 @@ router.get('/api/video-hub', async (req: Request, res: Response) => {
         .order('created_at', { ascending: false });
 
       if (!withUser.error) {
-        const rows = (withUser.data ?? []).map((row) => normalizeHubRow(row as Record<string, unknown>));
+        const rows = (withUser.data ?? []).map((row) =>
+          normalizeHubRow(row as Record<string, unknown>)
+        );
         res.json({ items: rows });
         return;
       }
@@ -108,25 +90,30 @@ function normalizeHubRow(row: Record<string, unknown>): Record<string, unknown> 
   const externalUrl = typeof row.external_url === 'string' ? row.external_url.trim() || null : null;
   const videoStoragePath =
     typeof row.video_storage_path === 'string' ? row.video_storage_path.trim() || null : null;
-  const rawType = typeof row.item_type === 'string'
-    ? row.item_type
-    : typeof row.video_type === 'string'
-      ? row.video_type
-      : typeof row.source_type === 'string'
-        ? row.source_type
-        : null;
-  const itemType =
-    rawType === 'uploaded_video' || rawType === 'external_link'
-      ? rawType
-      : videoStoragePath
-        ? 'uploaded_video'
-        : 'external_link';
+  const rawType =
+    typeof row.source_type === 'string'
+      ? row.source_type
+      : typeof row.item_type === 'string'
+        ? row.item_type
+        : typeof row.video_type === 'string'
+          ? row.video_type
+          : null;
+  const sourceType =
+    rawType === 'uploaded_file' || rawType === 'uploaded_video'
+      ? 'uploaded_file'
+      : rawType === 'external_link'
+        ? 'external_link'
+        : videoStoragePath
+          ? 'uploaded_file'
+          : 'external_link';
 
   return {
     ...row,
-    item_type: itemType,
+    source_type: sourceType,
+    item_type: sourceType === 'uploaded_file' ? 'uploaded_video' : 'external_link',
     external_url: externalUrl,
     video_storage_path: videoStoragePath,
+    file_size_bytes: typeof row.file_size_bytes === 'number' ? row.file_size_bytes : null,
   };
 }
 

@@ -68,11 +68,13 @@ test('rankMatchingResources ranks exact course_code and extracted_text matches h
 
 test('getKuzipaSystemInstruction differentiates Study Router vs Assignment Assistant', () => {
   const studyPrompt = getKuzipaSystemInstruction('study_router');
-  assert.ok(studyPrompt.includes('Zambian university students'));
+  assert.ok(studyPrompt.includes('study tutor on My Scholar'));
+  assert.ok(studyPrompt.includes('NEUTRAL DOCUMENTS RULE'));
   assert.ok(studyPrompt.includes('past paper'));
 
   const assignPrompt = getKuzipaSystemInstruction('assignment_assistant');
   assert.ok(assignPrompt.includes('NEVER write a complete copy-paste essay'));
+  assert.ok(assignPrompt.includes('NEUTRAL DOCUMENTS RULE'));
   assert.ok(assignPrompt.toLowerCase().includes('check-for-understanding'));
 });
 

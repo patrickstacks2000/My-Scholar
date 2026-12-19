@@ -5,9 +5,12 @@ import {
   DISABLED_PAYMENT_METHODS_NOTE,
   ENABLED_PAYMENT_METHODS,
   formatPaymentSubmittedBanner,
+  formatPendingVerificationReceipt,
   getPlanOption,
+  normalizePaymentCategory,
   PAYMENT_METHODS,
   validateCheckoutPaymentInput,
+  validateGeneralPaymentRequest,
   validateUpgradePaymentInput,
 } from './subscription';
 
@@ -191,4 +194,70 @@ test('plan pricing and Airtel Money validation require enabled provider, valid p
     }),
     null
   );
+});
+
+test('general payment requests accept flexible positive ZMW amounts without tier lock and require purpose and reference code', () => {
+  assert.equal(
+    validateGeneralPaymentRequest({
+      amountZmw: 47.5,
+      paymentPurpose: 'FIN-101 Course + Notes Bundle',
+      paymentCategory: 'short_course',
+      referenceCode: 'PP261219.01',
+    }),
+    null
+  );
+
+  assert.equal(
+    validateGeneralPaymentRequest({
+      amountZmw: '150',
+      paymentPurpose: 'Custom Study Support',
+      referenceCode: 'AIRTEL-998811',
+    }),
+    null
+  );
+
+  assert.notEqual(
+    validateGeneralPaymentRequest({
+      amountZmw: 0,
+      paymentPurpose: 'Monthly Subscription',
+      referenceCode: 'PP261219.01',
+    }),
+    null
+  );
+
+  assert.notEqual(
+    validateGeneralPaymentRequest({
+      amountZmw: 30,
+      paymentPurpose: '   ',
+      referenceCode: 'PP261219.01',
+    }),
+    null
+  );
+
+  assert.equal(
+    validateGeneralPaymentRequest({
+      amountZmw: 30,
+      paymentPurpose: 'Monthly Subscription',
+      referenceCode: '   ',
+    }),
+    'Reference / SMS Code is mandatory.'
+  );
+
+  assert.equal(
+    validateGeneralPaymentRequest({
+      amountZmw: 45,
+      paymentPurpose: 'Excel Course Unlock',
+    }),
+    'Reference / SMS Code is mandatory.'
+  );
+
+  assert.equal(normalizePaymentCategory('short_course'), 'short_course');
+  assert.equal(normalizePaymentCategory('paid_material'), 'paid_material');
+  assert.equal(normalizePaymentCategory('unknown_cat'), 'general');
+
+  const receipt = formatPendingVerificationReceipt(47.5, 'FIN-101 Bundle', 'PP261219.01');
+  assert.ok(receipt.includes('Pending Admin Verification'));
+  assert.ok(receipt.includes('ZMW 47.50'));
+  assert.ok(receipt.includes('FIN-101 Bundle'));
+  assert.ok(receipt.includes('Ref: PP261219.01'));
 });

@@ -6,6 +6,8 @@ import {
   CalendarDays,
   CheckCircle2,
   ClipboardCheck,
+  Compass,
+  CreditCard,
   FileText,
   GraduationCap,
   Layers,
@@ -48,6 +50,7 @@ export type WorkspaceSection =
   | 'lecturers'
   | 'teaching'
   | 'upload'
+  | 'payments'
   | 'profile'
   | 'admin';
 
@@ -59,6 +62,7 @@ interface AppShellProps {
   onOpenUpgrade: (preferredPlan?: SubscriptionPlanId) => void;
   onOpenAdminPortal?: () => void;
   onOpenLegal?: (docId: LegalDocId) => void;
+  onReplayTour?: () => void;
   subscriptionBanner?: string | null;
   onDismissBanner?: () => void;
   children: React.ReactNode;
@@ -78,6 +82,7 @@ const SECTION_TITLES: Record<WorkspaceSection, string> = {
   lecturers: 'Lecturer Marketplace',
   teaching: 'Teaching & Ledger',
   upload: 'Upload Study Material',
+  payments: 'Payments & Checkout',
   profile: 'Academic Profile',
   admin: 'Admin Portal',
 };
@@ -90,6 +95,7 @@ export function AppShell({
   onOpenUpgrade,
   onOpenAdminPortal,
   onOpenLegal,
+  onReplayTour,
   subscriptionBanner,
   onDismissBanner,
   children,
@@ -113,6 +119,8 @@ export function AppShell({
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { id: 'social', label: 'Social Hub', icon: Users },
+    { id: 'lecturers', label: 'Lecturer Marketplace', icon: GraduationCap },
     { id: 'files', label: 'File Hub', icon: FileText },
     { id: 'videos', label: 'Video Hub', icon: PlaySquare },
     { id: 'kuzipa', label: 'Kuzipa AI', icon: Sparkles },
@@ -123,14 +131,13 @@ export function AppShell({
     ...(showTeachingTab
       ? [{ id: 'studio' as const, label: 'Course Studio', icon: BookOpenCheck }]
       : []),
-    { id: 'lecturers', label: 'Lecturer Marketplace', icon: GraduationCap },
-    { id: 'social', label: 'Social Hub', icon: Users },
     ...(showTeachingTab
       ? [{ id: 'teaching' as const, label: 'Teaching & Ledger', icon: Briefcase }]
       : []),
     ...(allowUpload
       ? [{ id: 'upload' as const, label: 'Upload Resource', icon: Upload }]
       : []),
+    { id: 'payments', label: 'Payments & Checkout', icon: CreditCard },
     { id: 'profile', label: 'Academic Profile', icon: UserCircle },
     ...(isAdmin
       ? [{ id: 'admin' as const, label: 'Admin Portal', icon: ShieldCheck }]
@@ -209,6 +216,16 @@ export function AppShell({
               </p>
             </div>
           </div>
+          {onReplayTour && (
+            <button
+              type="button"
+              onClick={onReplayTour}
+              className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+            >
+              <Compass className="h-4 w-4 shrink-0 text-[#1E3A5F]" aria-hidden="true" />
+              <span>Replay Tour</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onSignOut}
@@ -276,6 +293,19 @@ export function AppShell({
                   <p className="truncate text-xs text-slate-500">{roleLabel}</p>
                 </div>
               </div>
+              {onReplayTour && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onReplayTour();
+                  }}
+                  className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                >
+                  <Compass className="h-4 w-4 shrink-0 text-[#1E3A5F]" aria-hidden="true" />
+                  <span>Replay Tour</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onSignOut}

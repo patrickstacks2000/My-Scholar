@@ -17,6 +17,10 @@ export interface Quizlet {
   institution_id: string | null;
   questions_json: unknown;
   created_at?: string;
+  question_count?: number;
+  total_marks?: number;
+  duration_mins?: number;
+  pass_percentage?: number;
 }
 
 export interface PracticeExamQuestion {
@@ -30,16 +34,61 @@ export interface PracticeExamQuestion {
   rubric_or_answer: string;
 }
 
+export const EXAM_DURATION_PRESETS = [30, 45, 60, 90, 120] as const;
+export type ExamDurationPreset = (typeof EXAM_DURATION_PRESETS)[number];
+
+export const EXAM_DIFFICULTIES = ['easy', 'medium', 'hard'] as const;
+export type ExamDifficulty = (typeof EXAM_DIFFICULTIES)[number];
+
 export interface PracticeExam {
   id: string;
   title: string;
   course_code: string;
   academic_year: number | null;
   duration_mins: number | null;
+  difficulty?: ExamDifficulty | null;
   program_id: string | null;
   institution_id: string | null;
   questions_json: unknown;
   created_at?: string;
+  question_count?: number;
+  mcq_count?: number;
+  short_answer_count?: number;
+  total_marks?: number;
+  pass_percentage?: number;
+}
+
+export interface QuizletMetrics {
+  questionCount: number;
+  totalMarks: number;
+  minOptionCount: number;
+  durationMins: number;
+  passPercentage: number;
+}
+
+export interface PracticeExamMetrics {
+  questionCount: number;
+  mcqCount: number;
+  shortAnswerCount: number;
+  mcqMaxMarks: number;
+  shortAnswerMaxMarks: number;
+  totalMarks: number;
+  durationMins: number;
+  difficulty: ExamDifficulty;
+  passPercentage: number;
+}
+
+export interface ExamBlueprint {
+  durationMins: ExamDurationPreset;
+  difficulty: ExamDifficulty;
+  mcqCount: number;
+  shortAnswerCount: number;
+  mcqMarksEach: number;
+  shortAnswerMarksEach: number;
+  totalMarks: number;
+  recommendedQuestionCount: number;
+  difficultyLabel: string;
+  rigorDirective: string;
 }
 
 export interface ShortAnswerAiFeedback {
@@ -90,6 +139,123 @@ export interface PracticeAttempt {
   completed_at: string;
 }
 
+export const DEFAULT_PASS_PERCENTAGE = 50;
+
+export function normalizeExamDifficulty(raw: unknown): ExamDifficulty {
+  const val = String(raw ?? '').trim().toLowerCase();
+  if (val === 'easy' || val === 'medium' || val === 'hard') {
+    return val;
+  }
+  return 'medium';
+}
+
+export function normalizeDurationPreset(raw: unknown): ExamDurationPreset {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return 30;
+  let closest: ExamDurationPreset = EXAM_DURATION_PRESETS[0];
+  let bestDiff = Math.abs(num - closest);
+  for (const preset of EXAM_DURATION_PRESETS) {
+    const diff = Math.abs(num - preset);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      closest = preset;
+    }
+  }
+  return closest;
+}
+
+export function getExamBlueprint(
+  rawDurationMins?: unknown,
+  rawDifficulty?: unknown
+): ExamBlueprint {
+  const durationMins = normalizeDurationPreset(rawDurationMins);
+  const difficulty = normalizeExamDifficulty(rawDifficulty);
+
+  const countsByDuration: Record<
+    ExamDurationPreset,
+    { mcqCount: number; shortAnswerCount: number }
+  > = {
+    30: { mcqCount: 8, shortAnswerCount: 3 },
+    45: { mcqCount: 10, shortAnswerCount: 4 },
+    60: { mcqCount: 12, shortAnswerCount: 5 },
+    90: { mcqCount: 15, shortAnswerCount: 7 },
+    120: { mcqCount: 20, shortAnswerCount: 10 },
+  };
+
+  const { mcqCount, shortAnswerCount } = countsByDuration[durationMins];
+  const mcqMarksEach = difficulty === 'hard' ? 2 : 1;
+  const shortAnswerMarksEach =
+    difficulty === 'easy'
+      ? 4
+      : difficulty === 'hard'
+        ? durationMins >= 60
+          ? 8
+          : 6
+        : durationMins >= 60
+          ? 6
+          : 5;
+
+  const totalMarks = mcqCount * mcqMarksEach + shortAnswerCount * shortAnswerMarksEach;
+  const difficultyLabel =
+    difficulty === 'easy' ? 'Easy' : difficulty === 'hard' ? 'Hard' : 'Medium';
+
+  const rigorDirective =
+    difficulty === 'easy'
+      ? 'Focus on foundational concepts, clear definitions, direct single-step calculations, and core concept checks.'
+      : difficulty === 'hard'
+        ? 'Require multi-step synthesis, edge-case evaluation, numerical/quantitative proofs, close distractors, and rigorous critical analysis.'
+        : 'Balance conceptual recall with applied problem-solving, structured multi-part short-answer prompts, and plausible MCQ distractors.';
+
+  return {
+    durationMins,
+    difficulty,
+    mcqCount,
+    shortAnswerCount,
+    mcqMarksEach,
+    shortAnswerMarksEach,
+    totalMarks,
+    recommendedQuestionCount: mcqCount + shortAnswerCount,
+    difficultyLabel,
+    rigorDirective,
+  };
+}
+
+const UNVERIFIED_INSTITUTION_PATTERN =
+  /\b(university of lagos|unilagos|unilag|university of zambia|unza|copperbelt university|cbu|university of lusaka|unilus|zcas university|zcasu|zcas|mulungushi university|mulungushi|evelyn hone college|evelyn hone|national institute of public administration|nipa|cavendish university|eden university|copperstone university|chreso university|texila american university|texila|apex medical university|kwame nkrumah university|mukuba university|chalimbana university|kapasa makasa university|palabana university|rockview university|northrise university|rusangu university|gideon robert university|levy mwanawasa medical university|lmmu|makerere university|makerere|university of nairobi|university of cape town|witwatersrand|harvard|oxford|stanford|cambridge|yale)\b/gi;
+
+const PURE_SCHOOL_CODE_PATTERN =
+  /^(unilagos|unilag|unza|cbu|unilus|zcasu|zcas|mulungushi|mu|nipa|lmmu)$/i;
+
+export function containsUnverifiedInstitutionName(text: string | null | undefined): boolean {
+  if (!text) return false;
+  UNVERIFIED_INSTITUTION_PATTERN.lastIndex = 0;
+  return UNVERIFIED_INSTITUTION_PATTERN.test(text);
+}
+
+export function stripUnverifiedInstitutionMentions(text: string | null | undefined): string {
+  if (!text) return '';
+  const stripped = text
+    .replace(UNVERIFIED_INSTITUTION_PATTERN, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s:\-–—,|·]+/, '')
+    .replace(/[\s:\-–—,|·]+$/, '')
+    .trim();
+  return stripped;
+}
+
+export function normalizeCourseCodeForGenericSet(
+  rawCode: string | null | undefined,
+  hasVerifiedInstitution: boolean
+): string {
+  const cleaned = String(rawCode ?? '').trim().toUpperCase();
+  if (!cleaned) return 'GENERAL';
+  if (!hasVerifiedInstitution && PURE_SCHOOL_CODE_PATTERN.test(cleaned)) {
+    return 'GENERAL';
+  }
+  return cleaned;
+}
+
 function parseJsonArray(raw: unknown): unknown[] {
   if (Array.isArray(raw)) return raw;
   if (typeof raw === 'string') {
@@ -105,72 +271,91 @@ function parseJsonArray(raw: unknown): unknown[] {
   return [];
 }
 
-export function normalizeQuizletQuestions(raw: unknown): QuizletQuestion[] {
+export function normalizeQuizletQuestions(
+  raw: unknown,
+  options?: { stripUnverifiedInstitutions?: boolean }
+): QuizletQuestion[] {
+  const shouldStrip = Boolean(options?.stripUnverifiedInstitutions);
+  const cleanText = (val: string) =>
+    shouldStrip ? stripUnverifiedInstitutionMentions(val) : val.trim();
+
   const arr = parseJsonArray(raw);
   return arr
     .map((item, idx): QuizletQuestion | null => {
       if (!item || typeof item !== 'object') return null;
       const obj = item as Record<string, unknown>;
-      const prompt = String(obj.prompt ?? obj.question ?? '').trim();
+      const prompt = cleanText(String(obj.prompt ?? obj.question ?? ''));
       if (!prompt) return null;
 
-      const options = Array.isArray(obj.options)
-        ? obj.options.map((opt) => String(opt ?? '').trim()).filter(Boolean)
+      const parsedOptions = Array.isArray(obj.options)
+        ? obj.options.map((opt) => cleanText(String(opt ?? ''))).filter(Boolean)
         : [];
-      if (options.length < 2) return null;
+      if (parsedOptions.length < 2) return null;
 
       const rawCorrect = Number(obj.correct_index ?? obj.correctIndex ?? 0);
       const correctIndex =
-        Number.isInteger(rawCorrect) && rawCorrect >= 0 && rawCorrect < options.length
+        Number.isInteger(rawCorrect) && rawCorrect >= 0 && rawCorrect < parsedOptions.length
           ? rawCorrect
           : 0;
 
       return {
         id: String(obj.id ?? `q-${idx + 1}`),
         prompt,
-        options,
+        options: parsedOptions,
         correct_index: correctIndex,
-        explanation: String(obj.explanation ?? obj.rationale ?? '').trim(),
+        explanation: cleanText(String(obj.explanation ?? obj.rationale ?? '')),
       };
     })
     .filter((q): q is QuizletQuestion => q !== null);
 }
 
-export function normalizePracticeExamQuestions(raw: unknown): PracticeExamQuestion[] {
+export function normalizePracticeExamQuestions(
+  raw: unknown,
+  options?: { stripUnverifiedInstitutions?: boolean }
+): PracticeExamQuestion[] {
+  const shouldStrip = Boolean(options?.stripUnverifiedInstitutions);
+  const cleanText = (val: string) =>
+    shouldStrip ? stripUnverifiedInstitutionMentions(val) : val.trim();
+
   const arr = parseJsonArray(raw);
   return arr
     .map((item, idx): PracticeExamQuestion | null => {
       if (!item || typeof item !== 'object') return null;
       const obj = item as Record<string, unknown>;
-      const prompt = String(obj.prompt ?? obj.question ?? '').trim();
+      const prompt = cleanText(String(obj.prompt ?? obj.question ?? ''));
       if (!prompt) return null;
 
-      const options = Array.isArray(obj.options)
-        ? obj.options.map((opt) => String(opt ?? '').trim()).filter(Boolean)
+      const parsedOptions = Array.isArray(obj.options)
+        ? obj.options.map((opt) => cleanText(String(opt ?? ''))).filter(Boolean)
         : [];
 
       const rawType = String(obj.type ?? '').toLowerCase();
       const isMcq =
-        rawType === 'mcq' || (rawType !== 'short_answer' && options.length >= 2);
+        rawType === 'mcq' || (rawType !== 'short_answer' && parsedOptions.length >= 2);
 
       const rawMarks = Number(obj.max_marks ?? obj.marks ?? (isMcq ? 1 : 5));
-      const maxMarks = Number.isFinite(rawMarks) && rawMarks > 0 ? Math.round(rawMarks) : isMcq ? 1 : 5;
+      const maxMarks =
+        Number.isFinite(rawMarks) && rawMarks > 0
+          ? Math.max(1, Math.round(rawMarks))
+          : isMcq
+            ? 1
+            : 5;
 
-      if (isMcq && options.length >= 2) {
+      if (isMcq && parsedOptions.length >= 2) {
         const rawCorrect = Number(obj.correct_index ?? obj.correctIndex ?? 0);
         const correctIndex =
-          Number.isInteger(rawCorrect) && rawCorrect >= 0 && rawCorrect < options.length
+          Number.isInteger(rawCorrect) && rawCorrect >= 0 && rawCorrect < parsedOptions.length
             ? rawCorrect
             : 0;
         return {
           id: String(obj.id ?? `ex-${idx + 1}`),
           type: 'mcq',
           prompt,
-          options,
+          options: parsedOptions,
           correct_index: correctIndex,
-          explanation: String(obj.explanation ?? '').trim(),
+          explanation: cleanText(String(obj.explanation ?? '')),
           max_marks: maxMarks,
-          rubric_or_answer: options[correctIndex] ?? '',
+          rubric_or_answer: parsedOptions[correctIndex] ?? '',
         };
       }
 
@@ -180,18 +365,165 @@ export function normalizePracticeExamQuestions(raw: unknown): PracticeExamQuesti
         prompt,
         options: [],
         correct_index: null,
-        explanation: String(obj.explanation ?? '').trim(),
+        explanation: cleanText(String(obj.explanation ?? '')),
         max_marks: maxMarks,
-        rubric_or_answer: String(
-          obj.rubric_or_answer ?? obj.rubric ?? obj.model_answer ?? obj.answer ?? ''
-        ).trim(),
+        rubric_or_answer: cleanText(
+          String(obj.rubric_or_answer ?? obj.rubric ?? obj.model_answer ?? obj.answer ?? '')
+        ),
       };
     })
     .filter((q): q is PracticeExamQuestion => q !== null);
 }
 
 export function computeExamMaxScore(questions: PracticeExamQuestion[]): number {
-  return questions.reduce((sum, q) => sum + Math.max(1, q.max_marks), 0);
+  return questions.reduce((sum, q) => sum + Math.max(1, Math.round(q.max_marks || 1)), 0);
+}
+
+export function computeRecommendedExamDurationMins(questions: PracticeExamQuestion[]): number {
+  if (questions.length === 0) return 15;
+  const mcqCount = questions.filter((q) => q.type === 'mcq').length;
+  const shortCount = questions.length - mcqCount;
+  const rawEstimate = mcqCount * 2 + shortCount * 8;
+  const rounded = Math.ceil(rawEstimate / 5) * 5;
+  return Math.min(180, Math.max(10, rounded));
+}
+
+export function normalizeExamDurationMins(
+  questions: PracticeExamQuestion[],
+  rawDurationMins: number | null | undefined
+): number {
+  const recommended = computeRecommendedExamDurationMins(questions);
+  if (typeof rawDurationMins !== 'number' || !Number.isFinite(rawDurationMins) || rawDurationMins <= 0) {
+    return recommended;
+  }
+  const rounded = Math.round(rawDurationMins);
+  const minBound = Math.max(5, Math.floor(recommended * 0.5));
+  const maxBound = Math.min(180, Math.ceil(recommended * 2));
+  if (rounded < minBound || rounded > maxBound) {
+    return recommended;
+  }
+  return rounded;
+}
+
+export function computeQuizletMetrics(
+  questions: QuizletQuestion[],
+  rawDurationMins?: number | null
+): QuizletMetrics {
+  const questionCount = questions.length;
+  const minOptionCount =
+    questionCount > 0 ? Math.min(...questions.map((q) => q.options.length)) : 0;
+  const recommendedDuration = Math.max(5, Math.ceil(questionCount * 1.5));
+  const durationMins =
+    typeof rawDurationMins === 'number' &&
+    Number.isFinite(rawDurationMins) &&
+    rawDurationMins >= 5 &&
+    rawDurationMins <= 120
+      ? Math.round(rawDurationMins)
+      : recommendedDuration;
+
+  return {
+    questionCount,
+    totalMarks: questionCount,
+    minOptionCount,
+    durationMins,
+    passPercentage: DEFAULT_PASS_PERCENTAGE,
+  };
+}
+
+export function computePracticeExamMetrics(
+  questions: PracticeExamQuestion[],
+  rawDurationMins?: number | null,
+  rawDifficulty?: ExamDifficulty | string | null
+): PracticeExamMetrics {
+  let mcqCount = 0;
+  let shortAnswerCount = 0;
+  let mcqMaxMarks = 0;
+  let shortAnswerMaxMarks = 0;
+
+  for (const q of questions) {
+    const marks = Math.max(1, Math.round(q.max_marks || 1));
+    if (q.type === 'mcq') {
+      mcqCount += 1;
+      mcqMaxMarks += marks;
+    } else {
+      shortAnswerCount += 1;
+      shortAnswerMaxMarks += marks;
+    }
+  }
+
+  return {
+    questionCount: questions.length,
+    mcqCount,
+    shortAnswerCount,
+    mcqMaxMarks,
+    shortAnswerMaxMarks,
+    totalMarks: mcqMaxMarks + shortAnswerMaxMarks,
+    durationMins: normalizeExamDurationMins(questions, rawDurationMins),
+    difficulty: normalizeExamDifficulty(rawDifficulty),
+    passPercentage: DEFAULT_PASS_PERCENTAGE,
+  };
+}
+
+export function sanitizeAndValidateQuizlet(quizlet: Quizlet): Quizlet {
+  const hasVerifiedInstitution = Boolean(quizlet.institution_id && quizlet.institution_id.trim());
+  const courseCode = normalizeCourseCodeForGenericSet(quizlet.course_code, hasVerifiedInstitution);
+  const questions = normalizeQuizletQuestions(quizlet.questions_json, {
+    stripUnverifiedInstitutions: !hasVerifiedInstitution,
+  });
+  const metrics = computeQuizletMetrics(questions, quizlet.duration_mins);
+  const cleanTitle = hasVerifiedInstitution
+    ? quizlet.title.trim()
+    : stripUnverifiedInstitutionMentions(quizlet.title) || `${courseCode}: Core Revision Quizlet`;
+  const cleanTopic = quizlet.topic
+    ? (hasVerifiedInstitution
+        ? quizlet.topic.trim()
+        : stripUnverifiedInstitutionMentions(quizlet.topic)) || null
+    : null;
+
+  return {
+    ...quizlet,
+    course_code: courseCode,
+    title: cleanTitle,
+    topic: cleanTopic,
+    questions_json: questions,
+    question_count: metrics.questionCount,
+    total_marks: metrics.totalMarks,
+    duration_mins: metrics.durationMins,
+    pass_percentage: metrics.passPercentage,
+  };
+}
+
+export function sanitizeAndValidatePracticeExam(exam: PracticeExam): PracticeExam {
+  const hasVerifiedInstitution = Boolean(exam.institution_id && exam.institution_id.trim());
+  const courseCode = normalizeCourseCodeForGenericSet(exam.course_code, hasVerifiedInstitution);
+  const questions = normalizePracticeExamQuestions(exam.questions_json, {
+    stripUnverifiedInstitutions: !hasVerifiedInstitution,
+  });
+  const metrics = computePracticeExamMetrics(questions, exam.duration_mins, exam.difficulty);
+  const cleanTitle = hasVerifiedInstitution
+    ? exam.title.trim()
+    : stripUnverifiedInstitutionMentions(exam.title) || `${courseCode}: Practice Exam`;
+
+  return {
+    ...exam,
+    course_code: courseCode,
+    title: cleanTitle,
+    academic_year:
+      typeof exam.academic_year === 'number' &&
+      Number.isInteger(exam.academic_year) &&
+      exam.academic_year >= 1990 &&
+      exam.academic_year <= 2100
+        ? exam.academic_year
+        : null,
+    duration_mins: metrics.durationMins,
+    difficulty: metrics.difficulty,
+    questions_json: questions,
+    question_count: metrics.questionCount,
+    mcq_count: metrics.mcqCount,
+    short_answer_count: metrics.shortAnswerCount,
+    total_marks: metrics.totalMarks,
+    pass_percentage: metrics.passPercentage,
+  };
 }
 
 export function filterQuizlets(quizlets: Quizlet[], query: string, courseFilter: string): Quizlet[] {
@@ -248,6 +580,8 @@ export function buildExamMarkingReport(params: {
   let shortAnswerMaxScore = 0;
 
   const questionResults: QuestionMarkingResult[] = params.questions.map((question) => {
+    const safeMaxMarks = Math.max(1, Math.round(question.max_marks || 1));
+
     if (question.type === 'mcq') {
       const selectedIdx = params.mcqSelections[question.id];
       const isValidSelection =
@@ -256,9 +590,9 @@ export function buildExamMarkingReport(params: {
         selectedIdx < question.options.length;
       const isCorrect =
         isValidSelection && question.correct_index !== null && selectedIdx === question.correct_index;
-      const awarded = isCorrect ? question.max_marks : 0;
+      const awarded = isCorrect ? safeMaxMarks : 0;
       mcqScore += awarded;
-      mcqMaxScore += question.max_marks;
+      mcqMaxScore += safeMaxMarks;
 
       const selectedLabel = isValidSelection ? question.options[selectedIdx] : 'No answer selected';
       const correctLabel =
@@ -272,7 +606,7 @@ export function buildExamMarkingReport(params: {
         prompt: question.prompt,
         studentAnswerText: selectedLabel,
         awardedMarks: awarded,
-        maxMarks: question.max_marks,
+        maxMarks: safeMaxMarks,
         isCorrectMcq: isCorrect,
         correctOptionLabel: correctLabel,
         whatWasRight: isCorrect
@@ -288,11 +622,11 @@ export function buildExamMarkingReport(params: {
     const rawResponse = (params.shortAnswers[question.id] ?? '').trim();
     const aiItem = aiMap.get(question.id);
     const clampedMarks = aiItem
-      ? Math.min(question.max_marks, Math.max(0, Math.round(aiItem.awardedMarks * 10) / 10))
+      ? Math.min(safeMaxMarks, Math.max(0, Math.round(aiItem.awardedMarks * 10) / 10))
       : 0;
 
     shortAnswerScore += clampedMarks;
-    shortAnswerMaxScore += question.max_marks;
+    shortAnswerMaxScore += safeMaxMarks;
 
     return {
       questionId: question.id,
@@ -300,7 +634,7 @@ export function buildExamMarkingReport(params: {
       prompt: question.prompt,
       studentAnswerText: rawResponse || 'No response submitted.',
       awardedMarks: clampedMarks,
-      maxMarks: question.max_marks,
+      maxMarks: safeMaxMarks,
       whatWasRight:
         aiItem?.whatWasRight?.trim() ||
         (rawResponse ? 'Attempt reviewed.' : 'No response was provided for this question.'),
@@ -308,7 +642,7 @@ export function buildExamMarkingReport(params: {
         aiItem?.missedMarksExplanation?.trim() ||
         (rawResponse
           ? 'Review key points below for full marks.'
-          : `Missed all ${question.max_marks} marks due to blank answer.`),
+          : `Missed all ${safeMaxMarks} marks due to blank answer.`),
       modelKeyPointSummary:
         aiItem?.modelKeyPointSummary?.trim() ||
         question.rubric_or_answer ||
@@ -324,9 +658,9 @@ export function buildExamMarkingReport(params: {
     totalScore,
     maxScore,
     percentage,
-    mcqScore,
+    mcqScore: Math.round(mcqScore * 10) / 10,
     mcqMaxScore,
-    shortAnswerScore,
+    shortAnswerScore: Math.round(shortAnswerScore * 10) / 10,
     shortAnswerMaxScore,
     questionResults,
     gradedAtIso: params.gradedAtIso ?? new Date().toISOString(),
@@ -339,20 +673,46 @@ export function extractExamReportFromAttempt(attempt: PracticeAttempt): ExamMark
   }
   const obj = attempt.ai_feedback_json as Partial<ExamMarkingReport>;
   if (!Array.isArray(obj.questionResults)) return null;
+
+  // Recompute totals directly from questionResults to guarantee internal consistency
+  let mcqScore = 0;
+  let mcqMaxScore = 0;
+  let shortAnswerScore = 0;
+  let shortAnswerMaxScore = 0;
+
+  const normalizedResults: QuestionMarkingResult[] = obj.questionResults.map((res) => {
+    const safeMax = Math.max(1, Math.round(Number(res.maxMarks) || 1));
+    const safeAwarded = Math.min(
+      safeMax,
+      Math.max(0, Math.round((Number(res.awardedMarks) || 0) * 10) / 10)
+    );
+    if (res.type === 'mcq') {
+      mcqScore += safeAwarded;
+      mcqMaxScore += safeMax;
+    } else {
+      shortAnswerScore += safeAwarded;
+      shortAnswerMaxScore += safeMax;
+    }
+    return {
+      ...res,
+      maxMarks: safeMax,
+      awardedMarks: safeAwarded,
+    };
+  });
+
+  const totalScore = Math.round((mcqScore + shortAnswerScore) * 10) / 10;
+  const maxScore = mcqMaxScore + shortAnswerMaxScore;
+  const percentage = maxScore > 0 ? Math.round((totalScore / maxScore) * 100) : 0;
+
   return {
-    totalScore: Number(obj.totalScore ?? attempt.score_awarded ?? 0),
-    maxScore: Number(obj.maxScore ?? attempt.max_score ?? 0),
-    percentage: Number(
-      obj.percentage ??
-        (attempt.max_score > 0
-          ? Math.round((attempt.score_awarded / attempt.max_score) * 100)
-          : 0)
-    ),
-    mcqScore: Number(obj.mcqScore ?? 0),
-    mcqMaxScore: Number(obj.mcqMaxScore ?? 0),
-    shortAnswerScore: Number(obj.shortAnswerScore ?? 0),
-    shortAnswerMaxScore: Number(obj.shortAnswerMaxScore ?? 0),
-    questionResults: obj.questionResults,
+    totalScore,
+    maxScore,
+    percentage,
+    mcqScore: Math.round(mcqScore * 10) / 10,
+    mcqMaxScore,
+    shortAnswerScore: Math.round(shortAnswerScore * 10) / 10,
+    shortAnswerMaxScore,
+    questionResults: normalizedResults,
     gradedAtIso: String(obj.gradedAtIso ?? attempt.completed_at),
   };
 }

@@ -38,3 +38,27 @@ test('mergeWithStarterSeed merges cleanly without duplicates when DB already hol
   const mergedExams = mergeWithStarterSeed([], STARTER_PRACTICE_EXAMS);
   assert.equal(mergedExams.length, 2);
 });
+
+test('starter seed quizlets and practice exams have neutral labels and consistent metrics', () => {
+  const payload = buildStarterSeedPayload();
+  const schoolPattern = /\b(unilagos|unilag|unza|cbu|unilus|zcas|mulungushi)\b/i;
+
+  for (const quizlet of payload.quizlets) {
+    assert.equal(schoolPattern.test(quizlet.title), false);
+    assert.equal(schoolPattern.test(quizlet.topic ?? ''), false);
+    assert.equal(schoolPattern.test(quizlet.course_code), false);
+    assert.ok((quizlet.question_count ?? 0) > 0);
+    assert.equal(quizlet.total_marks, quizlet.question_count);
+    assert.equal(quizlet.pass_percentage, 50);
+  }
+
+  for (const exam of payload.practiceExams) {
+    assert.equal(schoolPattern.test(exam.title), false);
+    assert.equal(schoolPattern.test(exam.course_code), false);
+    assert.ok((exam.question_count ?? 0) > 0);
+    assert.ok((exam.total_marks ?? 0) > 0);
+    assert.equal(exam.pass_percentage, 50);
+    assert.ok((exam.duration_mins ?? 0) >= 10 && (exam.duration_mins ?? 0) <= 30);
+  }
+});
+

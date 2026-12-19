@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  Compass,
   Download,
   FileUp,
   Loader2,
@@ -20,9 +21,11 @@ import {
 } from '../lib/supabase';
 import { clearStoredThreadsForUser } from '../utils/kuzipaThreads';
 import {
+  DEGREE_LEVEL_OPTIONS,
   filterProgramsByInstitution,
   findMatchingInstitution,
   isApprovedLecturer,
+  normalizeCourseEntries,
   QUICK_INSTITUTION_OPTIONS,
   validateOnboardingStep1,
   validateOnboardingStep2,
@@ -30,8 +33,10 @@ import {
   type Institution,
   type OnboardingFormValues,
   type Profile,
+  type ProfileCourseEntry,
   type Program,
 } from '../utils/academic';
+import { CourseProfileSelector } from './CourseProfileSelector';
 import {
   OPERATOR_DETAILS,
   getStoredMarketingOptIn,
@@ -42,12 +47,14 @@ interface ProfileViewProps {
   profile: Profile;
   onProfileUpdated: (updated: Profile) => void;
   onAccountDeleted?: () => void;
+  onReplayTour?: () => void;
 }
 
 export function ProfileView({
   profile,
   onProfileUpdated,
   onAccountDeleted,
+  onReplayTour,
 }: ProfileViewProps) {
   const [institutions, setInstitutions] = useState<Institution[]>([]);
   const [programs, setPrograms] = useState<Program[]>([]);
@@ -93,6 +100,7 @@ export function ProfileView({
       profile.institution_name ?? (profile.is_self_employed ? 'Self-Employed' : ''),
     isSelfEmployed: Boolean(profile.is_self_employed),
     programId: profile.program_id ?? '',
+    programName: profile.program_name ?? '',
     yearOfStudy: profile.year_of_study ? String(profile.year_of_study) : '1',
     qualifications: profile.qualifications ?? '',
     yearsOfExperience:
@@ -101,6 +109,13 @@ export function ProfileView({
         : '',
     hasQualificationDoc: Boolean(profile.qualification_doc_url),
   });
+  const [degreeLevel, setDegreeLevel] = useState(profile.degree_level ?? '');
+  const [enrolledCourses, setEnrolledCourses] = useState<ProfileCourseEntry[]>(() =>
+    normalizeCourseEntries(profile.enrolled_courses)
+  );
+  const [teachableCourses, setTeachableCourses] = useState<ProfileCourseEntry[]>(() =>
+    normalizeCourseEntries(profile.teachable_courses)
+  );
 
   useEffect(() => {
     let active = true;
@@ -233,7 +248,11 @@ export function ProfileView({
         institutionName: values.isSelfEmployed ? 'Self-Employed' : values.institutionName,
         isSelfEmployed: values.isSelfEmployed,
         programId: values.isSelfEmployed ? null : values.programId || null,
+        programName: values.programName || null,
         yearOfStudy: Number(values.yearOfStudy),
+        degreeLevel: profile.role === 'student' ? degreeLevel || null : null,
+        enrolledCourses: profile.role === 'student' ? enrolledCourses : undefined,
+        teachableCourses: profile.role === 'lecturer' ? teachableCourses : undefined,
         qualifications: values.qualifications,
         yearsOfExperience:
           profile.role === 'lecturer' ? Number(values.yearsOfExperience) : null,
@@ -322,17 +341,29 @@ export function ProfileView({
 
   return (
     <div className="max-w-3xl space-y-6">
-      <div className="border-b border-slate-200 pb-5">
-        <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900">
-          Academic Profile
-        </h1>
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm text-slate-600">
-          <span className="font-mono text-slate-800">@{profile.username}</span>
-          <span aria-hidden="true">·</span>
-          <span className="capitalize">{profile.role}</span>
-          <span aria-hidden="true">·</span>
-          <span>{subState.topBarBadgeLabel}</span>
+      <div className="border-b border-slate-200 pb-5 flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900">
+            Academic Profile
+          </h1>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm text-slate-600">
+            <span className="font-mono text-slate-800">@{profile.username}</span>
+            <span aria-hidden="true">·</span>
+            <span className="capitalize">{profile.role}</span>
+            <span aria-hidden="true">·</span>
+            <span>{subState.topBarBadgeLabel}</span>
+          </div>
         </div>
+        {onReplayTour && (
+          <button
+            type="button"
+            onClick={onReplayTour}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap"
+          >
+            <Compass className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+            <span>Replay Tour</span>
+          </button>
+        )}
       </div>
 
       {profile.role === 'lecturer' && (
@@ -488,24 +519,91 @@ export function ProfileView({
             </div>
           </div>
 
+          {/* Degree / Program of Study (e.g. Medicine, Law, Computer Science, etc.) */}
+          <div>
+            <label
+              htmlFor="profile-program-name"
+              className="block text-sm font-medium text-slate-800 mb-1.5"
+            >
+              Program of Study / Major (e.g. Medicine, Law, Computer Science, etc.)
+            </label>
+            <input
+              id="profile-program-name"
+              type="text"
+              value={values.programName ?? ''}
+              onChange={(e) =>
+                setValues((prev) => ({ ...prev, programName: e.target.value }))
+              }
+              placeholder="e.g. Medicine (MBChB), Law (LLB), Computer Science, Nursing"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+            />
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {[
+                'Medicine (MBChB)',
+                'Law (LLB)',
+                'Nursing & Public Health',
+                'Pharmacy',
+                'Computer Science & IT',
+                'Business Administration',
+                'Accounting & Finance',
+                'Engineering',
+                'Economics & Statistics',
+                'Agriculture & Agribusiness',
+                'Education',
+              ].map((progOption) => {
+                const isSelected =
+                  values.programName?.toLowerCase() === progOption.toLowerCase() ||
+                  values.programName?.toLowerCase().startsWith(progOption.split(' ')[0].toLowerCase());
+                return (
+                  <button
+                    key={progOption}
+                    type="button"
+                    onClick={() =>
+                      setValues((prev) => ({
+                        ...prev,
+                        programName: progOption,
+                      }))
+                    }
+                    className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                      isSelected
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-800 font-semibold'
+                        : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    {progOption}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="mt-1.5 text-xs text-slate-500">
+              Select or type what you are studying (e.g. Medicine, Law, Engineering). This tailors study tools, mock exam questions, flashcards, and book recommendations directly to your syllabus.
+            </p>
+          </div>
+
           {!values.isSelfEmployed && availablePrograms.length > 0 && (
             <div>
               <label
                 htmlFor="profile-program"
                 className="block text-sm font-medium text-slate-800 mb-1.5"
               >
-                Academic Program (Optional)
+                University Department Track (Optional)
               </label>
               <select
                 id="profile-program"
                 disabled={loadingCatalog}
                 value={values.programId}
-                onChange={(e) =>
-                  setValues((prev) => ({ ...prev, programId: e.target.value }))
-                }
+                onChange={(e) => {
+                  const selectedId = e.target.value;
+                  const matched = availablePrograms.find((p) => p.id === selectedId);
+                  setValues((prev) => ({
+                    ...prev,
+                    programId: selectedId,
+                    programName: prev.programName || matched?.name || '',
+                  }));
+                }}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20 disabled:bg-slate-50"
               >
-                <option value="">General / Program not listed</option>
+                <option value="">General / Track not listed</option>
                 {availablePrograms.map((prog) => (
                   <option key={prog.id} value={prog.id}>
                     {prog.name}
@@ -537,6 +635,37 @@ export function ProfileView({
               ))}
             </select>
           </div>
+
+          {profile.role === 'student' && (
+            <div>
+              <label
+                htmlFor="profile-degree-level"
+                className="block text-sm font-medium text-slate-800 mb-1.5"
+              >
+                Degree / Study Level (Optional)
+              </label>
+              <select
+                id="profile-degree-level"
+                value={degreeLevel}
+                onChange={(e) => setDegreeLevel(e.target.value)}
+                className="w-full sm:w-56 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+              >
+                <option value="">Select study level</option>
+                {DEGREE_LEVEL_OPTIONS.map((lvl) => (
+                  <option key={lvl} value={lvl}>
+                    {lvl}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <CourseProfileSelector
+            mode={profile.role === 'lecturer' ? 'lecturer' : 'student'}
+            courses={profile.role === 'lecturer' ? teachableCourses : enrolledCourses}
+            onChange={profile.role === 'lecturer' ? setTeachableCourses : setEnrolledCourses}
+            idPrefix="profile-courses"
+          />
 
           {profile.role === 'lecturer' && (
             <>

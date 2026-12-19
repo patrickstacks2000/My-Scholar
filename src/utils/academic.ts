@@ -13,6 +13,23 @@ export interface Program {
   name: string;
 }
 
+export interface ProfileCourseEntry {
+  code: string;
+  title: string;
+}
+
+export const DEGREE_LEVEL_OPTIONS = [
+  'Certificate',
+  'Diploma',
+  "Bachelor's",
+  "Master's",
+  'PhD',
+  'Professional',
+] as const;
+
+export type DegreeLevel = (typeof DEGREE_LEVEL_OPTIONS)[number];
+export type ResourceSourceType = 'uploaded_file' | 'external_link';
+
 export interface Profile {
   id: string;
   username: string;
@@ -26,7 +43,11 @@ export interface Profile {
   institution_name?: string | null;
   is_self_employed?: boolean | null;
   program_id: string | null;
+  program_name?: string | null;
   year_of_study: number | null;
+  degree_level?: string | null;
+  enrolled_courses?: ProfileCourseEntry[] | null;
+  teachable_courses?: ProfileCourseEntry[] | null;
   subscription_tier: string | null;
   trial_ends_at?: string | null;
   subscription_ends_at?: string | null;
@@ -41,6 +62,7 @@ export interface Profile {
   session_rate_zmw?: number | null;
   marketing_opt_in?: boolean | null;
   whatsapp_reminders_opt_in?: boolean | null;
+  tour_dismissed?: boolean | null;
   created_at?: string | null;
 }
 
@@ -73,6 +95,10 @@ export interface Resource {
   external_url?: string | null;
   external_pdf_url?: string | null;
   file_url?: string | null;
+  source_type?: ResourceSourceType | null;
+  file_size_bytes?: number | null;
+  is_paid?: boolean | null;
+  price_zmw?: number | null;
   institution_tag?: string | null;
   origin_scope?: OriginScope | null;
   approval_status?: ApprovalStatus | null;
@@ -363,6 +389,24 @@ export function maskEmail(email: string): string {
   return `${local[0]}${'*'.repeat(Math.min(5, local.length - 2))}${local[local.length - 1]}${domain}`;
 }
 
+export const COMMON_ACADEMIC_PROGRAMS = [
+  'Medicine & Surgery (MBChB)',
+  'Law (LLB)',
+  'Computer Science & IT',
+  'Nursing & Public Health',
+  'Pharmacy',
+  'Business Administration & Management',
+  'Accounting & Finance',
+  'Civil & Environmental Engineering',
+  'Electrical & Electronics Engineering',
+  'Mechanical Engineering',
+  'Economics & Statistics',
+  'Agriculture & Agribusiness',
+  'Education',
+] as const;
+
+export type CommonAcademicProgram = (typeof COMMON_ACADEMIC_PROGRAMS)[number];
+
 export interface OnboardingFormValues {
   fullName: string;
   correspondenceEmail: string;
@@ -371,6 +415,7 @@ export interface OnboardingFormValues {
   institutionName: string;
   isSelfEmployed: boolean;
   programId: string;
+  programName?: string;
   yearOfStudy: string;
   qualifications: string;
   yearsOfExperience: string;
@@ -580,7 +625,8 @@ export function getTierDisplayInfo(
   if (isPaid) {
     return {
       label: 'MyScholar Monthly · ZMW 30/mo',
-      scopeDescription: 'Full monthly access across File Hub, Video Hub, Quizlets, Practice Exams, and Kuzipa AI.',
+      scopeDescription:
+        'Full monthly access across File Hub, Video Hub, Quizlets, Practice Exams, and Kuzipa AI. Paid short courses and paid study materials are unlocked separately.',
       isPro: true,
     };
   }
@@ -985,9 +1031,89 @@ export function validateVideoUploadFile(file: File): string | null {
     return `"${file.name}" is not a supported video file. Use MP4, WebM, or MOV.`;
   }
   if (file.size > MAX_VIDEO_FILE_SIZE_BYTES) {
-    return `"${file.name}" exceeds the 50 MB maximum video upload size.`;
+    return `"${file.name}" exceeds the 50 MB direct upload limit. Use the Large-File External Link tab instead.`;
   }
   return null;
+}
+
+export function normalizeCourseEntries(raw: unknown): ProfileCourseEntry[] {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      list = [];
+    }
+  }
+
+  const deduped = new Map<string, ProfileCourseEntry>();
+  for (const item of list) {
+    if (typeof item === 'string') {
+      const code = item.trim().toUpperCase().replace(/\s+/g, '');
+      if (!code || code.length < 2) continue;
+      if (!deduped.has(code)) {
+        deduped.set(code, { code, title: code });
+      }
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const rawCode = String(obj.code ?? obj.course_code ?? '').trim().toUpperCase();
+    const rawTitle = String(obj.title ?? obj.name ?? obj.course_title ?? '').trim();
+    const code = rawCode || rawTitle.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 14);
+    if (!code || code.length < 2) continue;
+    deduped.set(code, {
+      code,
+      title: rawTitle || code,
+    });
+  }
+  return Array.from(deduped.values());
+}
+
+export function getSavedCoursesForProfile(
+  profile: Pick<Profile, 'role' | 'enrolled_courses' | 'teachable_courses'> | null | undefined
+): ProfileCourseEntry[] {
+  if (!profile) return [];
+  const primary =
+    profile.role === 'lecturer'
+      ? normalizeCourseEntries(profile.teachable_courses)
+      : normalizeCourseEntries(profile.enrolled_courses);
+  if (primary.length > 0) return primary;
+  const secondary =
+    profile.role === 'lecturer'
+      ? normalizeCourseEntries(profile.enrolled_courses)
+      : normalizeCourseEntries(profile.teachable_courses);
+  return secondary;
+}
+
+export function resourceMatchesSavedCourses(
+  resource: Pick<Resource, 'course_code' | 'title' | 'category' | 'extracted_text'>,
+  courses: ProfileCourseEntry[]
+): boolean {
+  if (courses.length === 0) return true;
+  const haystack = [
+    resource.course_code ?? '',
+    resource.title ?? '',
+    resource.category ?? '',
+    resource.extracted_text ?? '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  return courses.some((course) => {
+    const code = course.code.trim().toLowerCase();
+    const compactCode = code.replace(/[^a-z0-9]/g, '');
+    const titleWords = course.title
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((w) => w.length >= 4);
+    if (code && haystack.includes(code)) return true;
+    if (compactCode && haystack.replace(/[^a-z0-9]/g, '').includes(compactCode)) return true;
+    return titleWords.some((word) => haystack.includes(word));
+  });
 }
 
 export function buildScholarStoragePath(
@@ -1024,6 +1150,7 @@ export interface ResourceUploadValidationInput {
   videoUrl: string;
   videoUrls?: string[];
   videoFiles?: File[];
+  videoSourceType?: ResourceSourceType;
   durationMinutes: string;
 }
 
@@ -1081,9 +1208,18 @@ export function validateResourceUploadForm(
       .filter(Boolean);
     const vFiles = input.videoFiles ?? [];
 
-    if (urls.length === 0 && vFiles.length === 0) {
-      return 'Enter a video link (YouTube, TikTok, Facebook, or any web link) or upload a video file.';
+    if (input.videoSourceType === 'uploaded_file') {
+      if (vFiles.length === 0) {
+        return 'Select an MP4, WebM, or MOV video file (max 50 MB) to upload.';
+      }
+    } else if (input.videoSourceType === 'external_link') {
+      if (urls.length === 0) {
+        return 'Enter an external link to the large video file (https://...).';
+      }
+    } else if (urls.length === 0 && vFiles.length === 0) {
+      return 'Upload a video file (max 50 MB) or enter an external large-file link.';
     }
+
     for (const rawUrl of urls) {
       try {
         const parsed = new URL(rawUrl);

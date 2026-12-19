@@ -1,8 +1,23 @@
 import { createHash } from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
+import { checkPaidCourseEnrollment } from '../lib/entitlements.ts';
 import { supabaseAdmin } from '../lib/supabaseAdmin.ts';
 import { getPreviewPageContent } from '../../src/utils/coursePreview.ts';
 import { enforceAiRateLimit, extractClientIp } from '../../src/utils/serverRateLimit.ts';
+import {
+  enrichWithCatalogMetadata,
+  getCatalogAssessmentById,
+  getCatalogCourseById,
+  gradeCatalogAssessment,
+  mergeCatalogShortCourses,
+  stripAssessmentAnswerKeys,
+} from '../../src/utils/shortCourseCatalog25.ts';
+import {
+  FINAL_EXAM_MAX_ATTEMPTS,
+  FINAL_EXAM_PASS_MARK_PERCENT,
+  FINAL_EXAM_POLICY_BADGE,
+  type ShortCourse,
+} from '../../src/utils/shortCourses.ts';
 
 const router = Router();
 const COURSE_BUCKET = 'course-modules';
@@ -57,8 +72,98 @@ function isValidInstitutionCode(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Z0-9][A-Z0-9_-]{1,19}$/.test(value);
 }
 
-function fail(res: Response, status: number, error: string): void {
-  res.status(status).json({ error });
+function fail(res: Response, status: number, error: string, code?: string): void {
+  res.status(status).json(code ? { error, code } : { error });
+}
+
+async function isEnrolledInCourse(courseId: string, user: UserIdentity): Promise<boolean> {
+  const result = await checkPaidCourseEnrollment(user.id, courseId, user.admin);
+  return result.enrolled;
+}
+
+type FinalExamState = {
+  attempts_used: number;
+  max_attempts: number;
+  pass_mark_percent: number;
+  locked: boolean;
+  score_pct: number | null;
+  passed: boolean;
+  certificate_eligible: boolean;
+  certificate_issued_at: string | null;
+};
+
+async function readFinalExamState(courseId: string, userId: string): Promise<FinalExamState> {
+  const base: FinalExamState = {
+    attempts_used: 0,
+    max_attempts: FINAL_EXAM_MAX_ATTEMPTS,
+    pass_mark_percent: FINAL_EXAM_PASS_MARK_PERCENT,
+    locked: false,
+    score_pct: null,
+    passed: false,
+    certificate_eligible: false,
+    certificate_issued_at: null,
+  };
+
+  try {
+    const { data: ce } = await supabaseAdmin
+      .from('course_enrollments')
+      .select('final_exam_attempts_used, final_exam_score_pct, final_exam_passed, certificate_eligible, certificate_issued_at')
+      .eq('course_id', courseId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (ce) {
+      const used = Number(ce.final_exam_attempts_used ?? 0);
+      base.attempts_used = used;
+      base.score_pct = ce.final_exam_score_pct === null || ce.final_exam_score_pct === undefined ? null : Number(ce.final_exam_score_pct);
+      base.passed = ce.final_exam_passed === true;
+      base.certificate_eligible = ce.certificate_eligible === true && base.passed;
+      base.certificate_issued_at = typeof ce.certificate_issued_at === 'string' ? ce.certificate_issued_at : null;
+      base.locked = used >= base.max_attempts;
+    } else {
+      const { data: legacy } = await supabaseAdmin
+        .from('short_course_enrollments')
+        .select('final_exam_attempts_used, final_exam_score_pct, final_exam_passed, certificate_eligible, certificate_issued_at')
+        .eq('course_id', courseId)
+        .eq('user_id', userId)
+        .maybeSingle();
+      if (legacy) {
+        const used = Number(legacy.final_exam_attempts_used ?? 0);
+        base.attempts_used = used;
+        base.score_pct = legacy.final_exam_score_pct === null || legacy.final_exam_score_pct === undefined ? null : Number(legacy.final_exam_score_pct);
+        base.passed = legacy.final_exam_passed === true;
+        base.certificate_eligible = legacy.certificate_eligible === true && base.passed;
+        base.certificate_issued_at = typeof legacy.certificate_issued_at === 'string' ? legacy.certificate_issued_at : null;
+        base.locked = used >= base.max_attempts;
+      }
+    }
+  } catch {
+    // Migration columns not yet applied; check attempts table next.
+  }
+
+  try {
+    const { data: gradedFinal } = await supabaseAdmin
+      .from('short_course_assessment_attempts')
+      .select('score_pct, passed, submitted_at')
+      .eq('course_id', courseId)
+      .eq('user_id', userId)
+      .eq('assessment_type', 'final_exam')
+      .eq('status', 'graded')
+      .order('submitted_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (gradedFinal) {
+      base.attempts_used = Math.max(base.attempts_used, 1);
+      base.locked = base.attempts_used >= base.max_attempts;
+      base.score_pct = gradedFinal.score_pct === null ? base.score_pct : Number(gradedFinal.score_pct);
+      base.passed = gradedFinal.passed === true;
+      base.certificate_eligible = base.passed;
+      base.certificate_issued_at = base.passed ? (gradedFinal.submitted_at ?? base.certificate_issued_at) : null;
+    }
+  } catch {
+    // Audit table not yet created.
+  }
+
+  return base;
 }
 
 async function ownsCourse(courseId: string, user: UserIdentity): Promise<boolean> {
@@ -92,15 +197,25 @@ router.get('/api/short-courses', async (req, res) => {
   const courseRows = courses ?? [];
   const results = [];
   for (const course of courseRows) {
-    const { data: enrollment } = await supabaseAdmin.from('course_enrollments')
-      .select('id, completed_modules')
-      .eq('course_id', course.id)
-      .eq('user_id', user.id)
-      .maybeSingle();
-    const { data: legacyEnrollment } = enrollment ? { data: null } : await supabaseAdmin
-      .from('short_course_enrollments').select('id, completed_modules')
-      .eq('course_id', course.id).eq('user_id', user.id).maybeSingle();
-    const enrolled = Boolean(enrollment || legacyEnrollment) || user.admin || course.lecturer_id === user.id;
+    const paidAccess = await checkPaidCourseEnrollment(user.id, course.id, user.admin);
+    const enrolled = paidAccess.enrolled;
+    const { data: enrollment } = enrolled
+      ? await supabaseAdmin
+          .from('course_enrollments')
+          .select('id, completed_modules')
+          .eq('course_id', course.id)
+          .eq('user_id', user.id)
+          .maybeSingle()
+      : { data: null };
+    const { data: legacyEnrollment } =
+      enrolled && !enrollment
+        ? await supabaseAdmin
+            .from('short_course_enrollments')
+            .select('id, completed_modules')
+            .eq('course_id', course.id)
+            .eq('user_id', user.id)
+            .maybeSingle()
+        : { data: null };
     const { data: modules, error: moduleError } = await supabaseAdmin.from('course_modules')
       .select('id, title, content, summary, storage_path, original_filename, page_count, position, is_preview')
       .eq('course_id', course.id)
@@ -142,15 +257,18 @@ router.get('/api/short-courses', async (req, res) => {
       .eq('course_id', course.id)
       .eq('is_published', true);
     if (assessmentError) return fail(res, 500, 'Unable to load course assessments.');
+    const enriched = enrichWithCatalogMetadata(course as unknown as ShortCourse);
     results.push({
-      ...course,
+      ...enriched,
       modules: visibleModules,
       assessments: assessments ?? [],
       enrollment: enrollment ?? legacyEnrollment ?? null,
       enrolled,
+      final_exam_policy_badge: FINAL_EXAM_POLICY_BADGE,
     });
   }
-  res.json({ courses: results, course: slug ? results[0] : undefined });
+  const finalCourses = slug ? results : mergeCatalogShortCourses(results as unknown as ShortCourse[]);
+  res.json({ courses: finalCourses, course: slug ? results[0] : undefined });
 });
 
 router.get('/api/lecturer/courses', async (req, res) => {
@@ -441,15 +559,11 @@ router.post('/api/course-assessments/:assessmentId/start', async (req, res) => {
   const user = await authenticate(req);
   if (!user) return fail(res, 401, 'Authentication required.');
   const { data: assessment } = await supabaseAdmin.from('assessments')
-    .select('id, course_id, title, time_limit_seconds, max_attempts, shuffle_questions')
+    .select('id, course_id, title, assessment_type, time_limit_seconds, max_attempts, pass_score_pct, shuffle_questions')
     .eq('id', req.params.assessmentId).eq('is_published', true).maybeSingle();
   if (!assessment) return fail(res, 404, 'Assessment not found.');
-  const { data: enrollment } = await supabaseAdmin.from('course_enrollments').select('id')
-    .eq('course_id', assessment.course_id).eq('user_id', user.id).maybeSingle();
-  const { data: legacyEnrollment } = enrollment ? { data: null } : await supabaseAdmin
-    .from('short_course_enrollments').select('id')
-    .eq('course_id', assessment.course_id).eq('user_id', user.id).maybeSingle();
-  if (!enrollment && !legacyEnrollment && !user.admin) return fail(res, 403, 'Enroll in this course before starting its assessment.');
+  const enrolledCheck = await checkPaidCourseEnrollment(user.id, assessment.course_id, user.admin);
+  if (!enrolledCheck.enrolled) return fail(res, 403, 'Active verified short-course enrollment is required. A monthly subscription does not unlock paid Short Courses.', 'PAID_COURSE_REQUIRED');
   const { data: questions, error: questionsError } = await supabaseAdmin.from('assessment_questions')
     .select('id, question_type, prompt, options_json, points, position')
     .eq('assessment_id', assessment.id).order('position');
@@ -468,6 +582,9 @@ router.post('/api/course-assessments/:assessmentId/start', async (req, res) => {
     p_user_id: user.id,
   });
   if (error || !attempt) {
+    if (error?.message.includes('FINAL_EXAM_LOCKED') || (assessment.assessment_type === 'exam' && error?.message.includes('maximum_attempts_reached'))) {
+      return fail(res, 409, 'Final Exam is locked after 1 attempt. Contact an administrator for an override reset.', 'FINAL_EXAM_LOCKED');
+    }
     if (error?.message.includes('maximum_attempts_reached')) return fail(res, 409, 'Maximum assessment attempts reached.');
     return fail(res, 500, 'Unable to start assessment.');
   }
@@ -485,7 +602,7 @@ router.post('/api/course-assessments/:assessmentId/attempts/:attemptId/submit', 
     .eq('user_id', user.id).eq('status', 'in_progress').maybeSingle();
   if (!attempt) return fail(res, 404, 'Assessment attempt is unavailable or already submitted.');
   const { data: assessment } = await supabaseAdmin.from('assessments')
-    .select('time_limit_seconds, pass_score_pct').eq('id', req.params.assessmentId).maybeSingle();
+    .select('course_id, assessment_type, time_limit_seconds, pass_score_pct').eq('id', req.params.assessmentId).maybeSingle();
   const elapsed = (Date.now() - Date.parse(attempt.started_at)) / 1000;
   if (assessment && assessment.time_limit_seconds > 0 && elapsed > assessment.time_limit_seconds + 30) {
     return fail(res, 409, 'Assessment time has expired.');
@@ -512,9 +629,15 @@ router.post('/api/course-assessments/:assessmentId/attempts/:attemptId/submit', 
     return { question_id: question.id, status: correct ? 'correct' : 'incorrect', points_awarded: correct ? points : 0 };
   });
   const percentage = maxScore > 0 ? Math.round((score / maxScore) * 10000) / 100 : 0;
+  const isFinalExam = assessment?.assessment_type === 'exam';
+  const effectivePassPct = isFinalExam
+    ? Math.max(Number(assessment?.pass_score_pct ?? 75), FINAL_EXAM_PASS_MARK_PERCENT)
+    : Number(assessment?.pass_score_pct ?? 50);
+  const passed = !needsReview && percentage >= effectivePassPct;
+  const submittedIso = new Date().toISOString();
   const { data: submitted, error } = await supabaseAdmin.from('assessment_attempts').update({
     status: needsReview ? 'submitted' : 'graded',
-    submitted_at: new Date().toISOString(),
+    submitted_at: submittedIso,
     answers_json: answerMap,
     score,
     max_score: maxScore,
@@ -522,15 +645,310 @@ router.post('/api/course-assessments/:assessmentId/attempts/:attemptId/submit', 
     needs_review: needsReview,
   }).eq('id', attempt.id).eq('status', 'in_progress').select('id').maybeSingle();
   if (error) return fail(res, 500, 'Unable to record assessment attempt.');
-  if (!submitted) return fail(res, 409, 'Assessment attempt has already been submitted.');
+  if (!submitted) return fail(res, 409, 'Assessment attempt has already been submitted.', isFinalExam ? 'FINAL_EXAM_LOCKED' : undefined);
+
+  if (isFinalExam && assessment?.course_id) {
+    const patch = {
+      final_exam_attempts_used: 1,
+      final_exam_score_pct: percentage,
+      final_exam_passed: passed,
+      certificate_eligible: passed,
+      certificate_issued_at: passed ? submittedIso : null,
+      completed_at: passed ? submittedIso : null,
+    };
+    await supabaseAdmin.from('course_enrollments').update(patch)
+      .eq('course_id', assessment.course_id).eq('user_id', user.id);
+    await supabaseAdmin.from('short_course_enrollments').update(patch)
+      .eq('course_id', assessment.course_id).eq('user_id', user.id);
+  }
+
   res.json({
     score,
     max_score: maxScore,
     score_pct: percentage,
-    passed: percentage >= Number(assessment?.pass_score_pct ?? 0),
+    pass_mark_percent: effectivePassPct,
+    passed,
+    certificate_eligible: isFinalExam ? passed : false,
+    locked: isFinalExam,
     needs_review: needsReview,
     results,
   });
+});
+
+// Catalog Short Course Assessments & Strict 1-Attempt Final Exam Engine
+router.get('/api/short-courses/:courseId/assessments', async (req, res) => {
+  const user = await authenticate(req);
+  if (!user) return fail(res, 401, 'Sign in to access course assessments.');
+  const course = getCatalogCourseById(req.params.courseId);
+  if (!course) return fail(res, 404, 'Catalog course assessments not found.');
+
+  const enrolled = await isEnrolledInCourse(course.id, user);
+  const finalExamState = await readFinalExamState(course.id, user.id);
+
+  let attemptHistory: Array<{
+    assessment_key: string;
+    assessment_type: string;
+    status: string;
+    score_pct: number | null;
+    passed: boolean;
+    submitted_at: string | null;
+  }> = [];
+  try {
+    const { data: rows } = await supabaseAdmin
+      .from('short_course_assessment_attempts')
+      .select('assessment_key, assessment_type, status, score_pct, passed, submitted_at')
+      .eq('course_id', course.id)
+      .eq('user_id', user.id)
+      .order('created_at', { ascending: false });
+    attemptHistory = (rows ?? []) as typeof attemptHistory;
+  } catch {
+    attemptHistory = [];
+  }
+
+  const assessments = (course.assessments_config ?? []).map((a) => {
+    const sanitized = stripAssessmentAnswerKeys(a);
+    const matching = attemptHistory.filter((h) => h.assessment_key === a.id && h.status === 'graded');
+    const bestScore = matching.length
+      ? Math.max(...matching.map((m) => Number(m.score_pct ?? 0)))
+      : null;
+    const isFinal = a.assessment_type === 'final_exam';
+    return {
+      ...sanitized,
+      attempts_used: isFinal ? finalExamState.attempts_used : matching.length,
+      locked: isFinal ? finalExamState.locked : (a.max_attempts !== null && matching.length >= a.max_attempts),
+      best_score_pct: isFinal ? finalExamState.score_pct : bestScore,
+      passed: isFinal ? finalExamState.passed : matching.some((m) => m.passed === true),
+      last_submitted_at: matching[0]?.submitted_at ?? null,
+    };
+  });
+
+  res.json({
+    course_id: course.id,
+    track_code: course.track_code,
+    enrolled,
+    policy_badge: FINAL_EXAM_POLICY_BADGE,
+    final_exam_state: finalExamState,
+    assessments,
+  });
+});
+
+router.post('/api/short-courses/:courseId/assessments/:assessmentId/start', async (req, res) => {
+  const user = await authenticate(req);
+  if (!user) return fail(res, 401, 'Sign in to start this assessment.');
+  const course = getCatalogCourseById(req.params.courseId);
+  if (!course) return fail(res, 404, 'Course not found.');
+  const assessment = getCatalogAssessmentById(course.id, req.params.assessmentId);
+  if (!assessment) return fail(res, 404, 'Assessment not found.');
+
+  const enrolled = await isEnrolledInCourse(course.id, user);
+  if (!enrolled) return fail(res, 403, 'Enroll in this course before starting its assessments.');
+
+  if (assessment.assessment_type === 'final_exam') {
+    const state = await readFinalExamState(course.id, user.id);
+    if (state.locked) {
+      return fail(
+        res,
+        409,
+        'Final Exam is locked: only 1 attempt is permitted unless an administrator resets it.',
+        'FINAL_EXAM_LOCKED'
+      );
+    }
+
+    const { data: rpcAttempt, error: rpcError } = await supabaseAdmin.rpc('start_short_course_final_exam', {
+      p_course_id: course.id,
+      p_user_id: user.id,
+      p_assessment_key: assessment.id,
+    });
+    if (rpcError) {
+      if (rpcError.message.includes('FINAL_EXAM_LOCKED')) {
+        return fail(
+          res,
+          409,
+          'Final Exam is locked: only 1 attempt is permitted unless an administrator resets it.',
+          'FINAL_EXAM_LOCKED'
+        );
+      }
+      // If RPC hasn't been deployed yet, allow starting only if readFinalExamState confirmed unlocked.
+      if (!rpcError.message.includes('Could not find the function') && !rpcError.message.includes('does not exist')) {
+        return fail(res, 500, 'Unable to start the Final Exam.');
+      }
+    }
+
+    return res.status(201).json({
+      attempt_id: rpcAttempt?.id ?? null,
+      started_at: rpcAttempt?.started_at ?? new Date().toISOString(),
+      policy_badge: FINAL_EXAM_POLICY_BADGE,
+      assessment: stripAssessmentAnswerKeys(assessment),
+    });
+  }
+
+  // Non-final assessment (module quiz / checkpoint / midterm / capstone)
+  if (assessment.max_attempts !== null) {
+    try {
+      const { count } = await supabaseAdmin
+        .from('short_course_assessment_attempts')
+        .select('id', { count: 'exact', head: true })
+        .eq('course_id', course.id)
+        .eq('user_id', user.id)
+        .eq('assessment_key', assessment.id)
+        .eq('status', 'graded');
+      if ((count ?? 0) >= assessment.max_attempts) {
+        return fail(res, 409, `Maximum attempts (${assessment.max_attempts}) reached for this assessment.`);
+      }
+    } catch {
+      // Allow gracefully if audit table not yet migrated.
+    }
+  }
+
+  return res.status(201).json({
+    attempt_id: null,
+    started_at: new Date().toISOString(),
+    assessment: stripAssessmentAnswerKeys(assessment),
+  });
+});
+
+router.post('/api/short-courses/:courseId/assessments/:assessmentId/submit', async (req, res) => {
+  const user = await authenticate(req);
+  if (!user) return fail(res, 401, 'Sign in to submit this assessment.');
+  const course = getCatalogCourseById(req.params.courseId);
+  if (!course) return fail(res, 404, 'Course not found.');
+  const assessment = getCatalogAssessmentById(course.id, req.params.assessmentId);
+  if (!assessment) return fail(res, 404, 'Assessment not found.');
+
+  const enrolled = await isEnrolledInCourse(course.id, user);
+  if (!enrolled) return fail(res, 403, 'Enroll in this course before submitting its assessments.');
+
+  const answers = req.body?.answers;
+  if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {
+    return fail(res, 400, 'Submit a valid answer map.');
+  }
+
+  const graded = gradeCatalogAssessment(assessment, answers as Record<string, unknown>);
+
+  if (assessment.assessment_type === 'final_exam') {
+    const state = await readFinalExamState(course.id, user.id);
+    if (state.locked) {
+      return fail(
+        res,
+        409,
+        'Final Exam is locked after 1 attempt. Contact an administrator for an override reset.',
+        'FINAL_EXAM_LOCKED'
+      );
+    }
+
+    const { error: rpcError } = await supabaseAdmin.rpc('submit_short_course_final_exam', {
+      p_course_id: course.id,
+      p_user_id: user.id,
+      p_assessment_key: assessment.id,
+      p_answers: answers,
+      p_score_points: graded.score_points,
+      p_max_points: graded.max_points,
+      p_score_pct: graded.score_pct,
+      p_pass_mark_percent: FINAL_EXAM_PASS_MARK_PERCENT,
+    });
+
+    if (rpcError) {
+      if (rpcError.message.includes('FINAL_EXAM_LOCKED')) {
+        return fail(
+          res,
+          409,
+          'Final Exam is locked after 1 attempt. Contact an administrator for an override reset.',
+          'FINAL_EXAM_LOCKED'
+        );
+      }
+      if (!rpcError.message.includes('Could not find the function') && !rpcError.message.includes('does not exist')) {
+        return fail(res, 500, 'Unable to record Final Exam submission.');
+      }
+      // Best-effort fallback update when RPC migration is still pending
+      const nowIso = new Date().toISOString();
+      const patch = {
+        final_exam_attempts_used: 1,
+        final_exam_score_pct: graded.score_pct,
+        final_exam_passed: graded.passed,
+        certificate_eligible: graded.passed,
+        certificate_issued_at: graded.passed ? nowIso : null,
+        completed_at: graded.passed ? nowIso : null,
+      };
+      await supabaseAdmin.from('course_enrollments').update(patch).eq('course_id', course.id).eq('user_id', user.id);
+      await supabaseAdmin.from('short_course_enrollments').update(patch).eq('course_id', course.id).eq('user_id', user.id);
+    }
+
+    return res.json({
+      ...graded,
+      attempts_used: 1,
+      max_attempts: FINAL_EXAM_MAX_ATTEMPTS,
+      locked: true,
+      certificate_eligible: graded.passed,
+    });
+  }
+
+  // Record module quiz / checkpoint / midterm / capstone attempt
+  try {
+    if (assessment.max_attempts !== null) {
+      const { count } = await supabaseAdmin
+        .from('short_course_assessment_attempts')
+        .select('id', { count: 'exact', head: true })
+        .eq('course_id', course.id)
+        .eq('user_id', user.id)
+        .eq('assessment_key', assessment.id)
+        .eq('status', 'graded');
+      if ((count ?? 0) >= assessment.max_attempts) {
+        return fail(res, 409, `Maximum attempts (${assessment.max_attempts}) reached for this assessment.`);
+      }
+    }
+    await supabaseAdmin.from('short_course_assessment_attempts').insert({
+      user_id: user.id,
+      course_id: course.id,
+      assessment_key: assessment.id,
+      assessment_type: assessment.assessment_type,
+      status: 'graded',
+      submitted_at: new Date().toISOString(),
+      answers_json: answers,
+      score_points: graded.score_points,
+      max_points: graded.max_points,
+      score_pct: graded.score_pct,
+      pass_mark_percent: graded.pass_mark_percent,
+      passed: graded.passed,
+    });
+  } catch {
+    // Allow graceful response if audit table is pending migration.
+  }
+
+  return res.json({
+    ...graded,
+    locked: false,
+  });
+});
+
+// Admin-only override to reset a student's locked Final Exam attempt
+router.post('/api/admin/short-courses/:courseId/final-exam/reset', async (req, res) => {
+  const user = await authenticate(req);
+  if (!user) return fail(res, 401, 'Authentication required.');
+  if (!user.admin) return fail(res, 403, 'Administrator access is required to reset a Final Exam lock.');
+
+  const targetUserId = typeof req.body?.user_id === 'string' ? req.body.user_id.trim() : '';
+  if (!/^[0-9a-f-]{36}$/i.test(targetUserId)) {
+    return fail(res, 400, 'Provide a valid student user_id UUID.');
+  }
+  const courseId = req.params.courseId;
+  if (!/^[0-9a-f-]{36}$/i.test(courseId)) {
+    return fail(res, 400, 'Provide a valid course UUID.');
+  }
+
+  const { error } = await supabaseAdmin.rpc('admin_reset_final_exam_attempt', {
+    p_course_id: courseId,
+    p_user_id: targetUserId,
+    p_admin_id: user.id,
+  });
+
+  if (error) {
+    if (error.message.includes('admin_access_required')) {
+      return fail(res, 403, 'Administrator access is required.');
+    }
+    return fail(res, 500, 'Unable to reset Final Exam attempt.');
+  }
+
+  res.json({ ok: true, course_id: courseId, user_id: targetUserId, reset_at: new Date().toISOString() });
 });
 
 router.post('/api/lecturer/courses/ai-assist', async (req, res) => {

@@ -9,6 +9,8 @@ import {
   FileText,
   FolderOpen,
   Link2,
+  Loader2,
+  Lock,
   Plus,
   RefreshCw,
   Search,
@@ -16,9 +18,11 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ResourceEntitlementError,
   fetchHubResources,
   fetchInstitutionsAndPrograms,
   fetchMyContributedResources,
+  fetchResourceSignedAccess,
   getSupabaseAccessToken,
 } from '../lib/supabase';
 import {
@@ -28,7 +32,9 @@ import {
   formatCategoryLabel,
   getContributionStatusBadge,
   getFileKindForPreview,
+  getSavedCoursesForProfile,
   normalizeResourceAttachments,
+  resourceMatchesSavedCourses,
   type Institution,
   type Profile,
   type Program,
@@ -47,6 +53,7 @@ import {
   type OpenLibraryBook,
 } from '../utils/fileHubSearch';
 import { formatFileSize } from '../utils/kuzipa';
+import { GeneralPaymentRequestForm } from './GeneralPaymentRequestForm';
 import { UploadResourceModal } from './UploadResourceModal';
 
 interface FileHubViewProps {
@@ -86,6 +93,7 @@ export function FileHubView({ profile }: FileHubViewProps) {
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [courseCodeFilter, setCourseCodeFilter] = useState('');
   const [yearFilter, setYearFilter] = useState('all');
+  const [onlyMyCourses, setOnlyMyCourses] = useState(false);
 
   const [uploadOpen, setUploadOpen] = useState(false);
 
@@ -98,9 +106,13 @@ export function FileHubView({ profile }: FileHubViewProps) {
   // Multi-file & Link Viewer Drawer
   const [viewerResource, setViewerResource] = useState<Resource | null>(null);
   const [activeAttachmentIndex, setActiveAttachmentIndex] = useState(0);
+  const [unlockModalResource, setUnlockModalResource] = useState<Resource | null>(null);
+  const [checkingAccessId, setCheckingAccessId] = useState<string | null>(null);
+  const [accessNotice, setAccessNotice] = useState<string | null>(null);
 
   const canContribute = canContributeToHub(profile);
   const isImmediatePublisher = canUploadResources(profile);
+  const savedCourses = useMemo(() => getSavedCoursesForProfile(profile), [profile]);
 
   const studentProgram = useMemo(
     () => programs.find((p) => p.id === profile.program_id) ?? null,
@@ -235,27 +247,31 @@ export function FileHubView({ profile }: FileHubViewProps) {
     return Array.from(set).sort((a, b) => b - a);
   }, [visibleScopeFiles]);
 
-  const filteredFiles = useMemo(
-    () =>
-      filterFileHubResources(visibleScopeFiles, institutions, {
-        search,
-        contentType: contentTypeFilter,
-        originScope: 'all',
-        institutionTag: 'All',
-        category: categoryFilter,
-        courseCode: courseCodeFilter,
-        academicYear: yearFilter,
-      }),
-    [
-      visibleScopeFiles,
-      institutions,
+  const filteredFiles = useMemo(() => {
+    const base = filterFileHubResources(visibleScopeFiles, institutions, {
       search,
-      contentTypeFilter,
-      categoryFilter,
-      courseCodeFilter,
-      yearFilter,
-    ]
-  );
+      contentType: contentTypeFilter,
+      originScope: 'all',
+      institutionTag: 'All',
+      category: categoryFilter,
+      courseCode: courseCodeFilter,
+      academicYear: yearFilter,
+    });
+    if (!onlyMyCourses || savedCourses.length === 0) {
+      return base;
+    }
+    return base.filter((item) => resourceMatchesSavedCourses(item, savedCourses));
+  }, [
+    visibleScopeFiles,
+    institutions,
+    search,
+    contentTypeFilter,
+    categoryFilter,
+    courseCodeFilter,
+    yearFilter,
+    onlyMyCourses,
+    savedCourses,
+  ]);
 
   const handleContentTypeChange = (nextType: FileHubContentTypeFilter) => {
     setContentTypeFilter(nextType);
@@ -272,7 +288,8 @@ export function FileHubView({ profile }: FileHubViewProps) {
       contentTypeFilter !== 'all' ||
       categoryFilter !== 'all' ||
       courseCodeFilter.trim() ||
-      yearFilter !== 'all'
+      yearFilter !== 'all' ||
+      onlyMyCourses
   );
 
   const resetFilters = () => {
@@ -281,6 +298,7 @@ export function FileHubView({ profile }: FileHubViewProps) {
     setCategoryFilter('all');
     setCourseCodeFilter('');
     setYearFilter('all');
+    setOnlyMyCourses(false);
   };
 
   const viewerAttachments = useMemo(
@@ -291,7 +309,31 @@ export function FileHubView({ profile }: FileHubViewProps) {
   const activeAttachment =
     viewerAttachments[activeAttachmentIndex] ?? viewerAttachments[0] ?? null;
 
-  const openViewer = (resource: Resource) => {
+  const openViewer = async (resource: Resource) => {
+    setAccessNotice(null);
+    if (resource.is_paid) {
+      setCheckingAccessId(resource.id);
+      try {
+        const access = await fetchResourceSignedAccess(resource.id);
+        setViewerResource({
+          ...resource,
+          media_url: access.signedUrl,
+        });
+        setActiveAttachmentIndex(0);
+      } catch (err) {
+        if (err instanceof ResourceEntitlementError && err.code === 'PAID_MATERIAL_REQUIRED') {
+          setUnlockModalResource(resource);
+        } else {
+          setErrorMessage(
+            err instanceof Error ? err.message : 'Unable to verify paid material entitlement.'
+          );
+        }
+      } finally {
+        setCheckingAccessId(null);
+      }
+      return;
+    }
+
     setViewerResource(resource);
     setActiveAttachmentIndex(0);
   };
@@ -474,6 +516,59 @@ export function FileHubView({ profile }: FileHubViewProps) {
           </div>
         </div>
 
+        {savedCourses.length > 0 && (
+          <div className="pt-2 flex flex-wrap items-center gap-2 border-t border-slate-100">
+            <span className="text-xs font-medium text-slate-500">Your Courses:</span>
+            <button
+              type="button"
+              onClick={() => {
+                setOnlyMyCourses(true);
+                setCourseCodeFilter('');
+              }}
+              className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                onlyMyCourses
+                  ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              My Saved Courses ({savedCourses.length})
+            </button>
+            {savedCourses.map((c) => {
+              const active = !onlyMyCourses && courseCodeFilter.trim().toUpperCase() === c.code;
+              return (
+                <button
+                  key={c.code}
+                  type="button"
+                  onClick={() => {
+                    setOnlyMyCourses(false);
+                    setCourseCodeFilter(c.code);
+                  }}
+                  className={`rounded-md border px-2.5 py-1 text-xs font-mono transition-colors ${
+                    active
+                      ? 'border-[#1E3A5F] bg-[#1E3A5F]/10 text-[#1E3A5F] font-semibold'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                  title={c.title}
+                >
+                  {c.code}
+                </button>
+              );
+            })}
+            {(onlyMyCourses || courseCodeFilter.trim()) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOnlyMyCourses(false);
+                  setCourseCodeFilter('');
+                }}
+                className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-[#1E3A5F] hover:bg-slate-50"
+              >
+                All Courses
+              </button>
+            )}
+          </div>
+        )}
+
         {hasActiveFilters && (
           <div className="pt-2 flex items-center justify-end border-t border-slate-100 text-xs">
             <button
@@ -486,6 +581,22 @@ export function FileHubView({ profile }: FileHubViewProps) {
           </div>
         )}
       </section>
+
+      {accessNotice && (
+        <div
+          role="status"
+          className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 flex items-center justify-between gap-3"
+        >
+          <span>{accessNotice}</span>
+          <button
+            type="button"
+            onClick={() => setAccessNotice(null)}
+            className="text-xs font-semibold text-emerald-800 hover:underline shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Student Contribution Status Strip */}
       {profile.role === 'student' && myContributions.length > 0 && (
@@ -642,9 +753,17 @@ export function FileHubView({ profile }: FileHubViewProps) {
                     className="p-4 sm:px-6 sm:py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70 transition-colors"
                   >
                     <div className="min-w-0 flex-1 space-y-1">
-                      <h3 className="text-sm sm:text-base font-medium text-slate-900 leading-snug break-words">
-                        {file.title}
-                      </h3>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm sm:text-base font-medium text-slate-900 leading-snug break-words">
+                          {file.title}
+                        </h3>
+                        {file.is_paid && (
+                          <span className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-900 shrink-0">
+                            <Lock className="h-3 w-3" aria-hidden="true" />
+                            <span>Paid · ZMW {Number(file.price_zmw ?? 0).toFixed(2)}</span>
+                          </span>
+                        )}
+                      </div>
 
                       {metaParts.length > 0 && (
                         <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 tabular-nums">
@@ -667,7 +786,7 @@ export function FileHubView({ profile }: FileHubViewProps) {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {primaryAttachment && (
+                      {primaryAttachment && !file.is_paid && (
                         <a
                           href={primaryAttachment.url}
                           target="_blank"
@@ -678,17 +797,30 @@ export function FileHubView({ profile }: FileHubViewProps) {
                           <span>Open Link</span>
                         </a>
                       )}
-                      {attachments.length > 0 && (
+                      {(attachments.length > 0 || file.is_paid) && (
                         <button
                           type="button"
+                          disabled={checkingAccessId === file.id}
                           onClick={() => openViewer(file)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 transition-colors whitespace-nowrap"
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                            file.is_paid
+                              ? 'bg-[#1E3A5F] text-white hover:bg-[#162C49]'
+                              : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                          }`}
                         >
-                          <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                          {checkingAccessId === file.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : file.is_paid ? (
+                            <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
                           <span>
-                            {attachments.length > 1
-                              ? `Files (${attachments.length})`
-                              : 'Preview'}
+                            {file.is_paid
+                              ? 'Unlock / Open'
+                              : attachments.length > 1
+                                ? `Files (${attachments.length})`
+                                : 'Preview'}
                           </span>
                         </button>
                       )}
@@ -1012,6 +1144,51 @@ export function FileHubView({ profile }: FileHubViewProps) {
                   </div>
                 )}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {unlockModalResource && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="unlock-file-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65"
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50">
+              <div>
+                <h2 id="unlock-file-title" className="text-base font-semibold text-slate-900">
+                  Unlock Paid Study Material
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  {unlockModalResource.title} · ZMW {Number(unlockModalResource.price_zmw ?? 0).toFixed(2)} (unlocked separately from ZMW 30 monthly subscription)
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close unlock modal"
+                onClick={() => setUnlockModalResource(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-5 max-h-[82vh] overflow-y-auto">
+              <GeneralPaymentRequestForm
+                defaultCategory="paid_material"
+                lockCategory={true}
+                defaultAmountZmw={Number(unlockModalResource.price_zmw ?? 0)}
+                defaultPurpose={`Paid Material Unlock: ${unlockModalResource.title}`}
+                resourceIdHint={unlockModalResource.id}
+                onSubmitted={() => {
+                  setUnlockModalResource(null);
+                  setAccessNotice(
+                    `Payment submitted for "${unlockModalResource.title}". Access unlocks once Admin verifies your Reference / SMS Code.`
+                  );
+                }}
+              />
             </div>
           </div>
         </div>

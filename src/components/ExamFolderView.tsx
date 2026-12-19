@@ -29,6 +29,7 @@ import {
 } from '../lib/supabase';
 import {
   canUploadResources,
+  getSavedCoursesForProfile,
   type Profile,
 } from '../utils/academic';
 import { UploadResourceModal } from './UploadResourceModal';
@@ -36,13 +37,21 @@ import { MarkdownContent } from './MarkdownContent';
 import { useAiCooldown } from '../utils/rateLimit';
 import {
   buildExamMarkingReport,
-  computeExamMaxScore,
+  computePracticeExamMetrics,
+  computeQuizletMetrics,
+  DEFAULT_PASS_PERCENTAGE,
+  EXAM_DIFFICULTIES,
+  EXAM_DURATION_PRESETS,
   extractExamReportFromAttempt,
   filterPracticeExams,
   filterQuizlets,
   formatTimerSeconds,
+  getExamBlueprint,
+  normalizeExamDifficulty,
   normalizePracticeExamQuestions,
   normalizeQuizletQuestions,
+  type ExamDifficulty,
+  type ExamDurationPreset,
   type ExamMarkingReport,
   type PracticeAttempt,
   type PracticeExam,
@@ -101,6 +110,13 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
   const [quizletNotice, setQuizletNotice] = useState<string | null>(null);
   const [generatingExam, setGeneratingExam] = useState(false);
   const [examNotice, setExamNotice] = useState<string | null>(null);
+  const [selectedExamDuration, setSelectedExamDuration] = useState<ExamDurationPreset>(45);
+  const [selectedExamDifficulty, setSelectedExamDifficulty] = useState<ExamDifficulty>('medium');
+
+  const selectedExamBlueprint = useMemo(
+    () => getExamBlueprint(selectedExamDuration, selectedExamDifficulty),
+    [selectedExamDuration, selectedExamDifficulty]
+  );
 
   const { isCoolingDown, cooldownSeconds, startCooldown } = useAiCooldown(3000);
   const cleanCustomQuery = (searchQuery || courseFilter).trim();
@@ -112,12 +128,11 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
       topicQuery ||
       searchQuery ||
       courseFilter ||
-      profile.institution_name ||
       'Core Course Revision'
     ).trim();
     const targetTopic =
       rawTopic.toLowerCase() === 'topic' ? 'Core Course Revision' : rawTopic;
-    const targetCourse = (courseFilter || profile.institution_name || 'GENERAL')
+    const targetCourse = (courseFilter || 'GENERAL')
       .trim()
       .toUpperCase();
 
@@ -129,6 +144,7 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
       const created = await generateQuizlet({
         topic: targetTopic,
         courseCode: targetCourse,
+        programName: profile.program_name || undefined,
       });
       setQuizlets((prev) => [created, ...prev.filter((q) => q.id !== created.id)]);
       setQuizletNotice(`Successfully generated "${created.title}"!`);
@@ -149,12 +165,11 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
       topicQuery ||
       searchQuery ||
       courseFilter ||
-      profile.institution_name ||
       'Core Course Mock Exam'
     ).trim();
     const targetTopic =
       rawTopic.toLowerCase() === 'topic' ? 'Core Course Mock Exam' : rawTopic;
-    const targetCourse = (courseFilter || profile.institution_name || 'GENERAL')
+    const targetCourse = (courseFilter || 'GENERAL')
       .trim()
       .toUpperCase();
 
@@ -166,9 +181,14 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
       const created = await generatePracticeExam({
         topic: targetTopic,
         courseCode: targetCourse,
+        programName: profile.program_name || undefined,
+        durationMins: selectedExamDuration,
+        difficulty: selectedExamDifficulty,
       });
       setPracticeExams((prev) => [created, ...prev.filter((e) => e.id !== created.id)]);
-      setExamNotice(`Generated practice exam "${created.title}"!`);
+      setExamNotice(
+        `Generated ${selectedExamDifficulty} ${created.duration_mins ?? selectedExamDuration}-min practice exam "${created.title}"!`
+      );
       openPracticeExam(created);
     } catch (err) {
       setErrorMessage(
@@ -223,13 +243,15 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
   const visibleQuizlets = quizlets;
   const visibleExams = practiceExams;
   const allowUpload = canUploadResources(profile);
+  const savedCourses = useMemo(() => getSavedCoursesForProfile(profile), [profile]);
 
   const availableCourses = useMemo(() => {
     const codes = new Set<string>();
+    savedCourses.forEach((c) => codes.add(c.code.toUpperCase()));
     visibleQuizlets.forEach((q) => q.course_code && codes.add(q.course_code.toUpperCase()));
     visibleExams.forEach((e) => e.course_code && codes.add(e.course_code.toUpperCase()));
     return Array.from(codes).sort();
-  }, [visibleQuizlets, visibleExams]);
+  }, [savedCourses, visibleQuizlets, visibleExams]);
 
   const filteredQuizlets = useMemo(
     () => filterQuizlets(visibleQuizlets, searchQuery, courseFilter),
@@ -246,9 +268,25 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
     [activeQuizlet]
   );
 
+  const activeQuizMetrics = useMemo(
+    () =>
+      activeQuizlet
+        ? computeQuizletMetrics(activeQuizQuestions, activeQuizlet.duration_mins)
+        : null,
+    [activeQuizlet, activeQuizQuestions]
+  );
+
   const activeExamQuestions = useMemo(
     () => (activeExam ? normalizePracticeExamQuestions(activeExam.questions_json) : []),
     [activeExam]
+  );
+
+  const activeExamMetrics = useMemo(
+    () =>
+      activeExam
+        ? computePracticeExamMetrics(activeExamQuestions, activeExam.duration_mins)
+        : null,
+    [activeExam, activeExamQuestions]
   );
 
   const startQuizlet = (quizlet: Quizlet) => {
@@ -305,13 +343,15 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
   };
 
   const openPracticeExam = (exam: PracticeExam) => {
+    const normalizedQuestions = normalizePracticeExamQuestions(exam.questions_json);
+    const metrics = computePracticeExamMetrics(normalizedQuestions, exam.duration_mins);
     setActiveExam(exam);
     setMcqSelections({});
     setShortAnswers({});
     setExamReport(null);
     setExamError(null);
     setTimerRunning(false);
-    setSecondsLeft(exam.duration_mins && exam.duration_mins > 0 ? exam.duration_mins * 60 : null);
+    setSecondsLeft(metrics.durationMins * 60);
   };
 
   const handleSubmitExamForMarking = async (event: React.FormEvent) => {
@@ -516,6 +556,41 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
             </div>
           </div>
 
+          {savedCourses.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+              <span className="text-xs font-medium text-slate-600 mr-1">Your Courses:</span>
+              <button
+                type="button"
+                onClick={() => setCourseFilter('')}
+                className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                  !courseFilter
+                    ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-[#1E3A5F]'
+                }`}
+              >
+                All Courses
+              </button>
+              {savedCourses.map((c) => {
+                const active = courseFilter.toUpperCase() === c.code.toUpperCase();
+                return (
+                  <button
+                    key={c.code}
+                    type="button"
+                    onClick={() => setCourseFilter(active ? '' : c.code)}
+                    className={`rounded-md border px-2.5 py-1 text-xs font-mono font-medium transition-colors ${
+                      active
+                        ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-[#1E3A5F]'
+                    }`}
+                    title={c.title}
+                  >
+                    {c.code}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div className="flex items-center justify-between text-xs text-slate-600">
             <span className="tabular-nums">
               {subTab === 'quizlets'
@@ -661,6 +736,7 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                   )}
                   {filteredQuizlets.map((quizlet) => {
                     const questions = normalizeQuizletQuestions(quizlet.questions_json);
+                    const metrics = computeQuizletMetrics(questions, quizlet.duration_mins);
                     return (
                       <article
                         key={quizlet.id}
@@ -672,7 +748,7 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                               {quizlet.course_code}
                             </span>
                             <span className="text-xs text-slate-500 tabular-nums">
-                              {questions.length} {questions.length === 1 ? 'question' : 'questions'}
+                              {metrics.questionCount} {metrics.questionCount === 1 ? 'Q' : 'Qs'} · {metrics.durationMins} mins · {metrics.passPercentage}% pass
                             </span>
                           </div>
                           <h2 className="mt-3 font-display text-base font-semibold text-slate-900">
@@ -724,10 +800,15 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                     </h2>
                   </div>
                 </div>
-                <div className="flex items-center gap-3 text-sm font-medium text-slate-800 tabular-nums shrink-0">
+                <div className="flex flex-col sm:items-end gap-0.5 text-sm font-medium text-slate-800 tabular-nums shrink-0">
                   <span>
                     Score: {quizScoreTally} / {activeQuizQuestions.length}
                   </span>
+                  {activeQuizMetrics && (
+                    <span className="text-xs font-normal text-slate-500">
+                      Est. {activeQuizMetrics.durationMins} mins · Pass mark {activeQuizMetrics.passPercentage}%
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -744,6 +825,12 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                         ? Math.round((quizScoreTally / activeQuizQuestions.length) * 100)
                         : 0}
                       %)
+                    </p>
+                    <p className="mt-0.5 text-xs font-medium text-slate-600 tabular-nums">
+                      {activeQuizQuestions.length > 0 &&
+                      Math.round((quizScoreTally / activeQuizQuestions.length) * 100) >= DEFAULT_PASS_PERCENTAGE
+                        ? `Passed (${DEFAULT_PASS_PERCENTAGE}% pass mark)`
+                        : `Below pass mark (${DEFAULT_PASS_PERCENTAGE}% required)`}
                     </p>
                     <p className="mt-1 text-sm text-slate-700">
                       {savingQuiz
@@ -928,34 +1015,99 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                 </div>
               )}
 
-              <div className="flex items-center justify-between gap-3">
-                <h2 className="text-sm font-semibold text-slate-800">
-                  Timed Practice Exams &amp; Kuzipa Marking
-                </h2>
-                <button
-                  type="button"
-                  disabled={generatingExam || isCoolingDown}
-                  onClick={() => handleGeneratePracticeExam(cleanCustomQuery)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors disabled:opacity-50 whitespace-nowrap"
-                >
-                  {generatingExam ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      <span>Generating Practice Exam…</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="h-4 w-4" aria-hidden="true" />
-                      <span>
-                        {isCoolingDown
-                          ? `Wait ${cooldownSeconds}s`
-                          : hasCustomQuery
-                            ? `Generate Practice Exam for "${cleanCustomQuery}"`
-                            : 'Generate Practice Exam'}
-                      </span>
-                    </>
-                  )}
-                </button>
+              <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900">
+                      Timed Practice Exams &amp; Kuzipa Marking
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-600 tabular-nums">
+                      Selected paper format: {selectedExamBlueprint.durationMins} min ·{' '}
+                      {selectedExamBlueprint.difficultyLabel} difficulty ·{' '}
+                      {selectedExamBlueprint.mcqCount} MCQs +{' '}
+                      {selectedExamBlueprint.shortAnswerCount} structured questions (
+                      {selectedExamBlueprint.totalMarks} marks)
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={generatingExam || isCoolingDown}
+                    onClick={() => handleGeneratePracticeExam(cleanCustomQuery)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {generatingExam ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                        <span>Generating {selectedExamDuration}-min Exam…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-4 w-4" aria-hidden="true" />
+                        <span>
+                          {isCoolingDown
+                            ? `Wait ${cooldownSeconds}s`
+                            : hasCustomQuery
+                              ? `Generate Mock Exam for "${cleanCustomQuery}"`
+                              : 'Generate Mock Exam'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
+                  <div>
+                    <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Exam Duration
+                    </span>
+                    <div className="flex flex-wrap gap-1.5" role="group" aria-label="Mock exam duration">
+                      {EXAM_DURATION_PRESETS.map((mins) => {
+                        const active = selectedExamDuration === mins;
+                        return (
+                          <button
+                            key={mins}
+                            type="button"
+                            onClick={() => setSelectedExamDuration(mins)}
+                            className={`rounded-lg border px-3 py-1.5 text-xs font-medium tabular-nums transition-colors ${
+                              active
+                                ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                                : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            {mins} min
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Difficulty Level
+                    </span>
+                    <div className="flex flex-wrap gap-1.5" role="group" aria-label="Mock exam difficulty">
+                      {EXAM_DIFFICULTIES.map((level) => {
+                        const active = selectedExamDifficulty === level;
+                        const label =
+                          level === 'easy' ? 'Easy' : level === 'hard' ? 'Hard' : 'Medium';
+                        return (
+                          <button
+                            key={level}
+                            type="button"
+                            onClick={() => setSelectedExamDifficulty(level)}
+                            className={`rounded-lg border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                              active
+                                ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                                : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
               </div>
 
               {filteredExams.length === 0 && !generatingExam ? (
@@ -1041,7 +1193,21 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                   )}
                   {filteredExams.map((exam) => {
                     const questions = normalizePracticeExamQuestions(exam.questions_json);
-                    const maxMarks = computeExamMaxScore(questions);
+                    const metrics = computePracticeExamMetrics(
+                      questions,
+                      exam.duration_mins,
+                      exam.difficulty
+                    );
+                    const difficultyLabel =
+                      metrics.difficulty === 'easy'
+                        ? 'Easy'
+                        : metrics.difficulty === 'hard'
+                          ? 'Hard'
+                          : 'Medium';
+                    const breakdownParts = [
+                      metrics.mcqCount > 0 ? `${metrics.mcqCount} MCQ` : '',
+                      metrics.shortAnswerCount > 0 ? `${metrics.shortAnswerCount} short` : '',
+                    ].filter(Boolean);
                     return (
                       <article
                         key={exam.id}
@@ -1049,13 +1215,26 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                       >
                         <div>
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-mono font-medium text-slate-800">
-                              {exam.course_code}
-                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-mono font-medium text-slate-800">
+                                {exam.course_code}
+                              </span>
+                              <span
+                                className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${
+                                  metrics.difficulty === 'hard'
+                                    ? 'border-red-200 bg-red-50 text-red-800'
+                                    : metrics.difficulty === 'easy'
+                                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                      : 'border-amber-200 bg-amber-50 text-amber-800'
+                                }`}
+                              >
+                                {difficultyLabel}
+                              </span>
+                            </div>
                             <div className="flex items-center gap-3 text-xs text-slate-500 tabular-nums">
                               {exam.academic_year && <span>{exam.academic_year}</span>}
-                              {exam.duration_mins && <span>{exam.duration_mins} mins</span>}
-                              <span>{maxMarks} marks</span>
+                              <span>{metrics.durationMins} mins</span>
+                              <span>{metrics.totalMarks} marks</span>
                             </div>
                           </div>
 
@@ -1063,8 +1242,8 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                             {exam.title}
                           </h2>
                           <p className="mt-1.5 text-sm text-slate-600 tabular-nums">
-                            {questions.length} {questions.length === 1 ? 'question' : 'questions'} ·
-                            Instant MCQ + Kuzipa AI short-answer marking
+                            {metrics.questionCount} {metrics.questionCount === 1 ? 'question' : 'questions'}
+                            {breakdownParts.length > 0 ? ` (${breakdownParts.join(' + ')})` : ''} · {metrics.passPercentage}% pass
                           </p>
                         </div>
 
@@ -1104,12 +1283,17 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                     <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-mono font-medium text-slate-800">
                       {activeExam.course_code}
                     </span>
+                    <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700 capitalize">
+                      {normalizeExamDifficulty(activeExam.difficulty)}
+                    </span>
                     <h2 className="font-display text-xl font-semibold text-slate-900">
                       {activeExam.title}
                     </h2>
                   </div>
                   <p className="mt-1 text-xs text-slate-500 tabular-nums">
-                    Total marks: {computeExamMaxScore(activeExamQuestions)}
+                    {activeExamMetrics ? `${activeExamMetrics.questionCount} questions · ` : ''}
+                    Total marks: {activeExamMetrics?.totalMarks ?? 0}
+                    {activeExamMetrics ? ` · ${activeExamMetrics.durationMins} mins · Pass ${activeExamMetrics.passPercentage}%` : ''}
                     {activeExam.academic_year ? ` · ${activeExam.academic_year}` : ''}
                   </p>
                 </div>
@@ -1158,6 +1342,11 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                           {examReport.totalScore} / {examReport.maxScore} marks (
                           {examReport.percentage}%)
                         </h3>
+                        <p className="mt-1 text-xs font-medium text-slate-600 tabular-nums">
+                          {examReport.percentage >= DEFAULT_PASS_PERCENTAGE
+                            ? `Passed (${DEFAULT_PASS_PERCENTAGE}% pass mark)`
+                            : `Below pass mark (${DEFAULT_PASS_PERCENTAGE}% required)`}
+                        </p>
                       </div>
                       <div className="flex flex-wrap gap-3 text-sm tabular-nums">
                         {examReport.mcqMaxScore > 0 && (
@@ -1373,11 +1562,13 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
               ) : (
                 <div className="space-y-3">
                   {attempts.map((attempt) => {
-                    const pct =
-                      attempt.max_score > 0
-                        ? Math.round((attempt.score_awarded / attempt.max_score) * 100)
-                        : 0;
                     const report = extractExamReportFromAttempt(attempt);
+                    const displayScore = report ? report.totalScore : attempt.score_awarded;
+                    const displayMax = report ? report.maxScore : attempt.max_score;
+                    const pct =
+                      displayMax > 0
+                        ? Math.round((displayScore / displayMax) * 100)
+                        : 0;
                     const isExpanded = expandedAttemptId === attempt.id;
                     const storedMetaTitle =
                       attempt.ai_feedback_json &&
@@ -1422,9 +1613,11 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                           <div className="flex items-center gap-3 shrink-0">
                             <div className="text-right tabular-nums">
                               <p className="font-display text-lg font-semibold text-slate-900">
-                                {attempt.score_awarded} / {attempt.max_score}
+                                {displayScore} / {displayMax}
                               </p>
-                              <p className="text-xs text-slate-500">{pct}% score</p>
+                              <p className="text-xs text-slate-500">
+                                {pct}% · {pct >= DEFAULT_PASS_PERCENTAGE ? 'Pass' : 'Review'}
+                              </p>
                             </div>
                             {report && (
                               <button

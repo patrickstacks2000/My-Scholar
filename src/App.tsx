@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { AccountStatusLockout } from './components/AccountStatusLockout';
 import { AdminPortalModal } from './components/AdminPortalModal';
@@ -8,6 +8,11 @@ import { AuthView } from './components/AuthView';
 import { DashboardView } from './components/DashboardView';
 import { ExamFolderView } from './components/ExamFolderView';
 import { FileHubView } from './components/FileHubView';
+import {
+  FirstTimeTourModal,
+  getTourDismissed,
+  setTourDismissed,
+} from './components/FirstTimeTourModal';
 import { KuzipaView } from './components/KuzipaView';
 import { LecturerHubView } from './components/LecturerHubView';
 import { LegalDocumentModal, LegalDocumentPage } from './components/LegalDocumentView';
@@ -22,11 +27,13 @@ import { StudyCalendarView } from './components/StudyCalendarView';
 import { TeachingLedgerView } from './components/TeachingLedgerView';
 import { UploadResourceView } from './components/UploadResourceView';
 import { UpgradePaywallModal } from './components/UpgradePaywallModal';
+import { PaymentsView } from './components/PaymentsView';
 import { VideoHubView } from './components/VideoHubView';
 import {
   ADMIN_SESSION_PROFILE_ID,
   createAdminSessionProfile,
   fetchOrCreateProfile,
+  persistTourDismissed,
   setActiveAdminToken,
   signOutUser,
   supabase,
@@ -93,6 +100,8 @@ export default function App() {
     typeof window !== 'undefined' ? parseLegalDocFromPathname(window.location.pathname) : null
   );
   const [legalModalDoc, setLegalModalDoc] = useState<LegalDocId | null>(null);
+  const [tourOpen, setTourOpen] = useState(false);
+  const tourCheckedForUserRef = useRef<string | null>(null);
 
   const navigateToLegalRoute = (docId: LegalDocId) => {
     setLegalModalDoc(null);
@@ -266,6 +275,38 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!profile) {
+      tourCheckedForUserRef.current = null;
+      setTourOpen(false);
+      return;
+    }
+
+    const canEnterWorkspace =
+      !isAccountSuspended(profile) &&
+      (profile.onboarding_completed || profile.role === 'admin') &&
+      !(profile.role === 'lecturer' && !isApprovedLecturer(profile));
+
+    if (!canEnterWorkspace) return;
+
+    const subState = computeSubscriptionState(profile);
+    const paywallBlocked = profile.role !== 'admin' && subState.isAccessExpired;
+    if (paywallBlocked) return;
+
+    if (profile.tour_dismissed === true) {
+      setTourDismissed(true, profile.id);
+    }
+
+    if (tourCheckedForUserRef.current === profile.id) return;
+    tourCheckedForUserRef.current = profile.id;
+
+    const alreadyDismissed =
+      profile.tour_dismissed === true || getTourDismissed(profile.id);
+    if (!alreadyDismissed) {
+      setTourOpen(true);
+    }
+  }, [profile]);
+
   const handleSignOut = async () => {
     try {
       await signOutUser();
@@ -276,6 +317,8 @@ export default function App() {
       setUpgradeModalOpen(false);
       setSubscriptionBanner(null);
       setAdminPortalOpen(false);
+      setTourOpen(false);
+      tourCheckedForUserRef.current = null;
     }
   };
 
@@ -521,6 +564,7 @@ export default function App() {
         onOpenUpgrade={handleOpenUpgrade}
         onOpenAdminPortal={() => setAdminPortalOpen(true)}
         onOpenLegal={(docId) => setLegalModalDoc(docId)}
+        onReplayTour={() => setTourOpen(true)}
         subscriptionBanner={subscriptionBanner}
         onDismissBanner={() => setSubscriptionBanner(null)}
       >
@@ -565,11 +609,18 @@ export default function App() {
             }}
           />
         )}
+        {effectiveSection === 'payments' && (
+          <PaymentsView
+            profile={profile}
+            onProfileRefreshed={(updated) => setProfile(normalizeProfileForSession(updated))}
+          />
+        )}
         {effectiveSection === 'profile' && (
           <ProfileView
             profile={profile}
             onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
             onAccountDeleted={handleSignOut}
+            onReplayTour={() => setTourOpen(true)}
           />
         )}
         {effectiveSection === 'admin' && profile.role === 'admin' && (
@@ -601,6 +652,23 @@ export default function App() {
         onPaymentSubmitted={handlePaymentSubmitted}
         onUpgraded={handleUpgraded}
         onSignOut={handleSignOut}
+      />
+
+      <FirstTimeTourModal
+        userId={profile.id}
+        role={profile.role === 'lecturer' ? 'lecturer' : 'student'}
+        isOpen={tourOpen && !isPaywallOpen}
+        onClose={() => setTourOpen(false)}
+        onNavigate={(tabKey) => {
+          setCourseRoute(null);
+          setSection(tabKey as WorkspaceSection);
+        }}
+        onPersistDismiss={async (neverShowAgain) => {
+          setProfile((current) =>
+            current ? { ...current, tour_dismissed: neverShowAgain } : current
+          );
+          await persistTourDismissed(profile.id, neverShowAgain);
+        }}
       />
 
       {renderAdminSignInModal()}

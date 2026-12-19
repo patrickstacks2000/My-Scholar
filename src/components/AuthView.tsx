@@ -20,6 +20,7 @@ import {
   signUpWithAccount,
 } from '../lib/supabase';
 import {
+  DEGREE_LEVEL_OPTIONS,
   findMatchingInstitution,
   maskEmail,
   QUICK_INSTITUTION_OPTIONS,
@@ -27,10 +28,12 @@ import {
   validateSignUpInput,
   type Institution,
   type Profile,
+  type ProfileCourseEntry,
   type UserRole,
 } from '../utils/academic';
 import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
 import { BrandLogo } from './BrandLogo';
+import { CourseProfileSelector } from './CourseProfileSelector';
 import { LegalFooterBar } from './LegalFooterBar';
 
 interface AuthViewProps {
@@ -68,6 +71,9 @@ export function AuthView({
   const [institutionId, setInstitutionId] = useState('');
   const [isSelfEmployed, setIsSelfEmployed] = useState(false);
   const [role, setRole] = useState<UserRole>('student');
+  const [degreeLevel, setDegreeLevel] = useState('');
+  const [enrolledCourses, setEnrolledCourses] = useState<ProfileCourseEntry[]>([]);
+  const [teachableCourses, setTeachableCourses] = useState<ProfileCourseEntry[]>([]);
   const [institutions, setInstitutions] = useState<Institution[]>([]);
   const [agreedToTerms, setAgreedToTerms] = useState(false);
   const [marketingOptIn, setMarketingOptIn] = useState(false);
@@ -342,6 +348,9 @@ export function AuthView({
           isSelfEmployed,
           password,
           role,
+          degreeLevel: role === 'student' ? degreeLevel || null : null,
+          enrolledCourses: role === 'student' ? enrolledCourses : [],
+          teachableCourses: role === 'lecturer' ? teachableCourses : [],
           marketingOptIn,
         });
 
@@ -754,6 +763,39 @@ export function AuthView({
                       </button>
                     </div>
                   </fieldset>
+
+                  {role === 'student' && (
+                    <div>
+                      <label
+                        htmlFor="auth-degree-level"
+                        className="block text-sm font-medium text-slate-800 mb-1.5"
+                      >
+                        Degree / Study Level (Optional)
+                      </label>
+                      <select
+                        id="auth-degree-level"
+                        value={degreeLevel}
+                        onChange={(e) => setDegreeLevel(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+                      >
+                        <option value="">Select study level (optional)</option>
+                        {DEGREE_LEVEL_OPTIONS.map((lvl) => (
+                          <option key={lvl} value={lvl}>
+                            {lvl}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <CourseProfileSelector
+                    mode={role === 'lecturer' ? 'lecturer' : 'student'}
+                    courses={role === 'lecturer' ? teachableCourses : enrolledCourses}
+                    onChange={role === 'lecturer' ? setTeachableCourses : setEnrolledCourses}
+                    compact
+                    idPrefix="auth-signup-courses"
+                  />
+
                   <div className="space-y-3 pt-2 border-t border-slate-200">
                     <label
                       htmlFor="signup-terms-consent"

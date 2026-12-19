@@ -13,7 +13,7 @@ const emptyCourse = {
   slug: '',
   summary: '',
   category: 'General',
-  institution_code: 'UNZA',
+  institution_code: 'GEN',
   price_zmw: '50',
   preview_slide_limit: '2',
 };
