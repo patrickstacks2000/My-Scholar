@@ -1,0 +1,52 @@
+import { NextRequest, NextResponse } from 'next/server';
+
+export async function POST(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  try {
+    const { id } = await context.params;
+    const body = await req.json();
+    const { answers, userId } = body;
+
+    if (!answers || !userId) {
+      return NextResponse.json(
+        { error: 'Answers and userId are required' },
+        { status: 400 }
+      );
+    }
+
+    // In a full implementation, fetch the assessment from your database to look up correct answers
+    // For now, this structure handles the evaluation logic:
+
+    // Replace with your actual grading logic
+    let score = 0;
+    const totalQuestions = answers.length;
+
+    // Example calculation placeholder
+    answers.forEach((q: { isCorrect?: boolean }) => {
+      if (q.isCorrect) score += 1;
+    });
+
+    const percentage = Math.round((score / totalQuestions) * 100);
+    const passed = percentage >= 50; // Adjust pass mark as needed
+
+    // Return the graded result
+    return NextResponse.json({
+      assessmentId: id,
+      userId,
+      score,
+      totalQuestions,
+      percentage,
+      passed,
+      submittedAt: new Date().toISOString(),
+    });
+
+  } catch (error) {
+    console.error('Error submitting assessment:', error);
+    return NextResponse.json(
+      { error: 'Failed to submit assessment' },
+      { status: 500 }
+    );
+  }
+}
