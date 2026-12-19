@@ -52,41 +52,6 @@ interface DiscoveredVideoItem {
   embedUrl?: string;
 }
 
-const FALLBACK_STUDY_VIDEOS: DiscoveredVideoItem[] = [
-  {
-    id: 'disc-econ-1',
-    title: 'Supply, Demand, and Market Equilibrium — Economics Lecture',
-    topic: 'Economics',
-    source: 'YouTube',
-    url: 'https://www.youtube.com/watch?v=3e8p0f7pG2k',
-    embedUrl: 'https://www.youtube.com/embed/3e8p0f7pG2k',
-  },
-  {
-    id: 'disc-acc-1',
-    title: 'Accounting Basics: Debits, Credits & Financial Statements',
-    topic: 'Accounting',
-    source: 'YouTube',
-    url: 'https://www.youtube.com/watch?v=yYX4o1Tvywk',
-    embedUrl: 'https://www.youtube.com/embed/yYX4o1Tvywk',
-  },
-  {
-    id: 'disc-stat-1',
-    title: 'Statistics & Probability Full Revision Guide',
-    topic: 'Statistics',
-    source: 'YouTube',
-    url: 'https://www.youtube.com/watch?v=xxpc-HPKN28',
-    embedUrl: 'https://www.youtube.com/embed/xxpc-HPKN28',
-  },
-  {
-    id: 'disc-res-1',
-    title: 'Quantitative Research Methods & Data Analysis',
-    topic: 'Research Methods',
-    source: 'YouTube',
-    url: 'https://www.youtube.com/watch?v=69qGp6C2B4s',
-    embedUrl: 'https://www.youtube.com/embed/69qGp6C2B4s',
-  },
-];
-
 function discoveredToResource(item: DiscoveredVideoItem): Resource {
   return {
     id: item.id,
@@ -103,9 +68,7 @@ function discoveredToResource(item: DiscoveredVideoItem): Resource {
 
 export function VideoHubView({ profile }: VideoHubViewProps) {
   const [videos, setVideos] = useState<Resource[]>([]);
-  const [discoveredVideos, setDiscoveredVideos] = useState<Resource[]>(() =>
-    FALLBACK_STUDY_VIDEOS.map(discoveredToResource)
-  );
+  const [discoveredVideos, setDiscoveredVideos] = useState<Resource[]>([]);
   const [myContributions, setMyContributions] = useState<Resource[]>([]);
   const [institutions, setInstitutions] = useState<Institution[]>([]);
   const [loading, setLoading] = useState(true);
@@ -141,7 +104,10 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
       const res = await fetch(`/api/video-hub/discover?q=${encodeURIComponent(q)}`, {
         cache: 'no-store',
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        setDiscoveredVideos([]);
+        return;
+      }
       const data = await res.json();
       const rows: DiscoveredVideoItem[] = Array.isArray(data) ? data : data?.items ?? [];
       const mapped = rows
@@ -152,11 +118,9 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
             id: r.id || `disc-${idx}-${r.url}`,
           })
         );
-      if (mapped.length > 0) {
-        setDiscoveredVideos(mapped);
-      }
+      setDiscoveredVideos(mapped);
     } catch {
-      // Keep existing discovered/fallback list so the hub stays populated
+      setDiscoveredVideos([]);
     } finally {
       setDiscovering(false);
     }
@@ -229,7 +193,7 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
     [videos]
   );
 
-  // Merge database videos first, then auto-discovered/fallback study links (deduped by URL)
+  // Merge database videos first, then live discovered results (deduped by URL)
   const combinedFeedVideos = useMemo(() => {
     const seenUrls = new Set<string>();
     const merged: Resource[] = [];
@@ -615,15 +579,38 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
         ) : filteredVideos.length === 0 ? (
           <div className="px-6 py-12 text-center">
             <PlaySquare className="h-8 w-8 text-slate-300 mx-auto mb-3" aria-hidden="true" />
-            <p className="text-sm font-medium text-slate-900">No matching study items</p>
+            <p className="text-sm font-medium text-slate-900">
+              {combinedFeedVideos.length === 0
+                ? 'No videos found yet'
+                : 'No matching study items'}
+            </p>
+            <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
+              {combinedFeedVideos.length === 0
+                ? 'Try searching for a topic above or add a real study video link.'
+                : 'Try clearing your search or topic filter.'}
+            </p>
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
-              <button
-                type="button"
-                onClick={resetFilters}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-              >
-                Reset Feed
-              </button>
+              {canContribute && (
+                <button
+                  type="button"
+                  onClick={() => setUploadOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49]"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>
+                    {isImmediatePublisher ? 'Add Video Link' : 'Add Video Link (+2 Days)'}
+                  </span>
+                </button>
+              )}
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Reset Feed
+                </button>
+              )}
             </div>
           </div>
         ) : (
