@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.myscholar.app",
+      "sha256_cert_fingerprints": [
+        "14:65:1F:90:5E:D2:84:72:85:A2:F1:67:94:B5:18:96:52:1D:64:91:FA:B8:16:35:89:D6:72:81:42:61:94:70"
+      ]
+    }
+  }
+]
