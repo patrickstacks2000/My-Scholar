@@ -5,8 +5,8 @@ import type {
   ShortCourseDifficulty,
   ShortCourseModule,
   ShortCourseSlide,
-} from './shortCourses';
-import { FINAL_EXAM_MAX_ATTEMPTS, FINAL_EXAM_PASS_MARK_PERCENT } from './shortCourses';
+} from './shortCourses.ts';
+import { FINAL_EXAM_MAX_ATTEMPTS, FINAL_EXAM_PASS_MARK_PERCENT } from './shortCourses.ts';
 
 export interface QuestionSeed {
   prompt: string;

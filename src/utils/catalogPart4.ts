@@ -1,5 +1,5 @@
-import { buildCatalogCourse } from './catalogBuilder';
-import type { ShortCourse } from './shortCourses';
+import { buildCatalogCourse } from './catalogBuilder.ts';
+import type { ShortCourse } from './shortCourses.ts';
 
 export const CATALOG_PART_4: ShortCourse[] = [
   // MCOO16: SYS-601

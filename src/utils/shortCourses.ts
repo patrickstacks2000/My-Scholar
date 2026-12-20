@@ -1,5 +1,5 @@
-import type { Profile } from './academic';
-import { isApprovedLecturer } from './academic';
+import type { Profile } from './academic.ts';
+import { isApprovedLecturer } from './academic.ts';
 
 export type ShortCourseInstructorType = 'kuzipa' | 'lecturer';
 export type ShortCourseDifficulty = 'foundation' | 'intermediate' | 'advanced';

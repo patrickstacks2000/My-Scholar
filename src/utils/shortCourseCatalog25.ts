@@ -1,17 +1,17 @@
-import { CATALOG_PART_1 } from './catalogPart1';
-import { CATALOG_PART_2 } from './catalogPart2';
-import { CATALOG_PART_3 } from './catalogPart3';
-import { CATALOG_PART_4 } from './catalogPart4';
-import { CATALOG_PART_5 } from './catalogPart5';
+import { CATALOG_PART_1 } from './catalogPart1.ts';
+import { CATALOG_PART_2 } from './catalogPart2.ts';
+import { CATALOG_PART_3 } from './catalogPart3.ts';
+import { CATALOG_PART_4 } from './catalogPart4.ts';
+import { CATALOG_PART_5 } from './catalogPart5.ts';
 import type {
   CatalogAssessment,
   CatalogAssessmentQuestion,
   ShortCourse,
-} from './shortCourses';
+} from './shortCourses.ts';
 import {
   FINAL_EXAM_MAX_ATTEMPTS,
   FINAL_EXAM_PASS_MARK_PERCENT,
-} from './shortCourses';
+} from './shortCourses.ts';
 
 export const CATALOG_25_SHORT_COURSES: ShortCourse[] = [
   ...CATALOG_PART_1,
