@@ -1,4 +1,5 @@
-import { supabase } from '../lib/supabase';
+import { getSupabaseAccessToken } from '../lib/supabase';
+import { resilientFetch, toFriendlyFetchError } from './resilientFetch';
 
 export class CourseApiError extends Error {
   status: number;
@@ -15,21 +16,81 @@ export async function courseApi<T>(
   path: string,
   init: RequestInit = {}
 ): Promise<T> {
-  const { data: { session } } = await supabase.auth.getSession();
-  if (!session?.access_token) throw new CourseApiError('Sign in to use short courses.', 401);
-  const response = await fetch(path, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${session.access_token}`,
-      ...(init.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-      ...init.headers,
-    },
-  });
+  const token = await getSupabaseAccessToken();
+  if (!token) throw new CourseApiError('Sign in to use short courses.', 401);
+  let response: Response;
+  try {
+    response = await resilientFetch(
+      path,
+      {
+        ...init,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(init.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+          ...init.headers,
+        },
+      },
+      { timeoutMs: 25_000 }
+    );
+  } catch (err) {
+    throw toFriendlyFetchError(err, 'Short course request timed out. Please try again.');
+  }
   const payload = await response.json().catch(() => ({})) as T & { error?: string; code?: string };
   if (!response.ok) {
     throw new CourseApiError(payload.error || 'Short course request failed.', response.status, payload.code);
   }
   return payload;
+}
+
+export async function downloadProtectedWorkbookPdf(
+  courseId: string,
+  unitIndex?: number,
+  overrideToken?: string
+): Promise<void> {
+  let token = overrideToken?.trim() || '';
+  if (!token) {
+    token = (await getSupabaseAccessToken()) ?? '';
+  }
+  if (!token) {
+    throw new CourseApiError('Sign in and enroll in this course to download the full workbook.', 401, 'AUTH_REQUIRED');
+  }
+  const qs = typeof unitIndex === 'number' && Number.isInteger(unitIndex) && unitIndex >= 0
+    ? `?unitIndex=${unitIndex}`
+    : '';
+  const response = await resilientFetch(
+    `/api/short-courses/${encodeURIComponent(courseId)}/workbook${qs}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    },
+    { timeoutMs: 30_000 }
+  );
+  if (!response.ok) {
+    const errPayload = (await response.json().catch(() => ({}))) as { error?: string; code?: string };
+    throw new CourseApiError(
+      errPayload.error || 'Enroll in this course to download the full workbook.',
+      response.status,
+      errPayload.code
+    );
+  }
+  const contentType = response.headers.get('content-type') || '';
+  if (!contentType.includes('application/pdf')) {
+    throw new CourseApiError('Unable to download a valid PDF workbook right now.', 500);
+  }
+  const blob = await response.blob();
+  const disposition = response.headers.get('content-disposition') || '';
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  const filename = match?.[1] || `short-course-workbook${typeof unitIndex === 'number' ? `-unit-${unitIndex + 1}` : ''}.pdf`;
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export interface CatalogAssessmentSummary {

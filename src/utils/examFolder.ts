@@ -34,7 +34,7 @@ export interface PracticeExamQuestion {
   rubric_or_answer: string;
 }
 
-export const EXAM_DURATION_PRESETS = [30, 45, 60, 90, 120] as const;
+export const EXAM_DURATION_PRESETS = [30, 45, 60, 90, 120, 180] as const;
 export type ExamDurationPreset = (typeof EXAM_DURATION_PRESETS)[number];
 
 export const EXAM_DIFFICULTIES = ['easy', 'medium', 'hard'] as const;
@@ -79,12 +79,15 @@ export interface PracticeExamMetrics {
 }
 
 export interface ExamBlueprint {
-  durationMins: ExamDurationPreset;
+  durationMins: number;
   difficulty: ExamDifficulty;
   mcqCount: number;
   shortAnswerCount: number;
   mcqMarksEach: number;
   shortAnswerMarksEach: number;
+  shortAnswerMarksDistribution: number[];
+  mcqTotalMarks: number;
+  shortAnswerTotalMarks: number;
   totalMarks: number;
   recommendedQuestionCount: number;
   difficultyLabel: string;
@@ -149,21 +152,29 @@ export function normalizeExamDifficulty(raw: unknown): ExamDifficulty {
   return 'medium';
 }
 
-export function normalizeDurationPreset(raw: unknown): ExamDurationPreset {
+export function normalizeDurationPreset(raw: unknown): number {
   const num = Number(raw);
   if (!Number.isFinite(num) || num <= 0) return 30;
-  let closest: ExamDurationPreset = EXAM_DURATION_PRESETS[0];
-  let bestDiff = Math.abs(num - closest);
-  for (const preset of EXAM_DURATION_PRESETS) {
-    const diff = Math.abs(num - preset);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      closest = preset;
-    }
-  }
-  return closest;
+  return Math.max(15, Math.min(240, Math.round(num)));
 }
 
+function distributeMarksClamped(totalMarks: number, count: number): number[] {
+  const safeCount = Math.max(1, count);
+  const minTotal = safeCount * 10;
+  const maxTotal = safeCount * 15;
+  const clampedTotal = Math.max(minTotal, Math.min(maxTotal, Math.round(totalMarks)));
+  const base = Math.floor(clampedTotal / safeCount);
+  const remainder = clampedTotal - base * safeCount;
+  return Array.from({ length: safeCount }, (_, idx) =>
+    Math.max(10, Math.min(15, base + (idx < remainder ? 1 : 0)))
+  );
+}
+
+/**
+ * Universal Duration-Scaling Engine for heavy university-style Practice Exams.
+ * Computes Section A (MCQ, 1 mark each) and Section B (bulky multi-part essay / case-study,
+ * strictly 10–15 marks each) for ANY positive duration (preset or custom).
+ */
 export function getExamBlueprint(
   rawDurationMins?: unknown,
   rawDifficulty?: unknown
@@ -171,40 +182,55 @@ export function getExamBlueprint(
   const durationMins = normalizeDurationPreset(rawDurationMins);
   const difficulty = normalizeExamDifficulty(rawDifficulty);
 
-  const countsByDuration: Record<
-    ExamDurationPreset,
-    { mcqCount: number; shortAnswerCount: number }
-  > = {
-    30: { mcqCount: 8, shortAnswerCount: 3 },
-    45: { mcqCount: 10, shortAnswerCount: 4 },
-    60: { mcqCount: 12, shortAnswerCount: 5 },
-    90: { mcqCount: 15, shortAnswerCount: 7 },
-    120: { mcqCount: 20, shortAnswerCount: 10 },
-  };
+  let mcqCount: number;
+  let shortAnswerMarksDistribution: number[];
 
-  const { mcqCount, shortAnswerCount } = countsByDuration[durationMins];
-  const mcqMarksEach = difficulty === 'hard' ? 2 : 1;
-  const shortAnswerMarksEach =
-    difficulty === 'easy'
-      ? 4
-      : difficulty === 'hard'
-        ? durationMins >= 60
-          ? 8
-          : 6
-        : durationMins >= 60
-          ? 6
-          : 5;
+  if (durationMins === 30) {
+    mcqCount = 10;
+    shortAnswerMarksDistribution = [14, 13, 13]; // 40 essay + 10 MCQ = 50 marks
+  } else if (durationMins === 45) {
+    mcqCount = 15;
+    shortAnswerMarksDistribution = [15, 15, 15, 15]; // 60 essay + 15 MCQ = 75 marks
+  } else if (durationMins === 60) {
+    mcqCount = 18;
+    shortAnswerMarksDistribution = [15, 15, 14, 14, 14]; // 72 essay + 18 MCQ = 90 marks
+  } else if (durationMins === 90) {
+    mcqCount = 22;
+    shortAnswerMarksDistribution = [15, 15, 15, 15, 14, 14]; // 88 essay + 22 MCQ = 110 marks
+  } else if (durationMins === 120) {
+    mcqCount = 28;
+    shortAnswerMarksDistribution = [15, 15, 15, 15, 15, 15, 14, 14]; // 118 essay + 28 MCQ = 146 marks
+  } else if (durationMins === 180) {
+    mcqCount = 40;
+    shortAnswerMarksDistribution = [15, 15, 15, 15, 15, 15, 15, 15, 15, 15]; // 150 essay + 40 MCQ = 190 marks
+  } else {
+    // Proportional universal scaling for any custom duration (roughly 25–30% MCQ, 70–75% bulky Section B)
+    const targetTotal = Math.max(32, Math.round(durationMins * 1.25));
+    mcqCount = Math.max(6, Math.round(targetTotal * 0.25));
+    const targetEssayTotal = Math.max(20, targetTotal - mcqCount);
+    const essayCount = Math.max(2, Math.round(targetEssayTotal / 13.5));
+    shortAnswerMarksDistribution = distributeMarksClamped(targetEssayTotal, essayCount);
+  }
 
-  const totalMarks = mcqCount * mcqMarksEach + shortAnswerCount * shortAnswerMarksEach;
+  const shortAnswerCount = shortAnswerMarksDistribution.length;
+  const mcqMarksEach = 1;
+  const mcqTotalMarks = mcqCount * mcqMarksEach;
+  const shortAnswerTotalMarks = shortAnswerMarksDistribution.reduce((sum, m) => sum + m, 0);
+  const shortAnswerMarksEach = Math.max(
+    10,
+    Math.min(15, Math.round(shortAnswerTotalMarks / Math.max(1, shortAnswerCount)))
+  );
+  const totalMarks = mcqTotalMarks + shortAnswerTotalMarks;
+
   const difficultyLabel =
     difficulty === 'easy' ? 'Easy' : difficulty === 'hard' ? 'Hard' : 'Medium';
 
   const rigorDirective =
     difficulty === 'easy'
-      ? 'Focus on foundational concepts, clear definitions, direct single-step calculations, and core concept checks.'
+      ? 'Use structured multi-part university scenarios testing clear definitions, core mechanisms, direct applications, and basic calculations summing to 10–15 marks per Section B question.'
       : difficulty === 'hard'
-        ? 'Require multi-step synthesis, edge-case evaluation, numerical/quantitative proofs, close distractors, and rigorous critical analysis.'
-        : 'Balance conceptual recall with applied problem-solving, structured multi-part short-answer prompts, and plausible MCQ distractors.';
+        ? 'Require multi-step synthesis, quantitative/policy trade-offs, close MCQ distractors, edge-case evaluation, datasets, and critical analysis across 10–15 mark multi-part Section B case studies.'
+        : 'Balance conceptual precision with applied scenarios, datasets or policy briefs, and explicit (a), (b), (c) sub-parts summing to 10–15 marks per Section B question.';
 
   return {
     durationMins,
@@ -213,11 +239,65 @@ export function getExamBlueprint(
     shortAnswerCount,
     mcqMarksEach,
     shortAnswerMarksEach,
+    shortAnswerMarksDistribution,
+    mcqTotalMarks,
+    shortAnswerTotalMarks,
     totalMarks,
     recommendedQuestionCount: mcqCount + shortAnswerCount,
     difficultyLabel,
     rigorDirective,
   };
+}
+
+export function getEssayWordTarget(maxMarks: number): {
+  min: number;
+  max: number;
+  label: string;
+} {
+  const safeMarks = Math.max(1, Math.round(Number(maxMarks) || 10));
+  if (safeMarks >= 15) return { min: 250, max: 400, label: '~250–400+ words' };
+  if (safeMarks >= 12) return { min: 200, max: 320, label: '~200–320 words' };
+  if (safeMarks >= 10) return { min: 150, max: 250, label: '~150–250 words' };
+  const min = Math.max(40, safeMarks * 15);
+  const max = Math.max(80, safeMarks * 25);
+  return { min, max, label: `~${min}–${max} words` };
+}
+
+export function countEssayWords(text: string | null | undefined): number {
+  if (!text) return 0;
+  const trimmed = String(text).trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).filter(Boolean).length;
+}
+
+export function hasMultiPartSubQuestions(prompt: string | null | undefined): boolean {
+  if (!prompt) return false;
+  return /\(a\)/i.test(prompt) && /\(b\)/i.test(prompt);
+}
+
+export function validateExamMatchesBlueprint(
+  questions: PracticeExamQuestion[],
+  blueprint: ExamBlueprint
+): { valid: boolean; issues: string[] } {
+  const issues: string[] = [];
+  const mcqs = questions.filter((q) => q.type === 'mcq');
+  const essays = questions.filter((q) => q.type === 'short_answer');
+
+  if (mcqs.length < blueprint.mcqCount) {
+    issues.push(`Expected ${blueprint.mcqCount} MCQs, got ${mcqs.length}.`);
+  }
+  if (essays.length < blueprint.shortAnswerCount) {
+    issues.push(`Expected ${blueprint.shortAnswerCount} Section B questions, got ${essays.length}.`);
+  }
+  essays.forEach((q, idx) => {
+    if (q.max_marks < 10 || q.max_marks > 15) {
+      issues.push(`Section B Q${idx + 1} has ${q.max_marks} marks (must be 10–15 marks).`);
+    }
+    if (!hasMultiPartSubQuestions(q.prompt)) {
+      issues.push(`Section B Q${idx + 1} is missing explicit (a)/(b) sub-parts.`);
+    }
+  });
+  return { valid: issues.length === 0, issues };
 }
 
 const UNVERIFIED_INSTITUTION_PATTERN =
@@ -385,7 +465,7 @@ export function computeRecommendedExamDurationMins(questions: PracticeExamQuesti
   const shortCount = questions.length - mcqCount;
   const rawEstimate = mcqCount * 2 + shortCount * 8;
   const rounded = Math.ceil(rawEstimate / 5) * 5;
-  return Math.min(180, Math.max(10, rounded));
+  return Math.min(240, Math.max(10, rounded));
 }
 
 export function normalizeExamDurationMins(
@@ -397,8 +477,14 @@ export function normalizeExamDurationMins(
     return recommended;
   }
   const rounded = Math.round(rawDurationMins);
+  // Allow full heavy university-style exams (where Section B essays carry 10–15 marks each)
+  // to preserve their target duration cleanly (e.g. 30m for 10 MCQ + 3 bulky essays, 180m for 40 + 10)
+  const hasBulkyEssays = questions.some((q) => q.type === 'short_answer' && (q.max_marks ?? 0) >= 10);
+  if (hasBulkyEssays && rounded >= 15 && rounded <= 240) {
+    return rounded;
+  }
   const minBound = Math.max(5, Math.floor(recommended * 0.5));
-  const maxBound = Math.min(180, Math.ceil(recommended * 2));
+  const maxBound = Math.min(240, Math.ceil(recommended * 2));
   if (rounded < minBound || rounded > maxBound) {
     return recommended;
   }

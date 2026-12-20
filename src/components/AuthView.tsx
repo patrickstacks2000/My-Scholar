@@ -32,6 +32,7 @@ import {
   type UserRole,
 } from '../utils/academic';
 import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
+import { sanitizeHttpErrorMessage } from '../utils/resilientFetch';
 import { BrandLogo } from './BrandLogo';
 import { CourseProfileSelector } from './CourseProfileSelector';
 import { LegalFooterBar } from './LegalFooterBar';
@@ -366,7 +367,10 @@ export function AuthView({
         }
       } catch (err) {
         setErrorMessage(
-          err instanceof Error ? err.message : 'Account creation failed. Please try again.'
+          sanitizeHttpErrorMessage(
+            err instanceof Error ? err.message : 'Account creation failed. Please try again.',
+            'Account creation failed. Please try again.'
+          )
         );
       } finally {
         setSubmitting(false);
@@ -396,7 +400,10 @@ export function AuthView({
       onAuthenticated(result.profile);
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : 'Authentication failed. Please try again.'
+        sanitizeHttpErrorMessage(
+          err instanceof Error ? err.message : 'Authentication failed. Please try again.',
+          'Authentication failed. Please try again.'
+        )
       );
     } finally {
       setSubmitting(false);

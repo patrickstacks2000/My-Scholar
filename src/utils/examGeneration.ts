@@ -2,8 +2,10 @@ import {
   computePracticeExamMetrics,
   computeQuizletMetrics,
   getExamBlueprint,
+  hasMultiPartSubQuestions,
   normalizeCourseCodeForGenericSet,
   stripUnverifiedInstitutionMentions,
+  validateExamMatchesBlueprint,
   type ExamBlueprint,
   type ExamDifficulty,
   type PracticeExamQuestion,
@@ -805,81 +807,165 @@ const FALLBACK_MCQ_DIMENSIONS: Array<{
   },
 ];
 
+function splitThreeParts(totalMarks: number): [number, number, number] {
+  const safe = Math.max(10, Math.min(15, Math.round(totalMarks)));
+  if (safe === 15) return [4, 6, 5];
+  if (safe === 14) return [4, 5, 5];
+  if (safe === 13) return [4, 5, 4];
+  if (safe === 12) return [3, 5, 4];
+  if (safe === 11) return [3, 4, 4];
+  return [3, 4, 3]; // 10 marks
+}
+
 const FALLBACK_SHORT_ANSWER_DIMENSIONS: Array<{
-  easyPrompt: (t: string, c: string) => string;
-  mediumPrompt: (t: string, c: string) => string;
-  hardPrompt: (t: string, c: string) => string;
+  easyPrompt: (t: string, c: string, m: number) => string;
+  mediumPrompt: (t: string, c: string, m: number) => string;
+  hardPrompt: (t: string, c: string, m: number) => string;
   rubric: (marks: number, difficulty: ExamDifficulty, t: string) => string;
 }> = [
   {
-    easyPrompt: (t, c) => `Define "${t}" in ${c} and clearly state two foundational assumptions or conditions required for it to hold.`,
-    mediumPrompt: (t, c) => `Explain the core theoretical framework of "${t}" in ${c}, detailing three prerequisite assumptions and how violating one changes the outcome.`,
-    hardPrompt: (t, c) => `Critically derive and evaluate the core governing framework of "${t}" in ${c}. Specify all necessary boundary conditions and analyze what fails when a primary assumption breaks down.`,
-    rubric: (m, d, t) =>
-      `Total ${m} marks (${d} level): Award ${Math.max(1, Math.floor(m * 0.35))} marks for an accurate core definition of ${t}, ${Math.max(1, Math.floor(m * 0.35))} marks for explicit assumptions/conditions, and the remaining marks for analytical impact of assumption failure.`,
+    easyPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Case Scenario — Foundations of ${t} (${c}): A regional enterprise in Lusaka is training junior analysts to apply "${t}" during quarterly reporting reviews.\n(a) Define "${t}" clearly and identify two foundational assumptions required for valid application. [${p1} marks]\n(b) Explain step by step how an analyst should apply "${t}" to a routine Zambian operational dataset, noting the key inputs and outputs. [${p2} marks]\n(c) Discuss one limitation analysts face when baseline assumptions break down and suggest a practical mitigation step. [${p3} marks]`;
+    },
+    mediumPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Applied Case Study — Theoretical Framework of ${t} (${c}): A Zambian advisory team is evaluating two competing quarterly forecasts built on "${t}" amid volatile fuel prices and supply delays.\n(a) Outline the core theoretical mechanism of "${t}" and state three prerequisite conditions required for reliable conclusions. [${p1} marks]\n(b) Analyze how violating one major prerequisite distorts the team's findings and quantify or trace the direction of bias. [${p2} marks]\n(c) Recommend a concrete verification workflow the team should adopt before presenting results to executive stakeholders. [${p3} marks]`;
+    },
+    hardPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Critical Evaluation — Boundary Conditions of ${t} (${c}): Following a sharp external price and logistics shock across the Copperbelt and Lusaka corridors, a standard "${t}" model returned anomalous policy recommendations.\n(a) Derive or formally articulate the governing principles of "${t}" and specify all essential boundary conditions. [${p1} marks]\n(b) Critically evaluate how regime shifts invalidate primary assumptions and produce systematic specification or forecast error. [${p2} marks]\n(c) Propose a robust reformulated analytical protocol that restores decision reliability under severe uncertainty. [${p3} marks]`;
+    },
+    rubric: (m, d, t) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Total ${m} marks (${d} level): Part (a) [${p1}m]: Accurate definition and explicit assumptions of ${t}. Part (b) [${p2}m]: Structured step-by-step trace/impact analysis grounded in the scenario. Part (c) [${p3}m]: Justified mitigation/verification protocol addressing failure modes.`;
+    },
   },
   {
-    easyPrompt: (t) => `Describe a straightforward practical example of ${t}, outlining the inputs, steps, and expected outcome.`,
-    mediumPrompt: (t) => `Set up a structured workflow for solving a practical problem involving ${t}. Identify the key variables, analytical steps, and validation checks.`,
-    hardPrompt: (t) => `Design an end-to-end quantitative or structured case scenario for ${t} with competing constraints. Formulate the step-by-step resolution methodology and justify trade-offs made at each stage.`,
-    rubric: (m, d) =>
-      `Total ${m} marks (${d} level): Award marks proportionally for (1) problem formulation & variable setup, (2) rigorous step-by-step execution, and (3) verification/trade-off justification.`,
+    easyPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Practical Workflow — Applying ${t} (${c}): A mid-sized agribusiness serving Southern African markets wants to standardize its workflow for "${t}".\n(a) Identify the primary input variables and baseline data sources required to begin the process. [${p1} marks]\n(b) Describe a structured, sequential method for executing "${t}" from problem setup to final interpretation. [${p2} marks]\n(c) State two quality-control checks the manager must verify before signing off on the final output. [${p3} marks]`;
+    },
+    mediumPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Structured Problem — End-to-End Resolution in ${t} (${c}): A municipal service utility in Zambia faces rising demand, constrained budget allocation, and incomplete historical records while applying "${t}".\n(a) Formulate the decision problem formally by specifying objectives, measurable indicators, and binding constraints. [${p1} marks]\n(b) Execute a step-by-step analytical workflow demonstrating how conflicting constraints should be balanced and tested. [${p2} marks]\n(c) Design a post-implementation audit check to detect drift, missing data bias, or miscalibrated assumptions. [${p3} marks]`;
+    },
+    hardPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Multi-Constraint Case — High-Stakes Application of ${t} (${c}): A cross-border logistics consortium operating along the Lusaka–Dar es Salaam corridor must deploy "${t}" under capital rationing and seasonal volatility.\n(a) Construct a complete analytical specification detailing state variables, structural constraints, and identification criteria. [${p1} marks]\n(b) Execute a rigorous comparative trade-off analysis showing how binding constraints alter optimal decisions across scenarios. [${p2} marks]\n(c) Defend your final recommendation with explicit stress tests, sensitivity thresholds, and governance controls. [${p3} marks]`;
+    },
+    rubric: (m, d) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Total ${m} marks (${d} level): Part (a) [${p1}m]: Clear formulation, variables, and constraints. Part (b) [${p2}m]: Rigorous step-by-step execution and trade-off reasoning. Part (c) [${p3}m]: Concrete validation checks and governance controls.`;
+    },
   },
   {
-    easyPrompt: (t) => `Compare two basic approaches or concepts studied under ${t}, listing one advantage and one limitation of each.`,
-    mediumPrompt: (t) => `Compare and contrast two analytical methods used in ${t}. Specify under which data or constraint conditions each method should be preferred.`,
-    hardPrompt: (t) => `Evaluate two competing theoretical or empirical approaches within ${t} under scarce data and high noise. Compare bias, robustness, computational/practical cost, and failure modes.`,
-    rubric: (m, d) =>
-      `Total ${m} marks (${d} level): Award credit for balanced technical criteria (accuracy, assumptions, edge-case behavior, and justified method selection).`,
+    easyPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Comparative Brief — Two Approaches to ${t} (${c}): A district planning office must choose between two standard approaches used within "${t}".\n(a) Describe Approach 1 and Approach 2 clearly, highlighting the core mechanism of each. [${p1} marks]\n(b) Compare their strengths and operational limitations with respect to cost, accuracy, and data requirements. [${p2} marks]\n(c) Recommend which approach fits a resource-constrained Zambian organization better and justify your choice. [${p3} marks]`;
+    },
+    mediumPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Method Comparison — ${t} Under Data Constraints (${c}): An analyst team preparing a policy memo compares a simplified baseline method against an advanced method for "${t}".\n(a) Contrast the underlying assumptions and diagnostic requirements of both methods. [${p1} marks]\n(b) Evaluate how each method performs when sample records are noisy, uneven, or partially missing. [${p2} marks]\n(c) Propose clear selection rules explaining when management should switch from the baseline to the advanced method. [${p3} marks]`;
+    },
+    hardPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Advanced Methodological Critique — Competing Frameworks in ${t} (${c}): Researchers across Southern Africa debate whether parametric/structured models or flexible/adaptive methods yield superior inference for "${t}".\n(a) Compare bias-variance, robustness, and interpretability trade-offs across the two frameworks formally. [${p1} marks]\n(b) Analyze concrete failure modes of each approach under structural breaks, extreme outliers, and small sample sizes. [${p2} marks]\n(c) Design a hybrid validation benchmark that objectively selects or combines methods before policy deployment. [${p3} marks]`;
+    },
+    rubric: (m, d) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Total ${m} marks (${d} level): Part (a) [${p1}m]: Accurate conceptual distinction of both approaches. Part (b) [${p2}m]: Balanced technical evaluation across accuracy, noise, and failure modes. Part (c) [${p3}m]: Defensible selection criteria tailored to the scenario.`;
+    },
   },
   {
-    easyPrompt: (t) => `Identify two common mistakes students make when applying ${t} and explain how to avoid them.`,
-    mediumPrompt: (t) => `A colleague obtained an anomalous result when applying ${t}. Outline a systematic 4-step diagnostic audit to locate and correct the error.`,
-    hardPrompt: (t) => `Critique an observed breakdown where a standard ${t} model produced misleading results despite clean arithmetic. Distinguish specification error, boundary violation, and confounding, and propose corrective fixes.`,
-    rubric: (m, d) =>
-      `Total ${m} marks (${d} level): Award marks for structured error taxonomy, isolation tests, and actionable corrective methodology.`,
+    easyPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Diagnostic Audit — Troubleshooting ${t} (${c}): A trainee submitted a report applying "${t}" whose conclusions contradicted observed field records.\n(a) Identify two common mistakes trainees commit when preparing inputs or assumptions for "${t}". [${p1} marks]\n(b) Walk through a clear step-by-step check to locate whether the error came from inputs, calculations, or interpretation. [${p2} marks]\n(c) Explain how correcting these errors improves the credibility and decision value of the final report. [${p3} marks]`;
+    },
+    mediumPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Error Investigation — Anomalous Results in ${t} (${c}): A commercial team in Ndola discovered that its "${t}" projections consistently diverged from actual monthly performance despite error-free arithmetic.\n(a) Distinguish between input measurement error, omitted-variable confounding, and specification error in this context. [${p1} marks]\n(b) Outline a systematic 4-step diagnostic audit to isolate the dominant source of divergence. [${p2} marks]\n(c) Specify two corrective adjustments and explain how you would test whether the revised output is reliable. [${p3} marks]`;
+    },
+    hardPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Forensic Review — Structural Breakdown in ${t} (${c}): Despite passing basic internal sign-offs, a high-stakes "${t}" analysis triggered costly misallocation across regional branches.\n(a) Formulate a rigorous taxonomy of latent failure mechanisms (boundary violations, endogeneity, aggregation bias, or lag mismatch). [${p1} marks]\n(b) Design three falsifiable diagnostic tests capable of separating these competing explanations empirically. [${p2} marks]\n(c) Draft an institutional governance reform ensuring independent replication and pre-specified sensitivity reporting. [${p3} marks]`;
+    },
+    rubric: (m, d) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Total ${m} marks (${d} level): Part (a) [${p1}m]: Accurate error taxonomy tied to the scenario. Part (b) [${p2}m]: Systematic diagnostic or falsifiable isolation tests. Part (c) [${p3}m]: Actionable corrective controls and validation standard.`;
+    },
   },
   {
-    easyPrompt: (t, c) => `Summarize why ${t} is important in ${c} and give two brief examples of where it applies.`,
-    mediumPrompt: (t, c) => `Analyze how a change in a key policy or operational constraint alters equilibrium decisions under ${t} in ${c}.`,
-    hardPrompt: (t, c) => `Analyze the short-run versus long-run sensitivity of ${t} in ${c} following an unexpected external shock. Discuss lag effects, constraint adjustments, and stabilization mechanisms.`,
-    rubric: (m, d) =>
-      `Total ${m} marks (${d} level): Award marks for clear causal chain, distinction across horizons or constraints, and rigorous justification.`,
+    easyPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Policy & Impact Brief — Role of ${t} in ${c}: Local decision-makers frequently rely on "${t}" when setting operational budgets and service targets.\n(a) Summarize why "${t}" is foundational to sound decision-making in ${c}. [${p1} marks]\n(b) Explain two practical Zambian or regional contexts where applying "${t}" changes real outcomes. [${p2} marks]\n(c) Discuss one trade-off or stakeholder risk that leaders must weigh before implementing recommendations. [${p3} marks]`;
+    },
+    mediumPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Shock Analysis — Policy Sensitivity Under ${t} (${c}): Suppose an unexpected shift in borrowing costs, import prices, or regulatory compliance standards hits institutions relying on "${t}".\n(a) Trace the immediate short-run transmission channels linking the external shock to core indicators in ${c}. [${p1} marks]\n(b) Contrast short-run rigidities with medium-run adjustment mechanisms and explain how equilibrium shifts. [${p2} marks]\n(c) Evaluate two targeted policy responses highlighting distributional impacts and fiscal or operational constraints. [${p3} marks]`;
+    },
+    hardPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Dynamic Policy Assessment — Stabilization & ${t} (${c}): Following twin domestic and external shocks in a developing regional economy, policymakers must balance short-term stabilization against long-term structural resilience using "${t}".\n(a) Analyze dynamic adjustment paths, feedback lags, and expectation effects triggered by the dual shock. [${p1} marks]\n(b) Evaluate competing policy packages across efficiency, equity, sustainability, and implementation feasibility. [${p2} marks]\n(c) Synthesize a sequenced policy roadmap with measurable monitoring triggers and contingency exits. [${p3} marks]`;
+    },
+    rubric: (m, d) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Total ${m} marks (${d} level): Part (a) [${p1}m]: Clear causal/transmission mechanism. Part (b) [${p2}m]: Horizon or multi-criteria comparative analysis. Part (c) [${p3}m]: Sequenced, realistic policy recommendation with safeguards.`;
+    },
   },
   {
-    easyPrompt: (t) => `List the essential components of an evaluation rubric for assessing performance in ${t}.`,
-    mediumPrompt: (t) => `Design a verification checklist for validating empirical or numerical conclusions produced in ${t}. Explain what each check catches.`,
-    hardPrompt: (t) => `Formulate three falsifiable stress tests (including one boundary-limit check and one sensitivity check) to validate a high-stakes conclusion in ${t}.`,
-    rubric: (m, d) =>
-      `Total ${m} marks (${d} level): Award marks per distinct stress test/check and clear explanation of the failure mode it detects.`,
+    easyPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Resource Allocation — Inputs & Outputs in ${t} (${c}): A growing cooperative must decide how to allocate limited staff time and working capital using "${t}".\n(a) Define the key input-output relationships and measurable performance metrics involved. [${p1} marks]\n(b) Explain how rising costs or bottlenecks affect marginal gains as activity expands. [${p2} marks]\n(c) Recommend two practical steps the cooperative can take to improve efficiency without sacrificing quality. [${p3} marks]`;
+    },
+    mediumPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Optimization & Constraints — Applied ${t} (${c}): A healthcare or retail distribution network across Zambian provinces faces tight vehicle capacity, fluctuating demand, and working-capital limits.\n(a) Identify which constraints are binding versus slack and explain the operational implications of each. [${p1} marks]\n(b) Apply marginal reasoning under "${t}" to show how resources should be reallocated to raise net benefit. [${p2} marks]\n(c) Evaluate how sensitivity in one unit cost or demand parameter could reverse the optimal allocation. [${p3} marks]`;
+    },
+    hardPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Strategic Optimization — Multi-Period Allocation in ${t} (${c}): A national infrastructure or enterprise program must allocate multi-year capital using "${t}" under binding debt/budget ceilings and uncertain returns.\n(a) Formulate the marginal optimality conditions and explain the economic/analytical interpretation of shadow values on binding constraints. [${p1} marks]\n(b) Analyze how intertemporal trade-offs and compounding uncertainty reshape project ranking and timing. [${p2} marks]\n(c) Propose a disciplined capital-gating and risk-hedging strategy that protects long-run solvency. [${p3} marks]`;
+    },
+    rubric: (m, d) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Total ${m} marks (${d} level): Part (a) [${p1}m]: Accurate specification of binding/slack constraints and metrics. Part (b) [${p2}m]: Rigorous marginal trade-off or shadow-value analysis. Part (c) [${p3}m]: Sensitivity-aware strategic recommendation.`;
+    },
   },
   {
-    easyPrompt: (t) => `Explain the relationship between inputs and measurable outputs in a standard ${t} process.`,
-    mediumPrompt: (t) => `Evaluate how diminishing returns or rising marginal costs affect optimal resource allocation in ${t}.`,
-    hardPrompt: (t) => `Optimize a multi-constraint resource problem within ${t} conceptually. Explain how binding versus slack constraints alter marginal shadow values and allocation.`,
-    rubric: (m, d) =>
-      `Total ${m} marks (${d} level): Award marks for identifying binding constraints, marginal trade-off reasoning, and optimal allocation rules.`,
+    easyPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Ethics, Data Quality & Governance in ${t} (${c}): An analyst team compiles survey and transaction records to produce a stakeholder briefing based on "${t}".\n(a) State two data-quality or ethical safeguards required before publishing findings. [${p1} marks]\n(b) Explain how incomplete or biased records distort practical conclusions under "${t}". [${p2} marks]\n(c) Propose a simple documentation standard that lets an independent reviewer audit the briefing. [${p3} marks]`;
+    },
+    mediumPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Governance Case — Biased Records & ${t} (${c}): A regional fintech or public agency notices that certain rural customer segments are underrepresented in its "${t}" dataset.\n(a) Diagnose how underrepresentation, measurement noise, and selective exclusions introduce systematic bias. [${p1} marks]\n(b) Assess the equity, regulatory, and operational risks of deploying decisions built on unadjusted outputs. [${p2} marks]\n(c) Design a practical remediation plan covering data collection, bias testing, and transparent disclosure. [${p3} marks]`;
+    },
+    hardPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Accountability & Robustness — High-Stakes ${t} (${c}): An audit committee reviews an automated or policy-critical "${t}" framework after post-hoc record exclusions materially altered headline metrics.\n(a) Critically examine how omitted confounders, measurement attenuation, and selective reporting compromise validity. [${p1} marks]\n(b) Formulate three pre-specified audit and reproducibility controls to prevent manipulation or hidden overfitting. [${p2} marks]\n(c) Construct an accountability charter specifying escalation thresholds, independent review, and stakeholder redress. [${p3} marks]`;
+    },
+    rubric: (m, d) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Total ${m} marks (${d} level): Part (a) [${p1}m]: Accurate diagnosis of bias/distortion mechanisms. Part (b) [${p2}m]: Concrete risk assessment and controls. Part (c) [${p3}m]: Actionable governance and disclosure framework.`;
+    },
   },
   {
-    easyPrompt: (t) => `State two ethical or accuracy safeguards required when reporting results from ${t}.`,
-    mediumPrompt: (t) => `Discuss the impact of biased or incomplete input records on conclusions drawn from ${t}, and describe two mitigation steps.`,
-    hardPrompt: (t) => `Examine how omitted confounders, measurement attenuation, and post-hoc filtering distort inference in ${t}. Propose a rigorous governance and sensitivity protocol.`,
-    rubric: (m, d) =>
-      `Total ${m} marks (${d} level): Award marks for identifying distortion mechanisms and specifying concrete mitigation controls.`,
-  },
-  {
-    easyPrompt: (t) => `Illustrate how simplifying assumptions help solve introductory problems in ${t}.`,
-    mediumPrompt: (t) => `Discuss when a simplified linear model of ${t} ceases to be valid and how higher-order adjustments restore accuracy.`,
-    hardPrompt: (t) => `Analyze approximation error near non-linear thresholds or critical regimes in ${t}. Explain why first-order reasoning fails and how structural reformulation preserves validity.`,
-    rubric: (m, d) =>
-      `Total ${m} marks (${d} level): Award marks for explaining regime breakdown, approximation limits, and concrete reformulation steps.`,
-  },
-  {
-    easyPrompt: (t, c) => `Write a concise summary connecting ${t} to two other major concepts in ${c}.`,
-    mediumPrompt: (t, c) => `Synthesize how principles from ${t} integrate with adjacent topics in ${c} to address a multi-part decision problem.`,
-    hardPrompt: (t, c) => `Present a comprehensive synthesis connecting ${t} with broader systems-level principles in ${c}. Formulate an integrated decision framework under uncertainty and verify coherence.`,
-    rubric: (m, d) =>
-      `Total ${m} marks (${d} level): Award marks for cohesive cross-topic integration, uncertainty handling, and validation criteria.`,
+    easyPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Cross-Topic Synthesis — Connecting ${t} Across ${c}: Real-world university examinations combine concepts across multiple syllabus units rather than testing isolated definitions.\n(a) Explain how "${t}" links directly to two other foundational topics in ${c}. [${p1} marks]\n(b) Walk through a concise example showing why solving the problem requires combining those topics. [${p2} marks]\n(c) Summarize three key exam checkpoints students should verify when tackling integrated questions. [${p3} marks]`;
+    },
+    mediumPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Integrated Case — Multi-Unit Application of ${t} (${c}): A cross-functional taskforce must integrate "${t}" with adjacent analytical tools from ${c} to evaluate a proposed expansion across Zambia.\n(a) Map the shared variables, assumptions, and dependencies connecting "${t}" to complementary topics in ${c}. [${p1} marks]\n(b) Formulate a cohesive multi-stage analytical plan demonstrating how outputs from one stage feed the next. [${p2} marks]\n(c) Identify where conflicting assumptions across modules could invalidate conclusions and how to reconcile them. [${p3} marks]`;
+    },
+    hardPrompt: (t, c, m) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Capstone Synthesis — Systems-Level Decision Framework in ${t} (${c}): Senior decision-makers require an integrated systems evaluation linking "${t}" with broader institutional, financial, and risk frameworks across ${c}.\n(a) Synthesize an overarching conceptual architecture connecting core mechanisms and interdependencies across topics. [${p1} marks]\n(b) Demonstrate how uncertainty propagation across linked modules changes optimal strategic choices. [${p2} marks]\n(c) Establish rigorous coherence checks, falsification criteria, and monitoring KPIs for ongoing governance. [${p3} marks]`;
+    },
+    rubric: (m, d) => {
+      const [p1, p2, p3] = splitThreeParts(m);
+      return `Total ${m} marks (${d} level): Part (a) [${p1}m]: Cohesive cross-topic conceptual mapping. Part (b) [${p2}m]: Integrated multi-stage reasoning and uncertainty analysis. Part (c) [${p3}m]: Reconciliation and validation criteria.`;
+    },
   },
 ];
 
@@ -916,13 +1002,18 @@ function buildSupplementalShortAnswer(
   blueprint: ExamBlueprint
 ): PracticeExamQuestion {
   const dim = FALLBACK_SHORT_ANSWER_DIMENSIONS[idx % FALLBACK_SHORT_ANSWER_DIMENSIONS.length];
+  const dist = blueprint.shortAnswerMarksDistribution;
+  const targetMarks = Math.max(
+    10,
+    Math.min(15, dist[idx % dist.length] ?? blueprint.shortAnswerMarksEach)
+  );
   const prompt =
     blueprint.difficulty === 'easy'
-      ? dim.easyPrompt(topic, courseCode)
+      ? dim.easyPrompt(topic, courseCode, targetMarks)
       : blueprint.difficulty === 'hard'
-        ? dim.hardPrompt(topic, courseCode)
-        : dim.mediumPrompt(topic, courseCode);
-  const rubric = dim.rubric(blueprint.shortAnswerMarksEach, blueprint.difficulty, topic);
+        ? dim.hardPrompt(topic, courseCode, targetMarks)
+        : dim.mediumPrompt(topic, courseCode, targetMarks);
+  const rubric = dim.rubric(targetMarks, blueprint.difficulty, topic);
   return {
     id: `ex-sa-${idx + 1}`,
     type: 'short_answer',
@@ -930,7 +1021,37 @@ function buildSupplementalShortAnswer(
     options: [],
     correct_index: null,
     explanation: rubric,
-    max_marks: blueprint.shortAnswerMarksEach,
+    max_marks: targetMarks,
+    rubric_or_answer: rubric,
+  };
+}
+
+function enrichShortAnswerToHeavySpec(
+  q: PracticeExamQuestion,
+  targetMarks: number,
+  topic: string,
+  courseCode: string,
+  blueprint: ExamBlueprint
+): PracticeExamQuestion {
+  const safeMarks = Math.max(10, Math.min(15, targetMarks));
+  const [p1, p2, p3] = splitThreeParts(safeMarks);
+  if (hasMultiPartSubQuestions(q.prompt) && q.max_marks >= 10 && q.max_marks <= 15) {
+    return { ...q, max_marks: safeMarks };
+  }
+  const basePrompt = q.prompt.trim().replace(/[?\s]+$/, '');
+  const prompt = hasMultiPartSubQuestions(q.prompt)
+    ? q.prompt.trim()
+    : `${basePrompt} (${courseCode} — ${topic}).\n(a) State the core theory, definitions, and key assumptions relevant to this scenario. [${p1} marks]\n(b) Work through the analytical explanation, calculation, or case evidence systematically. [${p2} marks]\n(c) Evaluate practical implications, trade-offs, or limitations and justify your conclusion. [${p3} marks]`;
+  const rubricBase = q.rubric_or_answer?.trim() || q.explanation?.trim() || `Core marking guide for ${topic}.`;
+  const rubric =
+    hasMultiPartSubQuestions(q.prompt) && /\[?\d+\s*m/i.test(rubricBase)
+      ? rubricBase
+      : `Total ${safeMarks} marks (${blueprint.difficulty} level): (a) [${p1}m] Core definition & assumptions. (b) [${p2}m] Structured application: ${rubricBase} (c) [${p3}m] Evaluation, trade-offs, and justified recommendation.`;
+  return {
+    ...q,
+    prompt,
+    max_marks: safeMarks,
+    explanation: rubric,
     rubric_or_answer: rubric,
   };
 }
@@ -965,23 +1086,24 @@ function padPracticeExamQuestionsToBlueprint(
     .slice(0, blueprint.mcqCount)
     .map((q) => ({
       ...q,
-      max_marks: q.max_marks > 0 ? q.max_marks : blueprint.mcqMarksEach,
+      max_marks: blueprint.mcqMarksEach,
     }));
 
   const existingShorts = aiQuestions
     .filter((q) => q.type === 'short_answer')
     .slice(0, blueprint.shortAnswerCount)
-    .map((q) => ({
-      ...q,
-      max_marks: q.max_marks > 0 ? q.max_marks : blueprint.shortAnswerMarksEach,
-    }));
+    .map((q, idx) => {
+      const targetMarks =
+        blueprint.shortAnswerMarksDistribution[idx] ?? blueprint.shortAnswerMarksEach;
+      return enrichShortAnswerToHeavySpec(q, targetMarks, topic, courseCode, blueprint);
+    });
 
   const seenPrompts = new Set(
     [...existingMcqs, ...existingShorts].map((q) => q.prompt.trim().toLowerCase())
   );
 
   let mcqCursor = 0;
-  while (existingMcqs.length < blueprint.mcqCount && mcqCursor < 40) {
+  while (existingMcqs.length < blueprint.mcqCount && mcqCursor < 80) {
     const candidate = buildSupplementalMcq(mcqCursor, topic, courseCode, blueprint);
     mcqCursor += 1;
     const key = candidate.prompt.trim().toLowerCase();
@@ -991,10 +1113,18 @@ function padPracticeExamQuestionsToBlueprint(
     }
   }
 
-  let saCursor = 0;
-  while (existingShorts.length < blueprint.shortAnswerCount && saCursor < 25) {
-    const candidate = buildSupplementalShortAnswer(saCursor, topic, courseCode, blueprint);
+  let saCursor = existingShorts.length;
+  let attempts = 0;
+  while (existingShorts.length < blueprint.shortAnswerCount && attempts < 40) {
+    const targetIdx = existingShorts.length;
+    const candidate = buildSupplementalShortAnswer(saCursor, topic, courseCode, {
+      ...blueprint,
+      shortAnswerMarksDistribution: [
+        blueprint.shortAnswerMarksDistribution[targetIdx] ?? blueprint.shortAnswerMarksEach,
+      ],
+    });
     saCursor += 1;
+    attempts += 1;
     const key = candidate.prompt.trim().toLowerCase();
     if (!seenPrompts.has(key)) {
       seenPrompts.add(key);
@@ -1008,6 +1138,167 @@ function padPracticeExamQuestionsToBlueprint(
   }));
 }
 
+type RawAiQuestion = {
+  type?: string;
+  prompt?: string;
+  options?: string[];
+  correct_index?: number | null;
+  max_marks?: number;
+  explanation?: string;
+  rubric_or_answer?: string;
+};
+
+async function invokeProviderJson(
+  provider: 'groq' | 'gemini',
+  systemPrompt: string,
+  userPrompt: string,
+  input: GeneratePracticeExamInput,
+  maxTokens: number
+): Promise<string> {
+  if (provider === 'groq') {
+    return callGroqJsonEndpoint(
+      systemPrompt,
+      userPrompt,
+      input.groqKey!.trim(),
+      input.groqModel || DEFAULT_GROQ_MODEL,
+      input.fetchImpl,
+      { maxTokens, timeoutMs: EXAM_PROVIDER_TIMEOUT_MS }
+    );
+  }
+  return callGeminiJsonEndpoint(
+    systemPrompt,
+    userPrompt,
+    input.geminiKey!.trim(),
+    input.geminiModel || DEFAULT_GEMINI_MODEL,
+    input.fetchImpl,
+    { maxTokens, timeoutMs: EXAM_PROVIDER_TIMEOUT_MS }
+  );
+}
+
+async function generateExamWithProvider(
+  provider: 'groq' | 'gemini',
+  input: GeneratePracticeExamInput,
+  courseCode: string,
+  topic: string,
+  blueprint: ExamBlueprint
+): Promise<{ title?: string; questions: PracticeExamQuestion[] } | null> {
+  const programSegment = input.programName ? `Student Degree Program: ${input.programName}\n` : '';
+  const marksListStr = blueprint.shortAnswerMarksDistribution.join(', ');
+  const useBatchedCalls = blueprint.mcqCount > 20 || blueprint.shortAnswerCount > 4;
+
+  if (!useBatchedCalls) {
+    const systemPrompt = [
+      'You are Kuzipa, an expert university exam setter for My Scholar.',
+      'STRICT NEUTRALITY RULE: Keep all titles, prompts, options, explanations, and rubrics strictly neutral and course-scoped. NEVER mention any specific university, campus, college, or school name.',
+      `Generate a heavy university-style ${blueprint.durationMins}-minute exam at ${blueprint.difficultyLabel.toUpperCase()} difficulty.`,
+      `Difficulty guidance: ${blueprint.rigorDirective}`,
+      `Section A: EXACTLY ${blueprint.mcqCount} MCQs (max_marks: ${blueprint.mcqMarksEach} each, 4 crisp options).`,
+      `Section B: EXACTLY ${blueprint.shortAnswerCount} bulky multi-part essays/case studies with marks distribution [${marksListStr}] (each strictly 10–15 marks).`,
+      'EVERY Section B question MUST contain a rich scenario (naturally referencing Zambian/Southern African academic, economic, health, or business contexts where relevant) AND explicit sub-parts labeled (a), (b), (c) with mark tags like [4 marks], [5 marks], [5 marks] summing exactly to max_marks.',
+      'Output MUST be a valid JSON object matching this schema:',
+      '{',
+      '  "title": "string",',
+      `  "duration_mins": ${blueprint.durationMins},`,
+      `  "difficulty": "${blueprint.difficulty}",`,
+      '  "questions": [',
+      `    {"type": "mcq", "prompt": "string", "options": ["string", "string", "string", "string"], "correct_index": 0, "max_marks": ${blueprint.mcqMarksEach}, "explanation": "string", "rubric_or_answer": "string"},`,
+      '    {"type": "short_answer", "prompt": "Scenario...\\n(a) ... [4 marks]\\n(b) ... [5 marks]\\n(c) ... [5 marks]", "options": [], "correct_index": null, "max_marks": 14, "explanation": "Part-by-part marking guide", "rubric_or_answer": "Part-by-part marking guide"}',
+      '  ]',
+      '}',
+      'Do NOT wrap in markdown formatting or text outside JSON.',
+    ].join('\n');
+
+    const userPrompt = [
+      programSegment,
+      `Course Code: ${courseCode}`,
+      `Topic: ${topic}`,
+      `Duration: ${blueprint.durationMins} minutes`,
+      `Difficulty: ${blueprint.difficultyLabel}`,
+      `Total Marks Target: ${blueprint.totalMarks} marks (${blueprint.mcqCount} MCQs + ${blueprint.shortAnswerCount} Section B questions with marks [${marksListStr}]).`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const raw = await invokeProviderJson(provider, systemPrompt, userPrompt, input, 5000);
+    const parsed = parseJsonFromAiResponse(raw) as {
+      title?: string;
+      questions?: RawAiQuestion[];
+    } | null;
+
+    if (!parsed || !Array.isArray(parsed.questions) || parsed.questions.length < 3) {
+      return null;
+    }
+    const normalized = normalizeAiPracticeExamQuestions(parsed.questions);
+    if (normalized.length < 3) return null;
+    return { title: parsed.title, questions: normalized };
+  }
+
+  // Batched generation for large exams (60–180+ min) so JSON never truncates
+  const collectedMcqs: PracticeExamQuestion[] = [];
+  const collectedEssays: PracticeExamQuestion[] = [];
+  let title: string | undefined;
+
+  // Section A in batches of up to 20 MCQs
+  const mcqBatchSize = 20;
+  for (let start = 0; start < blueprint.mcqCount; start += mcqBatchSize) {
+    const count = Math.min(mcqBatchSize, blueprint.mcqCount - start);
+    const mcqSystem = [
+      'You are Kuzipa, an expert university exam setter for My Scholar.',
+      'NEVER mention any specific university, campus, college, or school name.',
+      `Generate EXACTLY ${count} rigorous Section A MCQs (1 mark each) for a ${blueprint.durationMins}-minute ${blueprint.difficultyLabel} exam.`,
+      'Return valid JSON: {"title": "string", "questions": [{"type": "mcq", "prompt": "string", "options": ["A","B","C","D"], "correct_index": 0, "max_marks": 1, "explanation": "string", "rubric_or_answer": "string"}]}',
+    ].join('\n');
+    const mcqUser = `${programSegment}Course Code: ${courseCode}\nTopic: ${topic}\nBatch: MCQs ${start + 1} to ${start + count} of ${blueprint.mcqCount}.\nDifficulty: ${blueprint.rigorDirective}`;
+    try {
+      const raw = await invokeProviderJson(provider, mcqSystem, mcqUser, input, 4096);
+      const parsed = parseJsonFromAiResponse(raw) as {
+        title?: string;
+        questions?: RawAiQuestion[];
+      } | null;
+      if (parsed?.title && !title) title = parsed.title;
+      if (parsed && Array.isArray(parsed.questions)) {
+        const normalized = normalizeAiPracticeExamQuestions(parsed.questions).filter(
+          (q) => q.type === 'mcq'
+        );
+        collectedMcqs.push(...normalized);
+      }
+    } catch {
+      // Allow fallback padding for missed batch
+    }
+  }
+
+  // Section B in batches of up to 3 bulky multi-part essays
+  const essayBatchSize = 3;
+  for (let start = 0; start < blueprint.shortAnswerCount; start += essayBatchSize) {
+    const sliceMarks = blueprint.shortAnswerMarksDistribution.slice(start, start + essayBatchSize);
+    const essaySystem = [
+      'You are Kuzipa, an expert university exam setter for My Scholar.',
+      'NEVER mention any specific university, campus, college, or school name.',
+      `Generate EXACTLY ${sliceMarks.length} bulky Section B essay/case-study questions with exact mark values [${sliceMarks.join(', ')}].`,
+      'EVERY question MUST present a realistic university scenario (Zambian/Southern African contexts where natural) with explicit (a), (b), (c) sub-parts and [x marks] tags summing EXACTLY to max_marks, plus a detailed part-by-part marking rubric.',
+      'Return valid JSON: {"questions": [{"type": "short_answer", "prompt": "Scenario...\\n(a) ... [4 marks]\\n(b) ... [6 marks]\\n(c) ... [5 marks]", "options": [], "correct_index": null, "max_marks": 15, "explanation": "Rubric", "rubric_or_answer": "Rubric"}]}',
+    ].join('\n');
+    const essayUser = `${programSegment}Course Code: ${courseCode}\nTopic: ${topic}\nBatch: Section B Questions ${start + 1} to ${start + sliceMarks.length} of ${blueprint.shortAnswerCount}.\nMarks per question: [${sliceMarks.join(', ')}].\nDifficulty: ${blueprint.rigorDirective}`;
+    try {
+      const raw = await invokeProviderJson(provider, essaySystem, essayUser, input, 4096);
+      const parsed = parseJsonFromAiResponse(raw) as {
+        questions?: RawAiQuestion[];
+      } | null;
+      if (parsed && Array.isArray(parsed.questions)) {
+        const normalized = normalizeAiPracticeExamQuestions(parsed.questions).filter(
+          (q) => q.type === 'short_answer'
+        );
+        collectedEssays.push(...normalized);
+      }
+    } catch {
+      // Allow fallback padding for missed batch
+    }
+  }
+
+  if (collectedMcqs.length + collectedEssays.length < 3) return null;
+  return { title, questions: [...collectedMcqs, ...collectedEssays] };
+}
+
 export async function generatePracticeExamFast(
   input: GeneratePracticeExamInput
 ): Promise<GeneratedPracticeExamResult> {
@@ -1019,155 +1310,59 @@ export async function generatePracticeExamFast(
       : rawTopicInput;
   const academicYear = new Date().getFullYear();
   const blueprint = getExamBlueprint(input.durationMins ?? 30, input.difficulty ?? 'medium');
-  const maxTokens = blueprint.durationMins >= 90 ? 6000 : 4096;
 
-  const systemPrompt = [
-    'You are Kuzipa, an expert academic exam setter for My Scholar.',
-    'STRICT NEUTRALITY RULE: Keep all titles, prompts, options, explanations, and rubrics strictly neutral and course-scoped. NEVER mention any specific university, campus, college, or school name.',
-    `Generate a rigorous, full-length ${blueprint.durationMins}-minute mock exam at ${blueprint.difficultyLabel.toUpperCase()} difficulty.`,
-    `Difficulty guidance: ${blueprint.rigorDirective}`,
-    `It MUST contain exactly ${blueprint.mcqCount} multiple-choice questions (max_marks: ${blueprint.mcqMarksEach} each) AND ${blueprint.shortAnswerCount} structured short-answer/problem questions (max_marks: ${blueprint.shortAnswerMarksEach} each). Total = ${blueprint.totalMarks} marks.`,
-    'Avoid trivial or one-line recall questions unless difficulty is Easy; include scenarios, derivations, comparisons, or quantitative applications appropriate to the course and difficulty.',
-    'Output MUST be a valid JSON object matching this schema:',
-    '{',
-    '  "title": "string",',
-    `  "duration_mins": ${blueprint.durationMins},`,
-    `  "difficulty": "${blueprint.difficulty}",`,
-    '  "questions": [',
-    `    {"type": "mcq", "prompt": "string", "options": ["string", "string", "string", "string"], "correct_index": 0, "max_marks": ${blueprint.mcqMarksEach}, "explanation": "string", "rubric_or_answer": "string"},`,
-    `    {"type": "short_answer", "prompt": "string", "options": [], "correct_index": null, "max_marks": ${blueprint.shortAnswerMarksEach}, "explanation": "string", "rubric_or_answer": "string"}`,
-    '  ]',
-    '}',
-    'Do NOT wrap in markdown formatting or text outside JSON.',
-  ].join('\n');
+  const providers: Array<'groq' | 'gemini'> = [];
+  if (input.groqKey?.trim()) providers.push('groq');
+  if (input.geminiKey?.trim()) providers.push('gemini');
 
-  const programSegment = input.programName ? `Student Degree Program: ${input.programName}\n` : '';
-  const userPrompt = [
-    programSegment,
-    `Course Code: ${courseCode}`,
-    `Topic: ${topic}`,
-    `Duration: ${blueprint.durationMins} minutes`,
-    `Difficulty: ${blueprint.difficultyLabel}`,
-    `Required Structure: ${blueprint.mcqCount} MCQs (${blueprint.mcqMarksEach} mark each) + ${blueprint.shortAnswerCount} Short-Answer/Problem questions (${blueprint.shortAnswerMarksEach} marks each) = ${blueprint.totalMarks} total marks.`,
-  ].filter(Boolean).join('\n');
-
-  if (input.groqKey?.trim()) {
+  for (const provider of providers) {
     try {
-      const raw = await callGroqJsonEndpoint(
-        systemPrompt,
-        userPrompt,
-        input.groqKey.trim(),
-        input.groqModel || DEFAULT_GROQ_MODEL,
-        input.fetchImpl,
-        { maxTokens, timeoutMs: EXAM_PROVIDER_TIMEOUT_MS }
+      const generated = await generateExamWithProvider(
+        provider,
+        input,
+        courseCode,
+        topic,
+        blueprint
       );
-      const parsed = parseJsonFromAiResponse(raw) as {
-        title?: string;
-        duration_mins?: number;
-        questions?: Array<{
-          type?: string;
-          prompt?: string;
-          options?: string[];
-          correct_index?: number | null;
-          max_marks?: number;
-          explanation?: string;
-          rubric_or_answer?: string;
-        }>;
-      } | null;
-
-      if (parsed && Array.isArray(parsed.questions) && parsed.questions.length >= 3) {
-        const normalized = normalizeAiPracticeExamQuestions(parsed.questions);
-        if (normalized.length >= 3) {
-          const questions = padPracticeExamQuestionsToBlueprint(
-            normalized,
-            topic,
-            courseCode,
-            blueprint
-          );
-          const metrics = computePracticeExamMetrics(
-            questions,
-            blueprint.durationMins,
-            blueprint.difficulty
-          );
-          return {
-            title: sanitizeGeneratedTitle(parsed.title, courseCode, topic, 'Practice Exam'),
-            courseCode,
-            topic,
-            academicYear,
-            durationMins: metrics.durationMins,
-            difficulty: metrics.difficulty,
-            questionCount: metrics.questionCount,
-            mcqCount: metrics.mcqCount,
-            shortAnswerCount: metrics.shortAnswerCount,
-            totalMarks: metrics.totalMarks,
-            passPercentage: metrics.passPercentage,
-            questions,
-            provider: 'groq',
-          };
-        }
+      if (generated && generated.questions.length >= 3) {
+        const questions = padPracticeExamQuestionsToBlueprint(
+          generated.questions,
+          topic,
+          courseCode,
+          blueprint
+        );
+        const validation = validateExamMatchesBlueprint(questions, blueprint);
+        const finalQuestions = validation.valid
+          ? questions
+          : buildFallbackPracticeExamQuestions(
+              topic,
+              courseCode,
+              blueprint.durationMins,
+              blueprint.difficulty
+            );
+        const metrics = computePracticeExamMetrics(
+          finalQuestions,
+          blueprint.durationMins,
+          blueprint.difficulty
+        );
+        return {
+          title: sanitizeGeneratedTitle(generated.title, courseCode, topic, 'Practice Exam'),
+          courseCode,
+          topic,
+          academicYear,
+          durationMins: metrics.durationMins,
+          difficulty: metrics.difficulty,
+          questionCount: metrics.questionCount,
+          mcqCount: metrics.mcqCount,
+          shortAnswerCount: metrics.shortAnswerCount,
+          totalMarks: metrics.totalMarks,
+          passPercentage: metrics.passPercentage,
+          questions: finalQuestions,
+          provider: validation.valid ? provider : 'fallback',
+        };
       }
     } catch {
-      // Fall through to Gemini
-    }
-  }
-
-  if (input.geminiKey?.trim()) {
-    try {
-      const raw = await callGeminiJsonEndpoint(
-        systemPrompt,
-        userPrompt,
-        input.geminiKey.trim(),
-        input.geminiModel || DEFAULT_GEMINI_MODEL,
-        input.fetchImpl,
-        { maxTokens, timeoutMs: EXAM_PROVIDER_TIMEOUT_MS }
-      );
-      const parsed = parseJsonFromAiResponse(raw) as {
-        title?: string;
-        duration_mins?: number;
-        questions?: Array<{
-          type?: string;
-          prompt?: string;
-          options?: string[];
-          correct_index?: number | null;
-          max_marks?: number;
-          explanation?: string;
-          rubric_or_answer?: string;
-        }>;
-      } | null;
-
-      if (parsed && Array.isArray(parsed.questions) && parsed.questions.length >= 3) {
-        const normalized = normalizeAiPracticeExamQuestions(parsed.questions);
-        if (normalized.length >= 3) {
-          const questions = padPracticeExamQuestionsToBlueprint(
-            normalized,
-            topic,
-            courseCode,
-            blueprint
-          );
-          const metrics = computePracticeExamMetrics(
-            questions,
-            blueprint.durationMins,
-            blueprint.difficulty
-          );
-          return {
-            title: sanitizeGeneratedTitle(parsed.title, courseCode, topic, 'Practice Exam'),
-            courseCode,
-            topic,
-            academicYear,
-            durationMins: metrics.durationMins,
-            difficulty: metrics.difficulty,
-            questionCount: metrics.questionCount,
-            mcqCount: metrics.mcqCount,
-            shortAnswerCount: metrics.shortAnswerCount,
-            totalMarks: metrics.totalMarks,
-            passPercentage: metrics.passPercentage,
-            questions,
-            provider: 'gemini',
-          };
-        }
-      }
-    } catch {
-      // Fall through to fallback
+      // Fall through to next provider or fallback
     }
   }
 

@@ -56,7 +56,25 @@ export interface Profile {
   qualification_doc_url?: string | null;
   qualification_doc_name?: string | null;
   lecturer_verified?: boolean | null;
+  is_verified_lecturer?: boolean | null;
   verification_status?: string | null;
+  lecturer_status?: string | null;
+  lecturer_submitted_at?: string | null;
+  avatar_url?: string | null;
+  department?: string | null;
+  courses_taught?: string[] | null;
+  specialization?: string | null;
+  teaching_experience_summary?: string | null;
+  bio?: string | null;
+  teaching_mode?: 'online' | 'in_person' | 'both' | string | null;
+  availability?: string | null;
+  ai_screening_status?: 'ready_for_approval' | 'needs_review' | 'flagged' | string | null;
+  ai_screening_summary?: string[] | null;
+  ai_screening_score?: number | null;
+  admin_note?: string | null;
+  rejection_reason?: string | null;
+  reviewed_at?: string | null;
+  reviewed_by?: string | null;
   is_suspended?: boolean | null;
   session_duration_mins?: number | null;
   session_rate_zmw?: number | null;
@@ -117,7 +135,7 @@ export interface Resource {
 export const MAX_PDF_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB
 export const MAX_STUDY_FILE_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB per file
 export const MAX_VIDEO_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB per video
-export const MAX_CREDENTIAL_DOC_BYTES = 10 * 1024 * 1024; // 10 MB
+export const MAX_CREDENTIAL_DOC_BYTES = 50 * 1024 * 1024; // 50 MB Supabase Storage limit
 
 export const QUICK_INSTITUTION_OPTIONS = [
   'UNZA',
@@ -170,8 +188,25 @@ export function isAccountSuspended(profile: Profile | null | undefined): boolean
 export function isApprovedLecturer(profile: Profile | null | undefined): boolean {
   if (!profile || profile.role !== 'lecturer') return false;
   if (profile.is_suspended === true) return false;
-  const status = (profile.verification_status ?? '').trim().toLowerCase();
-  return profile.lecturer_verified === true && status === 'approved';
+  const legacyStatus = (profile.verification_status ?? '').trim().toLowerCase();
+  const newStatus = (profile.lecturer_status ?? '').trim().toLowerCase();
+  const isVerified = profile.is_verified_lecturer === true || profile.lecturer_verified === true;
+  if (!isVerified) return false;
+  if (
+    newStatus === 'suspended' ||
+    newStatus === 'revoked' ||
+    newStatus === 'rejected' ||
+    newStatus === 'changes_requested' ||
+    newStatus === 'pending_review' ||
+    legacyStatus === 'suspended' ||
+    legacyStatus === 'revoked' ||
+    legacyStatus === 'rejected' ||
+    legacyStatus === 'changes_requested' ||
+    legacyStatus === 'pending_review'
+  ) {
+    return false;
+  }
+  return newStatus === 'approved' || legacyStatus === 'approved';
 }
 
 export function canUploadResources(profile: Profile | null | undefined): boolean {

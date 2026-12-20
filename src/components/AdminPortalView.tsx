@@ -6,8 +6,10 @@ import {
   BookOpen,
   CheckCircle2,
   Clock,
+  Download,
   Edit3,
   ExternalLink,
+  Eye,
   FileText,
   Film,
   Flag,
@@ -22,14 +24,12 @@ import {
   Sparkles,
   Star,
   Trash2,
-  UserCheck,
   X,
 } from 'lucide-react';
 import {
   adminLoginRequest,
   clearFlaggedSocialPost,
   clearFlaggedVideoReport,
-  decideLecturerStatus,
   decidePaymentByAdmin,
   decideResourceContribution,
   deleteResourceByAdmin,
@@ -69,9 +69,13 @@ import {
   type Resource,
   type UserRole,
 } from '../utils/academic';
-import type { ShortCourse } from '../utils/shortCourses';
+import { normalizeShortCourseModules, type ShortCourse } from '../utils/shortCourses';
+import { downloadProtectedWorkbookPdf } from '../utils/courseStudioApi';
+import { isSafeProofUrl, type LecturerVerificationRecord } from '../utils/lecturerOnboarding';
+import { fetchAdminPendingLecturers } from '../utils/lecturerOnboardingApi';
 import { formatZmw } from '../utils/tuition';
 import { AdminFinanceTab } from './AdminFinanceTab';
+import { AdminLecturersTab } from './AdminLecturersTab';
 
 interface AdminPortalViewProps {
   profile: Profile;
@@ -120,17 +124,23 @@ export function AdminPortalView({
   const [actingId, setActingId] = useState<string | null>(null);
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
 
-  // Tab 2: Credential doc modal
-  const [docPreviewUrl, setDocPreviewUrl] = useState<string | null>(null);
-  const [docPreviewTitle, setDocPreviewTitle] = useState<string>('');
+  // Tab 2: Pending lecturer count for top KPI & tab badge
+  const [pendingLecturersQueue, setPendingLecturersQueue] = useState<LecturerVerificationRecord[]>(
+    []
+  );
 
   // Tab 3: Content & Hub Management
   const [contentFilter, setContentFilter] = useState<ContentFilter>('all');
   const [contentStatusFilter, setContentStatusFilter] = useState<
     'all' | 'pending' | 'approved' | 'rejected'
   >('all');
+  const [onlyLecturerResources, setOnlyLecturerResources] = useState(false);
   const [contentSearch, setContentSearch] = useState('');
   const [confirmDeleteContentId, setConfirmDeleteContentId] = useState<string | null>(null);
+  const [docPreview, setDocPreview] = useState<{ title: string; url: string } | null>(null);
+  const [openingDocKey, setOpeningDocKey] = useState<string | null>(null);
+  const [inspectingCourse, setInspectingCourse] = useState<ShortCourse | null>(null);
+  const [downloadingCourseId, setDownloadingCourseId] = useState<string | null>(null);
 
   const [editingResource, setEditingResource] = useState<AdminResourceRow | null>(null);
   const [editResTitle, setEditResTitle] = useState('');
@@ -170,8 +180,17 @@ export function AdminPortalView({
         return;
       }
       setResolvedToken(tok);
-      const data = await fetchAdminOverview(tok);
+      const [data, pendingRes] = await Promise.all([
+        fetchAdminOverview(tok),
+        fetchAdminPendingLecturers(tok).catch(() => null),
+      ]);
       setOverview(data);
+      if (pendingRes) {
+        setPendingLecturersQueue(pendingRes.pendingLecturers);
+      } else {
+        // Graceful fallback if pending endpoint fails transiently
+        setPendingLecturersQueue([]);
+      }
       setFlaggedVideos(getFlaggedVideoReports());
       setFlaggedPosts(getFlaggedSocialPosts());
       setFeaturedIds(getFeaturedContentIds());
@@ -258,12 +277,23 @@ export function AdminPortalView({
     return dups;
   }, [allResources]);
 
+  const lecturerResourcesCount = useMemo(
+    () =>
+      allResources.filter(
+        (r) => r.submitted_by_role === 'lecturer' || r.contributor?.role === 'lecturer'
+      ).length,
+    [allResources]
+  );
+
   const filteredResources = useMemo(() => {
     const q = contentSearch.trim().toLowerCase();
     return allResources.filter((r) => {
       if (contentFilter === 'files' && r.hub_type !== 'file') return false;
       if (contentFilter === 'videos' && r.hub_type !== 'video') return false;
       if (contentFilter === 'courses' || contentFilter === 'social') return false;
+      const isLecturerUpload =
+        r.submitted_by_role === 'lecturer' || r.contributor?.role === 'lecturer';
+      if (onlyLecturerResources && !isLecturerUpload) return false;
       const status = (r.approval_status ?? 'approved') as 'pending' | 'approved' | 'rejected';
       if (contentStatusFilter !== 'all' && status !== contentStatusFilter) return false;
       if (!q) return true;
@@ -276,12 +306,13 @@ export function AdminPortalView({
         r.file_sha256 ?? '',
         r.contributor?.username ?? '',
         r.contributor?.full_name ?? '',
+        r.contributor?.role ?? '',
       ]
         .join(' ')
         .toLowerCase()
         .includes(q);
     });
-  }, [allResources, contentFilter, contentStatusFilter, contentSearch]);
+  }, [allResources, contentFilter, contentStatusFilter, onlyLecturerResources, contentSearch]);
 
   const filteredShortCourses = useMemo(() => {
     if (contentFilter === 'files' || contentFilter === 'videos' || contentFilter === 'social') {
@@ -402,48 +433,6 @@ export function AdminPortalView({
       setNoticeMessage(`Deleted user @${target.username}.`);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Unable to delete user.');
-    } finally {
-      setActingId(null);
-    }
-  };
-
-  // Actions: Tab 2
-  const handleOpenCredentialDoc = async (applicant: Profile) => {
-    const tok = await getTokenForRequest();
-    if (!tok || !applicant.qualification_doc_url) return;
-    setErrorMessage(null);
-    try {
-      const url = await fetchSignedCredentialUrl(tok, applicant.qualification_doc_url);
-      setDocPreviewTitle(
-        `${applicant.full_name || applicant.username} — ${
-          applicant.qualification_doc_name || 'Qualification Document'
-        }`
-      );
-      setDocPreviewUrl(url);
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : 'Unable to open qualification document.'
-      );
-    }
-  };
-
-  const handleLecturerDecision = async (applicant: Profile, decision: 'approve' | 'reject') => {
-    const tok = await getTokenForRequest();
-    if (!tok) return;
-    setActingId(applicant.id);
-    setErrorMessage(null);
-    setNoticeMessage(null);
-    try {
-      const updated = await decideLecturerStatus(tok, applicant.id, decision);
-      onProfileMutated?.(updated);
-      await loadOverview();
-      setNoticeMessage(
-        decision === 'approve'
-          ? `Approved ${applicant.full_name || applicant.username} as a verified lecturer.`
-          : `Rejected lecturer application for ${applicant.full_name || applicant.username}.`
-      );
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to update lecturer decision.');
     } finally {
       setActingId(null);
     }
@@ -611,6 +600,58 @@ export function AdminPortalView({
     }
   };
 
+  const openAdminDocument = useCallback(
+    async (
+      rawUrlOrPath: string,
+      title: string,
+      preferredBucket: 'scholar-files' | 'lecturer-credentials' = 'scholar-files',
+      docKey?: string
+    ) => {
+      const cleaned = rawUrlOrPath.trim();
+      if (!cleaned || !isSafeProofUrl(cleaned)) {
+        setErrorMessage('This document link is unavailable or unsupported.');
+        return;
+      }
+      setErrorMessage(null);
+      const isSupabaseStorage = /\/storage\/v1\/object\//i.test(cleaned);
+      if (/^https?:\/\//i.test(cleaned) && !isSupabaseStorage) {
+        setDocPreview({ title, url: cleaned });
+        return;
+      }
+      const tok = await getTokenForRequest();
+      if (!tok) return;
+      if (docKey) setOpeningDocKey(docKey);
+      try {
+        const signed = await fetchSignedCredentialUrl(tok, cleaned, preferredBucket);
+        setDocPreview({ title, url: signed });
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Unable to open document right now.'
+        );
+      } finally {
+        if (docKey) setOpeningDocKey(null);
+      }
+    },
+    [getTokenForRequest]
+  );
+
+  const handleDownloadCourseWorkbook = async (course: ShortCourse) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setDownloadingCourseId(course.id);
+    setErrorMessage(null);
+    try {
+      await downloadProtectedWorkbookPdf(course.id, undefined, tok);
+      setNoticeMessage(`Downloaded workbook PDF for "${course.title}".`);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to download short course workbook PDF.'
+      );
+    } finally {
+      setDownloadingCourseId(null);
+    }
+  };
+
   const handleDeleteSocialPost = async (postId: string, label: string) => {
     const tok = await getTokenForRequest();
     if (!tok) return;
@@ -675,10 +716,17 @@ export function AdminPortalView({
       await loadOverview();
       const refLabel =
         payment.reference_code ?? payment.payment_reference ?? payment.payment_purpose ?? payment.id.slice(0, 8);
+      const isTuition =
+        String(payment.payment_category || '').toLowerCase() === 'tuition' ||
+        String(payment.plan || '').startsWith('tuition_booking');
       setNoticeMessage(
         decision === 'approve'
-          ? `Verified payment (${refLabel}) and updated user access.`
-          : `Rejected payment request (${refLabel}).`
+          ? isTuition
+            ? `Verified tuition booking payment (${refLabel}) — only the linked booking was unlocked.`
+            : `Verified payment (${refLabel}) and updated user access.`
+          : isTuition
+            ? `Rejected tuition booking payment (${refLabel}) and cancelled the linked booking.`
+            : `Rejected payment request (${refLabel}).`
       );
     } catch (err) {
       setErrorMessage(
@@ -840,7 +888,7 @@ export function AdminPortalView({
             <div className="bg-white border border-slate-200 rounded-xl p-4">
               <p className="text-xs text-slate-500">Pending Lecturers</p>
               <p className="mt-1 font-display text-2xl font-semibold text-amber-700 tabular-nums">
-                {overview?.counts.pendingLecturersCount ?? 0}
+                {pendingLecturersQueue.length}
               </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -893,7 +941,12 @@ export function AdminPortalView({
                   : 'text-slate-700 hover:text-slate-900'
               }`}
             >
-              Lecturer Verification Queue ({overview?.pendingLecturers.length ?? 0})
+              <span>Lecturers</span>
+              {pendingLecturersQueue.length > 0 && (
+                <span className="ml-1.5 inline-flex items-center rounded-md bg-amber-100 border border-amber-300 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900 tabular-nums">
+                  {pendingLecturersQueue.length} pending
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -1115,6 +1168,24 @@ export function AdminPortalView({
                                   </td>
                                   <td className="px-4 py-3 text-right whitespace-nowrap">
                                     <div className="inline-flex items-center justify-end gap-1.5">
+                                      {u.role === 'lecturer' && isSafeProofUrl(u.qualification_doc_url) && (
+                                        <button
+                                          type="button"
+                                          disabled={openingDocKey === `member-doc-${u.id}`}
+                                          onClick={() =>
+                                            void openAdminDocument(
+                                              u.qualification_doc_url!,
+                                              `${u.full_name || u.username} — ${u.qualification_doc_name || 'Lecturer Proof'}`,
+                                              'lecturer-credentials',
+                                              `member-doc-${u.id}`
+                                            )
+                                          }
+                                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-[#1E3A5F] hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
+                                        >
+                                          <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                                          <span>Proof Doc</span>
+                                        </button>
+                                      )}
                                       <button
                                         type="button"
                                         disabled={busy || u.id === profile.id}
@@ -1167,97 +1238,18 @@ export function AdminPortalView({
                 </section>
               )}
 
-              {/* TAB 2: LECTURER VERIFICATION QUEUE */}
+              {/* TAB 2: LECTURERS DIRECTORY & APPROVAL QUEUE */}
               {tab === 'verification' && (
-                <section className="space-y-4" data-testid="admin-verification-tab">
-                  {(overview?.pendingLecturers.length ?? 0) === 0 ? (
-                    <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
-                      <UserCheck className="h-8 w-8 text-slate-300 mx-auto mb-2" aria-hidden="true" />
-                      <p className="text-sm font-medium text-slate-900">
-                        No pending lecturer applications
-                      </p>
-                      <p className="mt-1 text-xs text-slate-600">
-                        New lecturer registrations and uploaded qualification documents appear here for review.
-                      </p>
-                    </div>
-                  ) : (
-                    overview?.pendingLecturers.map((applicant) => {
-                      const busy = actingId === applicant.id;
-                      const instLabel = applicant.is_self_employed
-                        ? 'Self-Employed'
-                        : applicant.institution_name || 'Institution on file';
-
-                      return (
-                        <article
-                          key={applicant.id}
-                          className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4"
-                        >
-                          <div className="space-y-1.5 min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <h3 className="font-display text-base font-semibold text-slate-900">
-                                {applicant.full_name || applicant.username}
-                              </h3>
-                              <span className="font-mono text-xs text-slate-500">
-                                @{applicant.username}
-                              </span>
-                            </div>
-                            <p className="text-xs text-slate-600">
-                              <span className="font-medium text-slate-800">{instLabel}</span>
-                              {' · '}
-                              <span className="tabular-nums">
-                                {applicant.years_of_experience ?? 0} yrs experience
-                              </span>
-                              {applicant.email || applicant.correspondence_email
-                                ? ` · ${applicant.email || applicant.correspondence_email}`
-                                : ''}
-                            </p>
-                            <p className="text-sm text-slate-700">
-                              {applicant.qualifications || 'No qualifications text submitted.'}
-                            </p>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2 shrink-0">
-                            {applicant.qualification_doc_url && (
-                              <button
-                                type="button"
-                                onClick={() => handleOpenCredentialDoc(applicant)}
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
-                              >
-                                <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>
-                                  {applicant.qualification_doc_name || 'Inspect Credential'}
-                                </span>
-                              </button>
-                            )}
-
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => handleLecturerDecision(applicant, 'reject')}
-                              className="rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
-                            >
-                              Reject
-                            </button>
-
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => handleLecturerDecision(applicant, 'approve')}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
-                            >
-                              {busy ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                              ) : (
-                                <UserCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                              )}
-                              <span>Approve Lecturer</span>
-                            </button>
-                          </div>
-                        </article>
-                      );
-                    })
-                  )}
-                </section>
+                <AdminLecturersTab
+                  getToken={getTokenForRequest}
+                  initialPendingCount={pendingLecturersQueue.length}
+                  onChanged={async (updatedProfile) => {
+                    if (updatedProfile) onProfileMutated?.(updatedProfile);
+                    await loadOverview();
+                  }}
+                  onError={(msg) => setErrorMessage(msg)}
+                  onNotice={(msg) => setNoticeMessage(msg)}
+                />
               )}
 
               {/* TAB 3: CONTENT & HUB MANAGEMENT */}
@@ -1439,11 +1431,13 @@ export function AdminPortalView({
                                     href: a.url,
                                   }));
                             const safePreviewItems = previewItems.filter((p) =>
-                              /^https?:\/\//i.test(p.href)
+                              isSafeProofUrl(p.href)
                             );
                             const contributorDisplay = item.contributor
                               ? `${item.contributor.full_name || item.contributor.username} (@${item.contributor.username})`
-                              : 'Student contributor';
+                              : item.submitted_by_role === 'lecturer'
+                                ? 'Lecturer contributor'
+                                : 'Student contributor';
 
                             return (
                               <article
@@ -1516,18 +1510,29 @@ export function AdminPortalView({
 
                                   {safePreviewItems.length > 0 && (
                                     <div className="flex flex-wrap gap-2 pt-1">
-                                      {safePreviewItems.map((link, idx) => (
-                                        <a
-                                          key={`${item.id}-link-${idx}`}
-                                          href={link.href}
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50"
-                                        >
-                                          <span className="max-w-[200px] truncate">{link.label}</span>
-                                          <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                        </a>
-                                      ))}
+                                      {safePreviewItems.map((link, idx) => {
+                                        const docKey = `pending-${item.id}-${idx}`;
+                                        return (
+                                          <button
+                                            key={docKey}
+                                            type="button"
+                                            disabled={openingDocKey === docKey}
+                                            onClick={() =>
+                                              void openAdminDocument(
+                                                link.href,
+                                                `${item.title} — ${link.label}`,
+                                                'scholar-files',
+                                                docKey
+                                              )
+                                            }
+                                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50 disabled:opacity-60"
+                                          >
+                                            <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                            <span className="max-w-[200px] truncate">{link.label}</span>
+                                            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                          </button>
+                                        );
+                                      })}
                                     </div>
                                   )}
                                 </div>
@@ -1574,6 +1579,17 @@ export function AdminPortalView({
                           </h2>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter materials by approval status">
+                          <button
+                            type="button"
+                            onClick={() => setOnlyLecturerResources((prev) => !prev)}
+                            className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap border ${
+                              onlyLecturerResources
+                                ? 'border-emerald-700 bg-emerald-700 text-white'
+                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            Lecturer Uploads ({lecturerResourcesCount})
+                          </button>
                           {(
                             [
                               { id: 'all', label: 'All Statuses' },
@@ -1610,15 +1626,32 @@ export function AdminPortalView({
                             const isConfirming = confirmDeleteContentId === res.id;
                             const isInternational = res.origin_scope === 'international';
                             const status = res.approval_status ?? 'approved';
+                            const isLecturerUpload =
+                              res.submitted_by_role === 'lecturer' ||
+                              res.contributor?.role === 'lecturer';
                             const cleanHash = (res.file_sha256 ?? '').trim().toLowerCase();
                             const isDuplicateHash =
                               /^[a-f0-9]{64}$/.test(cleanHash) && duplicateSha256Set.has(cleanHash);
+                            const docLinks =
+                              res.hub_type === 'video'
+                                ? normalizeResourceVideos(res)
+                                    .map((v) => ({
+                                      label: v.label || 'Open Video',
+                                      href: v.externalUrl || v.playUrl,
+                                    }))
+                                    .filter((d) => isSafeProofUrl(d.href))
+                                : normalizeResourceAttachments(res)
+                                    .map((a) => ({
+                                      label: a.name || 'Open Document',
+                                      href: a.url,
+                                    }))
+                                    .filter((d) => isSafeProofUrl(d.href));
                             return (
                               <div
                                 key={res.id}
                                 className="px-5 py-3.5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 hover:bg-slate-50/70"
                               >
-                                <div className="min-w-0 space-y-1">
+                                <div className="min-w-0 space-y-1.5">
                                   <div className="flex flex-wrap items-center gap-2">
                                     {res.hub_type === 'video' ? (
                                       <Film className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />
@@ -1628,6 +1661,12 @@ export function AdminPortalView({
                                     <span className="font-medium text-sm text-slate-900 truncate">
                                       {res.title}
                                     </span>
+                                    {isLecturerUpload && (
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-medium text-indigo-800">
+                                        <GraduationCap className="h-3 w-3" aria-hidden="true" />
+                                        <span>Lecturer Post</span>
+                                      </span>
+                                    )}
                                     <span
                                       className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
                                         isInternational
@@ -1685,8 +1724,42 @@ export function AdminPortalView({
                                     {formatCategoryLabel(res.category)}
                                     {res.academic_year ? ` · ${res.academic_year}` : ''}
                                     {res.institution_tag ? ` · ${res.institution_tag}` : ''}
-                                    {res.contributor ? ` · @${res.contributor.username}` : ''}
+                                    {res.contributor
+                                      ? ` · ${res.contributor.full_name || `@${res.contributor.username}`}`
+                                      : ''}
                                   </p>
+                                  {docLinks.length > 0 && (
+                                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                      {docLinks.map((doc, idx) => {
+                                        const docKey = `res-${res.id}-doc-${idx}`;
+                                        const isBusyDoc = openingDocKey === docKey;
+                                        return (
+                                          <button
+                                            key={docKey}
+                                            type="button"
+                                            disabled={isBusyDoc}
+                                            onClick={() =>
+                                              void openAdminDocument(
+                                                doc.href,
+                                                `${res.title} — ${doc.label}`,
+                                                'scholar-files',
+                                                docKey
+                                              )
+                                            }
+                                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50 disabled:opacity-60"
+                                          >
+                                            {isBusyDoc ? (
+                                              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                                            ) : (
+                                              <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                            )}
+                                            <span className="max-w-[210px] truncate">{doc.label}</span>
+                                            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
                                 </div>
 
                                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1782,6 +1855,12 @@ export function AdminPortalView({
                                     <span className="font-medium text-sm text-slate-900 truncate">
                                       {course.title}
                                     </span>
+                                    {(course.lecturer_id || course.instructor_type === 'lecturer') && (
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-medium text-indigo-800">
+                                        <GraduationCap className="h-3 w-3" aria-hidden="true" />
+                                        <span>Lecturer Course</span>
+                                      </span>
+                                    )}
                                     <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-mono text-slate-800">
                                       {formatZmw(course.price_zmw)}
                                     </span>
@@ -1798,6 +1877,29 @@ export function AdminPortalView({
                                 </div>
 
                                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => setInspectingCourse(course)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-[#1E3A5F] hover:bg-slate-50 whitespace-nowrap"
+                                  >
+                                    <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Inspect Content</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={downloadingCourseId === course.id}
+                                    onClick={() => void handleDownloadCourseWorkbook(course)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
+                                  >
+                                    {downloadingCourseId === course.id ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                    ) : (
+                                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                                    )}
+                                    <span>Workbook PDF</span>
+                                  </button>
+
                                   <button
                                     type="button"
                                     onClick={() => handleToggleFeatured(course.id, course.title)}
@@ -1887,11 +1989,17 @@ export function AdminPortalView({
                                 key={post.id}
                                 className="px-5 py-3.5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 hover:bg-slate-50/70"
                               >
-                                <div className="min-w-0 space-y-1">
+                                <div className="min-w-0 space-y-1.5">
                                   <div className="flex flex-wrap items-center gap-2">
                                     <span className="font-medium text-sm text-slate-900">
                                       {authorName}
                                     </span>
+                                    {post.author?.role === 'lecturer' && (
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-medium text-indigo-800">
+                                        <GraduationCap className="h-3 w-3" aria-hidden="true" />
+                                        <span>Lecturer</span>
+                                      </span>
+                                    )}
                                     {post.course_code && (
                                       <span className="font-mono text-xs text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-2 py-0.5">
                                         {post.course_code}
@@ -1904,6 +2012,47 @@ export function AdminPortalView({
                                     )}
                                   </div>
                                   <p className="text-xs text-slate-700 line-clamp-2">{post.body}</p>
+                                  {(isSafeProofUrl(post.attachment_url) || isSafeProofUrl(post.shared_url)) && (
+                                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                      {isSafeProofUrl(post.attachment_url) && (
+                                        <button
+                                          type="button"
+                                          disabled={openingDocKey === `post-att-${post.id}`}
+                                          onClick={() =>
+                                            void openAdminDocument(
+                                              post.attachment_url!,
+                                              `${authorName} — ${post.attachment_name || 'Post Attachment'}`,
+                                              'scholar-files',
+                                              `post-att-${post.id}`
+                                            )
+                                          }
+                                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50"
+                                        >
+                                          <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                          <span className="max-w-[200px] truncate">
+                                            {post.attachment_name || 'Open Attachment'}
+                                          </span>
+                                          <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                        </button>
+                                      )}
+                                      {isSafeProofUrl(post.shared_url) && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void openAdminDocument(
+                                              post.shared_url!,
+                                              `${authorName} — Shared Link`,
+                                              'scholar-files'
+                                            )
+                                          }
+                                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                                        >
+                                          <span>Open Shared Link</span>
+                                          <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
                                 </div>
 
                                 <div className="flex items-center gap-2 shrink-0">
@@ -1960,50 +2109,6 @@ export function AdminPortalView({
             </>
           )}
         </>
-      )}
-
-      {/* Credential Document Preview Modal */}
-      {docPreviewUrl && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Lecturer Qualification Document"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75"
-        >
-          <div className="w-full max-w-3xl bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col max-h-[88vh]">
-            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-4">
-              <h3 className="font-display text-sm font-semibold text-slate-900 truncate">
-                {docPreviewTitle}
-              </h3>
-              <div className="flex items-center gap-2 shrink-0">
-                <a
-                  href={docPreviewUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49]"
-                >
-                  <span>Download / Open Tab</span>
-                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                </a>
-                <button
-                  type="button"
-                  onClick={() => setDocPreviewUrl(null)}
-                  aria-label="Close credential preview"
-                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-            <div className="flex-1 bg-slate-100 min-h-[420px]">
-              <iframe
-                title={docPreviewTitle}
-                src={docPreviewUrl}
-                className="w-full h-full min-h-[420px] border-0"
-              />
-            </div>
-          </div>
-        </div>
       )}
 
       {/* Edit Resource Modal */}
@@ -2225,6 +2330,172 @@ export function AdminPortalView({
           </div>
         </div>
       )}
+
+      {/* Document Preview & Download Modal */}
+      {docPreview && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Document Preview"
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/75"
+        >
+          <div className="w-full max-w-4xl bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col max-h-[88vh]">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-4">
+              <h3 className="font-display text-sm font-semibold text-slate-900 truncate">
+                {docPreview.title}
+              </h3>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={docPreview.url}
+                  download
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Download</span>
+                </a>
+                <a
+                  href={docPreview.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49]"
+                >
+                  <span>Open Tab</span>
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setDocPreview(null)}
+                  aria-label="Close document preview"
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 bg-slate-100 min-h-[440px] overflow-auto flex items-center justify-center">
+              {/\.(png|jpe?g|webp|gif)(\?|$)/i.test(docPreview.url) ? (
+                <img
+                  src={docPreview.url}
+                  alt={docPreview.title}
+                  className="max-w-full max-h-[74vh] object-contain p-4"
+                />
+              ) : (
+                <iframe
+                  title={docPreview.title}
+                  src={docPreview.url}
+                  className="w-full h-full min-h-[480px] border-0"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Short Course Content Inspector Modal */}
+      {inspectingCourse && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Inspect Short Course Content"
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/75"
+        >
+          <div className="w-full max-w-3xl bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col max-h-[88vh]">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-semibold text-slate-900 truncate">
+                  {inspectingCourse.title}
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  {inspectingCourse.instructor_display_name} · {inspectingCourse.category} ·{' '}
+                  {formatZmw(inspectingCourse.price_zmw)}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={downloadingCourseId === inspectingCourse.id}
+                  onClick={() => void handleDownloadCourseWorkbook(inspectingCourse)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49] disabled:opacity-60"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Download Workbook PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectingCourse(null)}
+                  aria-label="Close course content inspector"
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-4">
+              <p className="text-xs text-slate-700 leading-relaxed">{inspectingCourse.summary}</p>
+              {(() => {
+                const units = normalizeShortCourseModules(inspectingCourse.modules_json);
+                if (units.length === 0) {
+                  return (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600">
+                      No structured units are attached to this course record yet. Use Download Workbook PDF above to export any catalog curriculum.
+                    </div>
+                  );
+                }
+                return units.map((unit, uIdx) => (
+                  <div
+                    key={unit.id || `unit-${uIdx}`}
+                    className="rounded-xl border border-slate-200 p-4 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="font-semibold text-sm text-slate-900">
+                        Unit {uIdx + 1}: {unit.title}
+                      </h4>
+                      <span className="text-[11px] font-mono text-slate-500">
+                        {unit.slides?.length ?? 0} slides
+                      </span>
+                    </div>
+                    {unit.slides && unit.slides.length > 0 ? (
+                      <div className="space-y-2">
+                        {unit.slides.map((slide, sIdx) => (
+                          <div
+                            key={slide.id || `slide-${uIdx}-${sIdx}`}
+                            className="rounded-lg bg-slate-50 border border-slate-200/80 p-3 space-y-1"
+                          >
+                            <p className="text-xs font-semibold text-slate-900">
+                              Slide {sIdx + 1}: {slide.title}
+                            </p>
+                            <p className="text-xs text-slate-700 whitespace-pre-wrap leading-relaxed">
+                              {slide.body}
+                            </p>
+                            {slide.speakerNotes && (
+                              <p className="text-[11px] text-slate-500 pt-1 border-t border-slate-200/70">
+                                <span className="font-medium">Lecturer Notes:</span>{' '}
+                                {slide.speakerNotes}
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5 text-xs text-slate-700 whitespace-pre-wrap">
+                        <p>{unit.content || 'Unit summary recorded.'}</p>
+                        {unit.keyTakeaways && (
+                          <p className="text-[11px] text-slate-600">
+                            <span className="font-medium">Key Takeaways:</span> {unit.keyTakeaways}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ));
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
     </div>
   );
 }

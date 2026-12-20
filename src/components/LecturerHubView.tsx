@@ -6,11 +6,18 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  Eye,
+  Lock,
+  Mail,
   MapPin,
+  MessageCircle,
+  Phone,
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
   Video,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -21,6 +28,13 @@ import {
   fetchStudentBookings,
 } from '../lib/supabase';
 import type { Institution, Profile, Program } from '../utils/academic';
+import {
+  buildWhatsAppHref,
+  formatTeachingModeLabel,
+  isSafeHttpOrRelativeImageUrl,
+  normalizeAvailabilityText,
+  normalizeCoursesTaughtTags,
+} from '../utils/lecturerOnboarding';
 import {
   filterLecturerDirectory,
   formatBookingStatusLabel,
@@ -36,10 +50,36 @@ import {
   type RankedLecturer,
   type TuitionBooking,
 } from '../utils/tuition';
+import {
+  fetchMarketplaceApprovedLecturers,
+  fetchMyStudentTuitionBookings,
+  type TuitionBookingExtended,
+} from '../utils/tuitionApi';
 import { BookTuitionModal } from './BookTuitionModal';
+import { InitialsAvatar } from './InitialsAvatar';
 
 interface LecturerHubViewProps {
   profile: Profile;
+}
+
+const TRACKER_STEPS = [
+  { key: 'awaiting_payment_verification', label: 'Awaiting Verification' },
+  { key: 'paid_awaiting_lecturer', label: 'Payment Verified' },
+  { key: 'confirmed', label: 'Confirmed' },
+  { key: 'completed', label: 'Completed' },
+] as const;
+
+function getTrackerStepIndex(status: string): number {
+  switch ((status || '').toLowerCase()) {
+    case 'completed':
+      return 3;
+    case 'confirmed':
+      return 2;
+    case 'paid_awaiting_lecturer':
+      return 1;
+    default:
+      return 0;
+  }
 }
 
 export function LecturerHubView({ profile }: LecturerHubViewProps) {
@@ -49,7 +89,7 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
   const [institutions, setInstitutions] = useState<Institution[]>([]);
   const [programs, setPrograms] = useState<Program[]>([]);
   const [preferredCourseCodes, setPreferredCourseCodes] = useState<string[]>([]);
-  const [myBookings, setMyBookings] = useState<TuitionBooking[]>([]);
+  const [myBookings, setMyBookings] = useState<TuitionBookingExtended[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -61,6 +101,7 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
   const [maxRateFilter, setMaxRateFilter] = useState('');
 
   const [selectedLecturer, setSelectedLecturer] = useState<RankedLecturer | null>(null);
+  const [profileDrawerEntry, setProfileDrawerEntry] = useState<RankedLecturer | null>(null);
   const [copiedBookingId, setCopiedBookingId] = useState<string | null>(null);
   const [actingBookingId, setActingBookingId] = useState<string | null>(null);
   const [attendanceMap, setAttendanceMap] = useState<Record<string, BookingAttendanceRecord>>(
@@ -71,18 +112,29 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
     setLoading(true);
     setErrorMessage(null);
     try {
-      const [directory, catalog, bookings, accessibleResources] = await Promise.all([
-        fetchLecturerDirectoryData(),
-        fetchInstitutionsAndPrograms(),
-        fetchStudentBookings(profile.id),
-        fetchAllAccessibleResources().catch(() => []),
-      ]);
+      const [apiLecturers, directory, catalog, apiBookings, accessibleResources] =
+        await Promise.all([
+          fetchMarketplaceApprovedLecturers().catch(() => null),
+          fetchLecturerDirectoryData().catch(() => ({ lecturers: [], courses: [] })),
+          fetchInstitutionsAndPrograms(),
+          fetchMyStudentTuitionBookings().catch(() => null),
+          fetchAllAccessibleResources().catch(() => []),
+        ]);
 
-      setLecturers(directory.lecturers);
+      setLecturers(
+        apiLecturers && apiLecturers.length > 0 ? apiLecturers : directory.lecturers
+      );
       setCourses(directory.courses);
       setInstitutions(catalog.institutions);
       setPrograms(catalog.programs);
-      setMyBookings(bookings);
+
+      if (apiBookings !== null) {
+        setMyBookings(apiBookings);
+      } else {
+        const fallbackBookings = await fetchStudentBookings(profile.id).catch(() => []);
+        setMyBookings(fallbackBookings);
+      }
+
       setPreferredCourseCodes(
         Array.from(
           new Set(
@@ -129,6 +181,16 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
     [rankedLecturers, search, institutionFilter, courseFilter, maxRateFilter]
   );
 
+  const recommendedLecturers = useMemo(
+    () => filteredLecturers.filter((entry) => entry.isTopMatch),
+    [filteredLecturers]
+  );
+
+  const otherLecturers = useMemo(
+    () => filteredLecturers.filter((entry) => !entry.isTopMatch),
+    [filteredLecturers]
+  );
+
   const handleCopyLocation = async (bookingId: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -151,7 +213,9 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
     setAttendanceMap(updatedMap);
     try {
       await completeTuitionBookingAndRecordCommission(booking.id);
-      const refreshed = await fetchStudentBookings(profile.id);
+      const refreshed = await fetchMyStudentTuitionBookings().catch(() =>
+        fetchStudentBookings(profile.id)
+      );
       setMyBookings(refreshed);
       setBookingBanner(
         `Attendance confirmed for ${booking.course_code} and session marked completed.`
@@ -177,6 +241,180 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
     );
   };
 
+  const renderLecturerCard = (entry: RankedLecturer) => {
+    const { lecturer } = entry;
+    const displayName = lecturer.full_name || lecturer.username;
+    const expYears =
+      lecturer.years_of_experience !== null &&
+      lecturer.years_of_experience !== undefined
+        ? `${lecturer.years_of_experience} yrs experience`
+        : null;
+    const baseDurHours = Math.max(0.5, (entry.defaultDurationMins || 60) / 60);
+    const hourlyRate =
+      entry.sessionRateZmw > 0
+        ? Math.round((entry.sessionRateZmw / baseDurHours) * 100) / 100
+        : 0;
+    const courseTags = normalizeCoursesTaughtTags(
+      lecturer.courses_taught ?? lecturer.teachable_courses
+    );
+
+    return (
+      <article
+        key={lecturer.id}
+        data-testid={`lecturer-card-${lecturer.id}`}
+        className={`bg-white rounded-xl p-6 flex flex-col justify-between gap-5 border ${
+          entry.isTopMatch
+            ? 'border-[#1E3A5F]/40 ring-1 ring-[#1E3A5F]/10'
+            : 'border-slate-200'
+        }`}
+      >
+        <div className="space-y-3">
+          {entry.isTopMatch && (
+            <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1E3A5F]">
+              <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Recommended for You · {entry.matchReasons.join(' · ')}</span>
+            </p>
+          )}
+
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <InitialsAvatar
+                name={displayName}
+                id={lecturer.id}
+                avatarUrl={
+                  isSafeHttpOrRelativeImageUrl(lecturer.avatar_url)
+                    ? lecturer.avatar_url
+                    : null
+                }
+                size="lg"
+              />
+              <div className="min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setProfileDrawerEntry(entry)}
+                  className="font-display text-lg font-semibold text-slate-900 hover:text-[#1E3A5F] hover:underline text-left"
+                >
+                  {displayName}
+                </button>
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
+                  <span className="font-medium text-slate-800">
+                    {entry.institutionDisplay}
+                  </span>
+                  {(lecturer.program_name || entry.program?.name) && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{lecturer.program_name || entry.program?.name}</span>
+                    </>
+                  )}
+                  {lecturer.teaching_mode && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{formatTeachingModeLabel(lecturer.teaching_mode)}</span>
+                    </>
+                  )}
+                  {expYears && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums">{expYears}</span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="shrink-0 text-xs font-medium">
+              <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-emerald-800 whitespace-nowrap">
+                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Verified</span>
+              </span>
+            </div>
+          </div>
+
+          <p className="text-sm text-slate-700 leading-relaxed">
+            {lecturer.qualifications || 'Verified academic lecturer credentials on file.'}
+            {lecturer.specialization ? ` · ${lecturer.specialization}` : ''}
+          </p>
+
+          {normalizeAvailabilityText(lecturer.availability) && (
+            <p className="flex items-start gap-1.5 text-xs text-slate-600">
+              <CalendarClock className="h-3.5 w-3.5 text-[#1E3A5F] shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{normalizeAvailabilityText(lecturer.availability)}</span>
+            </p>
+          )}
+
+          {/* Courses Taught */}
+          <div className="pt-1">
+            <p className="text-xs font-medium text-slate-500 mb-1.5">Courses Taught</p>
+            {entry.courses.length > 0 || courseTags.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5 text-xs">
+                {entry.courses.map((course) => (
+                  <span
+                    key={course.id}
+                    className="rounded-md bg-slate-100 px-2 py-0.5 text-slate-800"
+                  >
+                    <span className="font-mono font-medium text-slate-900">
+                      {course.course_code}
+                    </span>{' '}
+                    <span className="text-slate-600">({course.course_title})</span>
+                  </span>
+                ))}
+                {courseTags
+                  .filter(
+                    (tag) =>
+                      !entry.courses.some(
+                        (c) => c.course_code.toLowerCase() === tag.toLowerCase()
+                      )
+                  )
+                  .map((tag) => (
+                    <span
+                      key={`${lecturer.id}-tag-${tag}`}
+                      className="rounded-md bg-slate-100 px-2 py-0.5 font-medium text-slate-800"
+                    >
+                      {tag}
+                    </span>
+                  ))}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">
+                General tutoring within{' '}
+                {lecturer.program_name || entry.program?.name || entry.institutionDisplay}
+              </p>
+            )}
+          </div>
+        </div>
+
+        <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="font-display text-lg font-semibold text-slate-900 tabular-nums">
+              {hourlyRate > 0 ? `${formatZmw(hourlyRate)} / hr` : 'Rate TBD'}
+            </p>
+            <p className="text-xs text-slate-500">
+              {formatTeachingModeLabel(lecturer.teaching_mode)}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setProfileDrawerEntry(entry)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+            >
+              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>View Profile</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedLecturer(entry)}
+              className="rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+            >
+              Book Session
+            </button>
+          </div>
+        </div>
+      </article>
+    );
+  };
+
   return (
     <div className="space-y-6">
       {/* Header & Sub-tabs */}
@@ -186,7 +424,7 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
             Lecturer Hub
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Verified, admin-approved academic lecturers prioritized by your university, program, and courses.
+            Verified, admin-approved lecturers matched to your program and courses. Tuition bookings are billed separately from your ZMW 30 monthly subscription and paid short courses.
           </p>
         </div>
 
@@ -294,7 +532,7 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search lecturer or topic…"
+                placeholder="Search lecturer, program, or topic…"
                 className="w-full rounded-lg border border-slate-300 bg-white pl-10 pr-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
               />
             </div>
@@ -336,7 +574,7 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
 
             <div>
               <label htmlFor="lecturer-max-rate" className="sr-only">
-                Maximum fee per session (ZMW)
+                Maximum fee per hour (ZMW)
               </label>
               <input
                 id="lecturer-max-rate"
@@ -345,7 +583,7 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
                 step="10"
                 value={maxRateFilter}
                 onChange={(e) => setMaxRateFilter(e.target.value)}
-                placeholder="Max fee (ZMW)"
+                placeholder="Max fee / hr (ZMW)"
                 className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 tabular-nums placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
               />
             </div>
@@ -376,125 +614,33 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              {filteredLecturers.map((entry) => {
-                const { lecturer } = entry;
-                const displayName = lecturer.full_name || lecturer.username;
-                const expYears =
-                  lecturer.years_of_experience !== null &&
-                  lecturer.years_of_experience !== undefined
-                    ? `${lecturer.years_of_experience} yrs experience`
-                    : null;
+            <div className="space-y-6">
+              {recommendedLecturers.length > 0 && (
+                <div className="space-y-3">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      Recommended for You ({recommendedLecturers.length})
+                    </h2>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                    {recommendedLecturers.map(renderLecturerCard)}
+                  </div>
+                </div>
+              )}
 
-                return (
-                  <article
-                    key={lecturer.id}
-                    data-testid={`lecturer-card-${lecturer.id}`}
-                    className={`bg-white rounded-xl p-6 flex flex-col justify-between gap-5 border ${
-                      entry.isTopMatch
-                        ? 'border-[#1E3A5F]/45'
-                        : 'border-slate-200'
-                    }`}
-                  >
-                    <div className="space-y-3">
-                      {entry.isTopMatch && (
-                        <p className="text-xs font-medium text-[#1E3A5F]">
-                          Recommended Match · {entry.matchReasons.join(' · ')}
-                        </p>
-                      )}
-
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <h2 className="font-display text-lg font-semibold text-slate-900">
-                            {displayName}
-                          </h2>
-                          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
-                            <span className="font-medium text-slate-800">
-                              {entry.institutionDisplay}
-                            </span>
-                            {expYears && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className="tabular-nums">{expYears}</span>
-                              </>
-                            )}
-                            {entry.program && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span>{entry.program.name}</span>
-                              </>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="shrink-0 text-xs font-medium">
-                          <span className="inline-flex items-center gap-1 text-emerald-700 whitespace-nowrap">
-                            <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                            <span>Verified Lecturer</span>
-                          </span>
-                        </div>
-                      </div>
-
-                      <p className="text-sm text-slate-700 leading-relaxed">
-                        {lecturer.qualifications || 'Verified academic lecturer credentials on file.'}
-                      </p>
-
-                      {/* Eligible Courses */}
-                      <div className="pt-1">
-                        <p className="text-xs font-medium text-slate-500 mb-1">
-                          Eligible Courses
-                        </p>
-                        {entry.courses.length > 0 ? (
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-800">
-                            {entry.courses.map((course, idx) => (
-                              <React.Fragment key={course.id}>
-                                {idx > 0 && (
-                                  <span className="text-slate-300" aria-hidden="true">
-                                    ·
-                                  </span>
-                                )}
-                                <span>
-                                  <span className="font-mono font-medium text-slate-900">
-                                    {course.course_code}
-                                  </span>{' '}
-                                  <span className="text-slate-600">
-                                    ({course.course_title})
-                                  </span>
-                                </span>
-                              </React.Fragment>
-                            ))}
-                          </div>
-                        ) : (
-                          <p className="text-xs text-slate-500">
-                            General tutoring within {entry.program?.name || entry.institutionDisplay}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="pt-4 border-t border-slate-100 flex items-center justify-between gap-4">
-                      <div>
-                        <p className="font-display text-lg font-semibold text-slate-900 tabular-nums">
-                          {entry.sessionRateZmw > 0
-                            ? formatZmw(entry.sessionRateZmw)
-                            : 'Rate TBD'}
-                        </p>
-                        <p className="text-xs text-slate-500 tabular-nums">
-                          {entry.defaultDurationMins} mins default session
-                        </p>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => setSelectedLecturer(entry)}
-                        className="rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
-                      >
-                        Book Session
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
+              {otherLecturers.length > 0 && (
+                <div className="space-y-3">
+                  {recommendedLecturers.length > 0 && (
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      All Verified Lecturers ({otherLecturers.length})
+                    </h2>
+                  )}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                    {otherLecturers.map(renderLecturerCard)}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </>
@@ -503,7 +649,7 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
         <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
             <h2 className="font-display text-base font-semibold text-slate-900">
-              Your Tuition Session Requests
+              Your Tuition Bookings
             </h2>
             <span className="text-xs font-mono text-slate-500 tabular-nums">
               {myBookings.length} total
@@ -517,7 +663,7 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
                 No tuition bookings yet
               </p>
               <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
-                Browse matched lecturers in Find Lecturers and schedule your first 1-on-1 session.
+                Browse verified lecturers in Find Lecturers and submit your first booking request.
               </p>
               <button
                 type="button"
@@ -531,20 +677,31 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
             <div className="divide-y divide-slate-100">
               {myBookings.map((booking) => {
                 const mode = normalizeSessionMode(booking.session_mode);
+                const statusLower = String(booking.status || '').toLowerCase();
+                const isCancelledOrDeclined =
+                  statusLower === 'cancelled' || statusLower === 'declined';
+                const isUnlocked = statusLower === 'confirmed' || statusLower === 'completed';
+                const stepIdx = getTrackerStepIndex(statusLower);
                 const safeUrl = getSafeExternalHttpUrl(booking.meeting_link_or_location);
                 const rawLocation = (booking.meeting_link_or_location ?? '').trim();
                 const attendance = attendanceMap[booking.id];
                 const busy = actingBookingId === booking.id;
                 const lecturerLabel =
                   booking.lecturer?.full_name || booking.lecturer?.username || 'Lecturer';
+                const lectEmail = booking.lecturer?.email ?? null;
+                const lectPhone = booking.lecturer?.phone_number ?? null;
+                const lectWaHref = buildWhatsAppHref(
+                  lectPhone,
+                  `Hello ${lecturerLabel}, following up on my confirmed My Scholar tuition session for ${booking.course_code}.`
+                );
 
                 return (
                   <article
                     key={booking.id}
                     data-testid={`student-booking-${booking.id}`}
-                    className="p-5 sm:px-6 space-y-3"
+                    className="p-5 sm:px-6 space-y-4"
                   >
-                    <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                    <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-3">
                       <div className="space-y-1.5 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-mono text-sm font-semibold text-slate-900">
@@ -568,14 +725,16 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
                             <span>{formatSessionModeLabel(mode)}</span>
                           </span>
                           <span
-                            className={`inline-block rounded-md px-2 py-0.5 text-xs font-medium ${
-                              booking.status === 'completed'
-                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                                : booking.status === 'confirmed'
-                                ? 'bg-blue-50 text-[#1E3A5F] border border-blue-200'
-                                : booking.status === 'cancelled'
-                                ? 'bg-red-50 text-red-700 border border-red-200'
-                                : 'bg-amber-50 text-amber-900 border border-amber-200'
+                            className={`inline-block rounded-md px-2 py-0.5 text-xs font-medium border ${
+                              statusLower === 'completed'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : statusLower === 'confirmed'
+                                  ? 'bg-blue-50 text-[#1E3A5F] border-blue-200'
+                                  : isCancelledOrDeclined
+                                    ? 'bg-red-50 text-red-700 border-red-200'
+                                    : statusLower === 'paid_awaiting_lecturer'
+                                      ? 'bg-sky-50 text-sky-900 border-sky-200'
+                                      : 'bg-amber-50 text-amber-900 border-amber-200'
                             }`}
                           >
                             {formatBookingStatusLabel(booking.status)}
@@ -585,13 +744,28 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
                         <p className="text-xs text-slate-600 tabular-nums">
                           {new Date(booking.session_date).toLocaleString()} · {booking.duration_mins}{' '}
                           mins ·{' '}
-                          <span className="font-mono font-medium text-slate-900">
+                          <span className="font-mono font-semibold text-slate-900">
                             {formatZmw(booking.gross_amount_zmw)}
                           </span>
+                          {booking.payment_reference && (
+                            <>
+                              {' · '}
+                              <span className="font-mono text-[#1E3A5F]">
+                                Ref: {booking.payment_reference}
+                              </span>
+                            </>
+                          )}
                         </p>
+
+                        {booking.topic_note && (
+                          <p className="text-xs text-slate-700">
+                            <span className="font-medium text-slate-900">Topic:</span>{' '}
+                            {booking.topic_note}
+                          </p>
+                        )}
                       </div>
 
-                      {booking.status === 'confirmed' && (
+                      {statusLower === 'confirmed' && (
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
                           <button
                             type="button"
@@ -601,7 +775,7 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>
-                              {busy ? 'Confirming…' : 'Mark Attended / Confirm Completion'}
+                              {busy ? 'Confirming…' : 'Mark Attended'}
                             </span>
                           </button>
                           <button
@@ -611,58 +785,150 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
                             className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 whitespace-nowrap"
                           >
                             <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Report No-Show</span>
+                            <span>Report Issue</span>
                           </button>
                         </div>
                       )}
                     </div>
 
-                    {/* Confirmed Session Link / Location / Pending Placeholder */}
-                    {booking.status === 'confirmed' && (
-                      <div className="rounded-lg border border-slate-200 bg-[#F8F9FB] px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
-                        {safeUrl ? (
-                          <>
-                            <div className="min-w-0">
-                              <p className="text-xs font-medium text-slate-800">
-                                Session Link Ready
-                              </p>
-                              <p className="text-xs text-slate-600 truncate">{safeUrl}</p>
-                            </div>
-                            <a
-                              href={safeUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#162C49] whitespace-nowrap shrink-0"
+                    {/* Visual Booking Status Tracker */}
+                    {!isCancelledOrDeclined && (
+                      <ol
+                        aria-label="Booking progress"
+                        className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1"
+                      >
+                        {TRACKER_STEPS.map((step, i) => {
+                          const done = i < stepIdx;
+                          const active = i === stepIdx;
+                          return (
+                            <li
+                              key={step.key}
+                              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
+                                done
+                                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                                  : active
+                                    ? 'border-[#1E3A5F] bg-[#1E3A5F]/5 text-[#1E3A5F]'
+                                    : 'border-slate-200 bg-slate-50 text-slate-400'
+                              }`}
                             >
-                              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Join Session</span>
-                            </a>
-                          </>
-                        ) : rawLocation ? (
-                          <>
-                            <div className="min-w-0">
-                              <p className="text-xs font-medium text-slate-800">
-                                Session Location &amp; Instructions
-                              </p>
-                              <p className="text-xs text-slate-700 mt-0.5">{rawLocation}</p>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => handleCopyLocation(booking.id, rawLocation)}
-                              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
-                            >
-                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>
-                                {copiedBookingId === booking.id ? 'Copied!' : 'Copy Details'}
-                              </span>
-                            </button>
-                          </>
-                        ) : (
-                          <p className="text-xs text-amber-900">
-                            Lecturer hasn&apos;t added the session link yet
-                          </p>
+                              <CheckCircle2
+                                className={`h-3.5 w-3.5 shrink-0 ${
+                                  done
+                                    ? 'text-emerald-600'
+                                    : active
+                                      ? 'text-[#1E3A5F]'
+                                      : 'text-slate-300'
+                                }`}
+                                aria-hidden="true"
+                              />
+                              <span className="truncate">{step.label}</span>
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    )}
+
+                    {/* Contact unlock gate vs unlocked contact & meeting link */}
+                    {isUnlocked ? (
+                      <div className="rounded-xl border border-slate-200 bg-[#F8F9FB] p-4 space-y-3">
+                        {/* Meeting link / venue */}
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                          {safeUrl ? (
+                            <>
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-900">
+                                  Session Link Ready
+                                </p>
+                                <p className="text-xs text-slate-600 truncate">{safeUrl}</p>
+                              </div>
+                              <a
+                                href={safeUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#162C49] whitespace-nowrap shrink-0"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Join Session</span>
+                              </a>
+                            </>
+                          ) : rawLocation && !rawLocation.startsWith('Topic:') ? (
+                            <>
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-900">
+                                  Session Venue &amp; Instructions
+                                </p>
+                                <p className="text-xs text-slate-700 mt-0.5">{rawLocation}</p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyLocation(booking.id, rawLocation)}
+                                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                              >
+                                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>
+                                  {copiedBookingId === booking.id ? 'Copied!' : 'Copy Details'}
+                                </span>
+                              </button>
+                            </>
+                          ) : (
+                            <p className="text-xs text-amber-900">
+                              Lecturer hasn&apos;t added the session link or venue yet — you can reach out directly below.
+                            </p>
+                          )}
+                        </div>
+
+                        {/* Unlocked Direct Contact */}
+                        {(lectEmail || lectPhone) && (
+                          <div className="border-t border-slate-200 pt-2.5 flex flex-wrap items-center gap-3 text-xs">
+                            <span className="font-semibold text-slate-700">Lecturer Contact:</span>
+                            {lectEmail && (
+                              <a
+                                href={`mailto:${lectEmail}`}
+                                className="inline-flex items-center gap-1 text-[#1E3A5F] font-medium hover:underline"
+                              >
+                                <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{lectEmail}</span>
+                              </a>
+                            )}
+                            {lectPhone && (
+                              <a
+                                href={`tel:${lectPhone.replace(/\s+/g, '')}`}
+                                className="inline-flex items-center gap-1 font-mono text-slate-800 hover:text-[#1E3A5F] hover:underline"
+                              >
+                                <Phone className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{lectPhone}</span>
+                              </a>
+                            )}
+                            {lectWaHref && (
+                              <a
+                                href={lectWaHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 rounded-md bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800"
+                              >
+                                <MessageCircle className="h-3 w-3" aria-hidden="true" />
+                                <span>WhatsApp</span>
+                              </a>
+                            )}
+                          </div>
                         )}
                       </div>
+                    ) : !isCancelledOrDeclined ? (
+                      <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+                        <Lock className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                        <span>
+                          {statusLower === 'paid_awaiting_lecturer'
+                            ? 'Payment verified! Lecturer direct contact & meeting link unlock as soon as they accept your booking.'
+                            : 'Pending admin payment verification. Direct contact & session link unlock after verification and lecturer acceptance.'}
+                        </span>
+                      </div>
+                    ) : null}
+
+                    {booking.lecturer_note && (
+                      <p className="text-xs text-slate-700">
+                        <span className="font-medium text-slate-900">Lecturer Note:</span>{' '}
+                        {booking.lecturer_note}
+                      </p>
                     )}
 
                     {(attendance?.studentAttendedAt || attendance?.disputeNote) && (
@@ -684,6 +950,210 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
         </section>
       )}
 
+      {/* Lecturer Profile Drawer */}
+      {profileDrawerEntry && (() => {
+        const { lecturer } = profileDrawerEntry;
+        const displayName = lecturer.full_name || lecturer.username;
+        const courseTags = normalizeCoursesTaughtTags(
+          lecturer.courses_taught ?? lecturer.teachable_courses
+        );
+        const baseDurHours = Math.max(0.5, (profileDrawerEntry.defaultDurationMins || 60) / 60);
+        const hourlyRate =
+          profileDrawerEntry.sessionRateZmw > 0
+            ? Math.round((profileDrawerEntry.sessionRateZmw / baseDurHours) * 100) / 100
+            : 0;
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${displayName} Profile`}
+            className="fixed inset-0 z-50 flex justify-end bg-slate-950/60"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setProfileDrawerEntry(null);
+            }}
+          >
+            <div className="w-full max-w-xl bg-white h-full overflow-y-auto shadow-2xl border-l border-slate-200 flex flex-col">
+              <div className="sticky top-0 z-10 bg-white px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-4">
+                <div className="flex items-start gap-3.5 min-w-0">
+                  <InitialsAvatar
+                    name={displayName}
+                    id={lecturer.id}
+                    avatarUrl={
+                      isSafeHttpOrRelativeImageUrl(lecturer.avatar_url)
+                        ? lecturer.avatar_url
+                        : null
+                    }
+                    size="lg"
+                  />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-display text-lg font-semibold text-slate-900">
+                        {displayName}
+                      </h3>
+                      <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                        <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                        <span>Verified Lecturer</span>
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      {profileDrawerEntry.institutionDisplay}
+                      {lecturer.program_name || profileDrawerEntry.program?.name
+                        ? ` · ${lecturer.program_name || profileDrawerEntry.program?.name}`
+                        : ''}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Close lecturer profile drawer"
+                  onClick={() => setProfileDrawerEntry(null)}
+                  className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <div className="p-6 space-y-5 flex-1">
+                <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-200 bg-[#F8F9FB] p-4 text-xs">
+                  <div>
+                    <p className="text-slate-500 font-medium">Hourly Rate</p>
+                    <p className="mt-1 font-display text-lg font-semibold text-slate-900 tabular-nums">
+                      {hourlyRate > 0 ? `${formatZmw(hourlyRate)} / hr` : 'Rate TBD'}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500 font-medium">Teaching Mode</p>
+                    <p className="mt-1 text-sm font-semibold text-slate-900">
+                      {formatTeachingModeLabel(lecturer.teaching_mode)}
+                    </p>
+                  </div>
+                </div>
+
+                {lecturer.bio && (
+                  <div>
+                    <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+                      About
+                    </h4>
+                    <p className="text-sm text-slate-800 leading-relaxed whitespace-pre-wrap">
+                      {lecturer.bio}
+                    </p>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="rounded-xl border border-slate-200 p-4">
+                    <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                      Qualifications
+                    </h4>
+                    <p className="text-sm text-slate-800">
+                      {lecturer.qualifications || 'Verified credentials on file.'}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 p-4">
+                    <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                      Specialization
+                    </h4>
+                    <p className="text-sm text-slate-800">
+                      {lecturer.specialization || 'General academic tuition'}
+                    </p>
+                  </div>
+                </div>
+
+                {lecturer.teaching_experience_summary && (
+                  <div className="rounded-xl border border-slate-200 p-4">
+                    <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                      Teaching Experience
+                    </h4>
+                    <p className="text-sm text-slate-800 leading-relaxed">
+                      {lecturer.teaching_experience_summary}
+                    </p>
+                  </div>
+                )}
+
+                {normalizeAvailabilityText(lecturer.availability) && (
+                  <div className="rounded-xl border border-slate-200 p-4 flex items-start gap-2.5">
+                    <CalendarClock className="h-4 w-4 text-[#1E3A5F] mt-0.5 shrink-0" aria-hidden="true" />
+                    <div>
+                      <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                        Weekly Availability
+                      </h4>
+                      <p className="mt-1 text-sm text-slate-800">
+                        {normalizeAvailabilityText(lecturer.availability)}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
+                    Courses Taught
+                  </h4>
+                  {profileDrawerEntry.courses.length > 0 || courseTags.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5 text-xs">
+                      {profileDrawerEntry.courses.map((c) => (
+                        <span
+                          key={c.id}
+                          className="rounded-md bg-slate-100 px-2.5 py-1 text-slate-800"
+                        >
+                          <span className="font-mono font-semibold">{c.course_code}</span>{' '}
+                          <span>({c.course_title})</span>
+                        </span>
+                      ))}
+                      {courseTags
+                        .filter(
+                          (tag) =>
+                            !profileDrawerEntry.courses.some(
+                              (c) => c.course_code.toLowerCase() === tag.toLowerCase()
+                            )
+                        )
+                        .map((tag) => (
+                          <span
+                            key={`drawer-tag-${tag}`}
+                            className="rounded-md bg-slate-100 px-2.5 py-1 font-medium text-slate-800"
+                          >
+                            {tag}
+                          </span>
+                        ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-500">No specific courses tagged yet.</p>
+                  )}
+                </div>
+
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 flex items-center gap-2 text-xs text-slate-600">
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                  <span>
+                    Direct phone, email, and meeting link unlock after payment verification and lecturer confirmation.
+                  </span>
+                </div>
+              </div>
+
+              <div className="sticky bottom-0 bg-white border-t border-slate-200 px-6 py-4 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setProfileDrawerEntry(null)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = profileDrawerEntry;
+                    setProfileDrawerEntry(null);
+                    setSelectedLecturer(target);
+                  }}
+                  className="rounded-lg bg-[#1E3A5F] px-5 py-2 text-sm font-medium text-white hover:bg-[#162C49]"
+                >
+                  Book Session
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       <BookTuitionModal
         open={Boolean(selectedLecturer)}
         entry={selectedLecturer}
@@ -692,10 +1162,13 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
         onBooked={(created, topicNote) => {
           setMyBookings((prev) => [created, ...prev]);
           setSelectedLecturer(null);
+          setActiveTab('bookings');
           setBookingBanner(
-            `Booking request submitted for ${created.course_code} (${formatZmw(
+            `Booking submitted for ${created.course_code} (${formatZmw(
               created.gross_amount_zmw
-            )})${topicNote ? ` — Note: "${topicNote}"` : ''}.`
+            )}) — Ref: ${created.payment_reference ?? 'pending'}${
+              topicNote ? ` · Topic saved.` : '.'
+            } Access unlocks once admin verifies your Mobile Money payment.`
           );
         }}
       />

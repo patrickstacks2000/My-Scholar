@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, BookOpen, Loader2, Plus, Sparkles, Upload } from 'lucide-react';
+import { ArrowDown, ArrowUp, BookOpen, Loader2, Plus, RefreshCw, Sparkles, Upload } from 'lucide-react';
+import { cachedAsync, invalidateClientCache } from '../utils/clientCache';
 import { extractPdfText } from '../utils/pdfExtractor';
 import { courseApi, type StudioAssessment, type StudioCourse, type StudioModule, type StudioQuestion } from '../utils/courseStudioApi';
 import type { Profile } from '../utils/academic';
@@ -51,11 +52,18 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
 
   const selectedCourse = useMemo(() => courses.find((course) => course.id === courseId) ?? null, [courses, courseId]);
 
-  const loadCourses = async () => {
+  const studioCacheKey = `lecturer:studio_courses:${profile.id}`;
+
+  const loadCourses = async (forceRefresh: boolean = false) => {
     setLoading(true);
     setError('');
     try {
-      const response = await courseApi<{ courses: StudioCourse[] }>('/api/lecturer/courses');
+      const response = await cachedAsync(
+        studioCacheKey,
+        60_000,
+        () => courseApi<{ courses: StudioCourse[] }>('/api/lecturer/courses'),
+        { forceRefresh }
+      );
       setCourses(response.courses);
       if (!courseId && response.courses[0]) selectCourse(response.courses[0]);
     } catch (reason) {
@@ -79,7 +87,7 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
   };
 
   useEffect(() => {
-    void loadCourses();
+    void loadCourses(false);
   }, [profile.id]);
 
   const saveCourse = async (event: React.FormEvent) => {
@@ -102,6 +110,8 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
           body: JSON.stringify(body),
         });
         setCourses((items) => items.map((item) => item.id === courseId ? { ...item, ...course } : item));
+        invalidateClientCache(studioCacheKey);
+        invalidateClientCache('short_courses:catalog');
         setMessage('Course details saved.');
       } else {
         const { course } = await courseApi<{ course: StudioCourse }>('/api/lecturer/courses', {
@@ -111,6 +121,8 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
         const fullCourse = { ...course, modules: [], assessments: [] };
         setCourses((items) => [fullCourse, ...items]);
         selectCourse(fullCourse);
+        invalidateClientCache(studioCacheKey);
+        invalidateClientCache('short_courses:catalog');
         window.history.replaceState(null, '', '/lecturer/courses');
         setMessage('Course draft created. Add modules and assessments before publishing.');
       }
@@ -362,10 +374,21 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
 
   return (
     <main className="mx-auto max-w-6xl space-y-6 p-5 sm:p-8">
-      <header>
-        <p className="text-xs font-semibold uppercase tracking-widest text-[#1E3A5F]">Lecturer workspace</p>
-        <h1 className="mt-1 font-display text-3xl font-semibold text-slate-900">Course &amp; Assessment Studio</h1>
-        <p className="mt-2 text-sm text-slate-600">Create short courses, upload materials, and prepare assessed learning.</p>
+      <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-widest text-[#1E3A5F]">Lecturer workspace</p>
+          <h1 className="mt-1 font-display text-3xl font-semibold text-slate-900">Course &amp; Assessment Studio</h1>
+          <p className="mt-2 text-sm text-slate-600">Create short courses, upload materials, and prepare assessed learning.</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadCourses(true)}
+          disabled={loading}
+          className="inline-flex items-center gap-2 self-start rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 sm:self-auto"
+        >
+          <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+          <span>Refresh</span>
+        </button>
       </header>
       {error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
       {message && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{message}</p>}

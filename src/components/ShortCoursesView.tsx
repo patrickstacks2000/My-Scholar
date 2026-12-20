@@ -28,6 +28,7 @@ import {
   fetchMyShortCourseEnrollments,
   fetchShortCourses,
   generateShortCourseSlides,
+  generateShortCourseUnitsBatch,
   markPracticeExamShortAnswers,
   savePracticeAttempt,
   updateShortCourseModuleProgress,
@@ -44,6 +45,8 @@ import {
 import {
   canCreateShortCourses,
   computeEnrollmentProgress,
+  countCourseSlides,
+  estimateUnitReadMinutes,
   filterShortCourses,
   FINAL_EXAM_POLICY_BADGE,
   formatDifficultyLabel,
@@ -62,6 +65,8 @@ import {
   type ShortCourseSlide,
   type ShortCourseSlideSectionType,
 } from '../utils/shortCourses';
+import { downloadProtectedWorkbookPdf } from '../utils/courseStudioApi';
+import { hasRealWorkbookContent } from '../utils/workbookPdf';
 import { CatalogAssessmentsPanel } from './CatalogAssessmentsPanel';
 import { formatPendingVerificationReceipt } from '../utils/subscription';
 import { formatZmw } from '../utils/tuition';
@@ -71,6 +76,7 @@ import {
 } from '../utils/legalDocs';
 import { GeneralPaymentRequestForm } from './GeneralPaymentRequestForm';
 import { MarkdownContent } from './MarkdownContent';
+import { SlideStructuredBlocks } from './SlideBlocks';
 import { useAiCooldown } from '../utils/rateLimit';
 import {
   isRetryableAiError,
@@ -158,6 +164,12 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
   ]);
   const [creatingCourse, setCreatingCourse] = useState(false);
   const [generatingSlidesIdx, setGeneratingSlidesIdx] = useState<number | null>(null);
+  const [batchDurationWeeks, setBatchDurationWeeks] = useState<number>(3);
+  const [batchTargetUnits, setBatchTargetUnits] = useState<number>(6);
+  const [batchSlidesPerUnit, setBatchSlidesPerUnit] = useState<number>(6);
+  const [generatingBatch, setGeneratingBatch] = useState(false);
+  const [batchProgressText, setBatchProgressText] = useState<string | null>(null);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
 
   const allowCreate = canCreateShortCourses(profile);
   const savedCourses = useMemo(() => getSavedCoursesForProfile(profile), [profile]);
@@ -286,40 +298,50 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
     setSlideAskError(null);
   };
 
-  const handleDownloadWorkbook = (
+  const handleDownloadWorkbook = async (
     course: ShortCourse,
     mod: ShortCourseModule,
-    modIdx: number
+    modIdx: number,
+    _totalUnits: number
   ) => {
-    const outline =
-      mod.worksheetOutline ||
-      [
-        `# ${course.track_code || course.title} — Module ${modIdx + 1}: ${mod.title}`,
-        '',
-        mod.content,
-        '',
-        '## Key Takeaways',
-        mod.keyTakeaways,
-        '',
-        '## Practice Prompt',
-        mod.quizPrompt,
-        '',
-        '## Grading Rubric',
-        mod.quizRubric,
-      ]
-        .filter(Boolean)
-        .join('\n');
+    if (downloadingPdf || !hasRealWorkbookContent(mod)) {
+      return;
+    }
+    setErrorMessage(null);
+    setDownloadingPdf(true);
+    try {
+      await downloadProtectedWorkbookPdf(course.id, modIdx);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'Enroll in this course to download the full workbook.'
+      );
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
 
-    const blob = new Blob([outline], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    const prefix = (course.track_code || 'short-course').toLowerCase().replace(/[^a-z0-9-]+/g, '-');
-    link.download = `${prefix}-module-${modIdx + 1}-workbook.md`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+  const handleDownloadFullCourseWorkbook = async (
+    course: ShortCourse,
+    units: ShortCourseModule[]
+  ) => {
+    if (downloadingPdf || !units.some((u) => hasRealWorkbookContent(u))) {
+      return;
+    }
+    setErrorMessage(null);
+    setDownloadingPdf(true);
+    try {
+      await downloadProtectedWorkbookPdf(course.id);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'Enroll in this course to download the full workbook.'
+      );
+    } finally {
+      setDownloadingPdf(false);
+    }
   };
 
   const openSlideDeck = (course: ShortCourse, initialSlideIndex = 0) => {
@@ -558,8 +580,9 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
       const result = await generateShortCourseSlides({
         title: newTitle.trim(),
         summary: newSummary.trim() || targetMod.title,
-        moduleTitle: targetMod.title.trim() || `Module ${modIdx + 1}`,
-        durationWeeks: 3,
+        moduleTitle: targetMod.title.trim() || `Unit ${modIdx + 1}`,
+        durationWeeks: batchDurationWeeks,
+        slidesPerUnit: batchSlidesPerUnit,
       });
       setDraftModules((prev) =>
         prev.map((m, i) =>
@@ -584,6 +607,65 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
       );
     } finally {
       setGeneratingSlidesIdx(null);
+    }
+  };
+
+  const handleGenerateFullCourseBatches = async () => {
+    if (!newTitle.trim()) {
+      setErrorMessage('Enter the Short Course Title before generating full-course units.');
+      return;
+    }
+    setGeneratingBatch(true);
+    setErrorMessage(null);
+    setBatchProgressText(null);
+    try {
+      const collected: DraftModule[] = [];
+      const customTitles = draftModules.map((m) => m.title.trim());
+      let startIdx = 0;
+      while (startIdx < batchTargetUnits) {
+        const endNum = Math.min(batchTargetUnits, startIdx + 2);
+        setBatchProgressText(
+          `Generating Units ${startIdx + 1}–${endNum} of ${batchTargetUnits} (${batchSlidesPerUnit} slides each)…`
+        );
+        const batch = await generateShortCourseUnitsBatch({
+          title: newTitle.trim(),
+          summary: newSummary.trim() || newTitle.trim(),
+          durationWeeks: batchDurationWeeks,
+          totalUnits: batchTargetUnits,
+          unitStartIndex: startIdx,
+          unitBatchSize: 2,
+          slidesPerUnit: batchSlidesPerUnit,
+          unitTitles: customTitles,
+        });
+        batch.units.forEach((u) => {
+          collected.push({
+            id: u.id,
+            title: u.title,
+            content: u.content,
+            keyTakeaways: u.keyTakeaways,
+            quizPrompt: u.quizPrompt,
+            quizRubric: u.quizRubric,
+            slides: u.slides,
+            worksheetOutline: u.worksheetOutline,
+          });
+        });
+        if (batch.batchMeta.done || batch.batchMeta.nextUnitStartIndex === null) break;
+        startIdx = batch.batchMeta.nextUnitStartIndex;
+      }
+      if (collected.length > 0) {
+        setDraftModules(collected);
+        const totalSlides = collected.reduce((sum, u) => sum + (u.slides?.length ?? 0), 0);
+        setBatchProgressText(
+          `Generated ${collected.length} full units (${totalSlides} structured slides). Review and publish when ready.`
+        );
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to generate full-course units right now.'
+      );
+      setBatchProgressText(null);
+    } finally {
+      setGeneratingBatch(false);
     }
   };
 
@@ -701,6 +783,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
               const selected = idx === activeModuleIndex;
               const locked = idx >= 1 && !hasFullActiveCourseAccess;
               const slideCount = mod.slides?.length ?? 0;
+              const readMins = estimateUnitReadMinutes(mod);
               return (
                 <button
                   key={mod.id}
@@ -714,10 +797,11 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                 >
                   <div className="min-w-0 space-y-0.5">
                     <span className="line-clamp-2">{mod.title}</span>
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
-                      {slideCount > 0 && <span>{slideCount} slides</span>}
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-normal text-slate-500 tabular-nums">
+                      {slideCount > 0 && <span>{slideCount} slides ·</span>}
+                      <span>~{readMins} min read</span>
                       {!hasFullActiveCourseAccess && idx === 0 && (
-                        <span className="font-medium text-emerald-700">Free Preview (Slides 1–2)</span>
+                        <span className="font-medium text-emerald-700">· Free Preview</span>
                       )}
                     </div>
                   </div>
@@ -740,46 +824,91 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           {/* Active Module Slide Deck & Quiz */}
           <div className="lg:col-span-8 space-y-5">
             {currentMod ? (
-              <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-                  <div className="min-w-0">
-                    <p className="text-xs font-mono text-slate-500">
-                      MODULE {activeModuleIndex + 1} / {activeModules.length}
-                      {currentModSlides.length > 0 &&
-                        ` · SLIDE ${activeSlideIndex + 1} OF ${currentModSlides.length}`}
-                    </p>
-                    <h2 className="font-display text-xl font-semibold text-slate-900">
-                      {currentMod.title}
-                    </h2>
+              <section className="bg-white border border-slate-200 rounded-xl p-5 sm:p-8 space-y-5">
+                <div className="space-y-3 border-b border-slate-100 pb-5">
+                  <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                    <div
+                      className="h-full bg-[#1E3A5F] transition-all duration-300"
+                      style={{ width: `${slideProgressPct}%` }}
+                    />
                   </div>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-slate-500 tabular-nums">
+                        Unit {activeModuleIndex + 1}
+                        {currentModSlides.length > 0 &&
+                          ` · Slide ${activeSlideIndex + 1} of ${currentModSlides.length}`}
+                        {` · ~${estimateUnitReadMinutes(currentMod)} min read`}
+                      </p>
+                      <h2 className="mt-1 font-display text-xl sm:text-2xl font-semibold text-slate-900">
+                        {currentMod.title}
+                      </h2>
+                    </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    {!isSlideLocked && (currentMod.worksheetOutline || currentMod.content) && (
-                      <button
-                        type="button"
-                        onClick={() => handleDownloadWorkbook(activeCourse, currentMod, activeModuleIndex)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                      >
-                        <Download className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
-                        <span>Download Workbook</span>
-                      </button>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!hasFullActiveCourseAccess ? (
+                        <button
+                          type="button"
+                          disabled
+                          title="Enroll in this course to download the full workbook"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-xs font-medium text-slate-500 cursor-not-allowed whitespace-nowrap"
+                        >
+                          <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Enroll to Download</span>
+                        </button>
+                      ) : (
+                        <>
+                          {hasRealWorkbookContent(currentMod) && (
+                            <button
+                              type="button"
+                              disabled={downloadingPdf}
+                              onClick={() =>
+                                void handleDownloadWorkbook(
+                                  activeCourse,
+                                  currentMod,
+                                  activeModuleIndex,
+                                  activeModules.length
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <Download className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
+                              <span>{downloadingPdf ? 'Preparing PDF…' : 'Unit PDF Workbook'}</span>
+                            </button>
+                          )}
 
-                    {activeEnrollment && !isSlideLocked && (
-                      <button
-                        type="button"
-                        disabled={updatingProgress}
-                        onClick={() => handleToggleModuleComplete(currentMod)}
-                        className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
-                          isModDone
-                            ? 'border border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
-                            : 'bg-[#1E3A5F] text-white hover:bg-[#162C49]'
-                        }`}
-                      >
-                        <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                        <span>{isModDone ? 'Completed' : 'Mark Module Done'}</span>
-                      </button>
-                    )}
+                          {activeModules.some((u) => hasRealWorkbookContent(u)) && (
+                            <button
+                              type="button"
+                              disabled={downloadingPdf}
+                              onClick={() =>
+                                void handleDownloadFullCourseWorkbook(activeCourse, activeModules)
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E3A5F]/30 bg-[#1E3A5F]/5 px-3 py-2 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F]/10 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{downloadingPdf ? 'Preparing PDF…' : 'Full Course PDF'}</span>
+                            </button>
+                          )}
+                        </>
+                      )}
+
+                      {activeEnrollment && !isSlideLocked && (
+                        <button
+                          type="button"
+                          disabled={updatingProgress}
+                          onClick={() => handleToggleModuleComplete(currentMod)}
+                          className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
+                            isModDone
+                              ? 'border border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                              : 'bg-[#1E3A5F] text-white hover:bg-[#162C49]'
+                          }`}
+                        >
+                          <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                          <span>{isModDone ? 'Completed' : 'Mark Unit Done'}</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -848,25 +977,31 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                 ) : (
                   <>
                     {currentSlide ? (
-                      <div className="space-y-4">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="inline-flex items-center rounded-md border border-[#1E3A5F]/20 bg-[#1E3A5F]/5 px-2.5 py-0.5 text-xs font-semibold text-[#1E3A5F]">
+                      <div className="max-w-3xl mx-auto space-y-5">
+                        <div className="space-y-1.5">
+                          <p className="text-xs font-semibold uppercase tracking-wide text-[#1E3A5F]">
                             {SLIDE_SECTION_LABELS[currentSlide.sectionType] ?? 'Lesson Slide'}
-                          </span>
-                          <h3 className="font-display text-lg font-semibold text-slate-900">
+                          </p>
+                          <h3 className="font-display text-xl font-semibold text-slate-900 leading-snug">
                             {currentSlide.title}
                           </h3>
                         </div>
 
-                        <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-5 space-y-4">
-                          <MarkdownContent text={currentSlide.body} />
+                        <div className="rounded-xl border border-slate-200 border-l-4 border-l-[#1E3A5F] bg-slate-50/45 p-5 sm:p-6 space-y-4">
+                          <p className="text-xs font-semibold uppercase tracking-wide text-[#1E3A5F]">
+                            Core Concept Breakdown
+                          </p>
+                          <MarkdownContent
+                            text={currentSlide.body}
+                            className="text-[15px] text-slate-800 leading-relaxed space-y-3"
+                          />
 
                           {currentSlide.keyPoints.length > 0 && (
                             <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-2">
                               <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
-                                Key Slide Takeaways
+                                Key Takeaways
                               </p>
-                              <ul className="space-y-1.5 text-sm text-slate-800 list-disc pl-4">
+                              <ul className="space-y-1.5 text-sm text-slate-800 list-disc pl-5 leading-relaxed">
                                 {currentSlide.keyPoints.map((kp, kpIdx) => (
                                   <li key={kpIdx}>{kp}</li>
                                 ))}
@@ -875,15 +1010,17 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                           )}
                         </div>
 
+                        <SlideStructuredBlocks slide={currentSlide} />
+
                         {activeSlideIndex === 0 &&
                           (currentMod.learningObjectives?.length || currentMod.prerequisites?.length) && (
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                               {currentMod.learningObjectives && currentMod.learningObjectives.length > 0 && (
-                                <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-1.5">
-                                  <p className="text-xs font-semibold text-emerald-900">
-                                    Module Learning Objectives
+                                <div className="rounded-xl border border-emerald-200 border-l-4 border-l-[#059669] bg-emerald-50/50 p-4 space-y-2">
+                                  <p className="text-xs font-semibold uppercase tracking-wide text-emerald-900">
+                                    Unit Learning Objectives
                                   </p>
-                                  <ul className="space-y-1 text-xs text-emerald-950 list-disc pl-4">
+                                  <ul className="space-y-1 text-xs sm:text-sm text-emerald-950 list-disc pl-4 leading-relaxed">
                                     {currentMod.learningObjectives.map((obj, oIdx) => (
                                       <li key={oIdx}>{obj}</li>
                                     ))}
@@ -891,11 +1028,11 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                                 </div>
                               )}
                               {currentMod.prerequisites && currentMod.prerequisites.length > 0 && (
-                                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1.5">
-                                  <p className="text-xs font-semibold text-slate-800">
+                                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
+                                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-800">
                                     Prerequisites
                                   </p>
-                                  <ul className="space-y-1 text-xs text-slate-700 list-disc pl-4">
+                                  <ul className="space-y-1 text-xs sm:text-sm text-slate-700 list-disc pl-4 leading-relaxed">
                                     {currentMod.prerequisites.map((pre, pIdx) => (
                                       <li key={pIdx}>{pre}</li>
                                     ))}
@@ -906,15 +1043,16 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                           )}
 
                         {currentSlide.speakerNotes && (
-                          <div className="rounded-lg border border-slate-200 bg-white">
+                          <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
                             <button
                               type="button"
+                              aria-expanded={showSpeakerNotes}
                               onClick={() => setShowSpeakerNotes((prev) => !prev)}
-                              className="w-full flex items-center justify-between gap-2 px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                              className="w-full flex items-center justify-between gap-2 px-5 py-3.5 text-xs font-semibold uppercase tracking-wide text-slate-800 hover:bg-slate-50 transition-colors"
                             >
-                              <span className="inline-flex items-center gap-1.5">
-                                <FileText className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
-                                <span>Speaker Notes &amp; Study Guidance</span>
+                              <span className="inline-flex items-center gap-2">
+                                <FileText className="h-4 w-4 text-[#1E3A5F]" aria-hidden="true" />
+                                <span>Lecturer Notes &amp; Exam Tips</span>
                               </span>
                               {showSpeakerNotes ? (
                                 <ChevronUp className="h-4 w-4 text-slate-500" />
@@ -923,7 +1061,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                               )}
                             </button>
                             {showSpeakerNotes && (
-                              <div className="px-4 pb-3.5 pt-1 text-xs sm:text-sm text-slate-600 border-t border-slate-100 leading-relaxed">
+                              <div className="px-5 pb-4 pt-2 text-sm text-slate-600 border-t border-slate-100 leading-relaxed">
                                 {currentSlide.speakerNotes}
                               </div>
                             )}
@@ -948,55 +1086,78 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                       </>
                     )}
 
-                    {/* Previous / Next Slide & Module Controls */}
-                    <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
-                      <button
-                        type="button"
-                        disabled={activeSlideIndex <= 0 && activeModuleIndex <= 0}
-                        onClick={() => {
-                          if (currentModSlides.length > 0 && activeSlideIndex > 0) {
-                            setActiveSlideIndex((prev) => prev - 1);
-                          } else if (activeModuleIndex > 0) {
-                            selectSlide(activeModuleIndex - 1);
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
-                      >
-                        <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-                        <span>Previous</span>
-                      </button>
+                    {/* Previous / Next Slide & Unit Controls */}
+                    <div className="max-w-3xl mx-auto space-y-3 pt-3 border-t border-slate-100">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <button
+                          type="button"
+                          disabled={activeSlideIndex <= 0 && activeModuleIndex <= 0}
+                          onClick={() => {
+                            if (currentModSlides.length > 0 && activeSlideIndex > 0) {
+                              setActiveSlideIndex((prev) => prev - 1);
+                            } else if (activeModuleIndex > 0) {
+                              selectSlide(activeModuleIndex - 1);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                        >
+                          <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                          <span>Prev Slide</span>
+                        </button>
 
-                      <button
-                        type="button"
-                        onClick={() => setSlideAskOpen((prev) => !prev)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E3A5F]/30 bg-[#1E3A5F]/5 px-3.5 py-2 text-xs sm:text-sm font-medium text-[#1E3A5F] hover:bg-[#1E3A5F]/10 whitespace-nowrap"
-                      >
-                        <MessageSquare className="h-4 w-4" aria-hidden="true" />
-                        <span>Ask Kuzipa About This Slide</span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => setSlideAskOpen((prev) => !prev)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E3A5F]/30 bg-[#1E3A5F]/5 px-3.5 py-2 text-xs sm:text-sm font-medium text-[#1E3A5F] hover:bg-[#1E3A5F]/10 whitespace-nowrap"
+                        >
+                          <MessageSquare className="h-4 w-4" aria-hidden="true" />
+                          <span>Ask Kuzipa About This Slide</span>
+                        </button>
 
-                      <button
-                        type="button"
-                        disabled={
-                          (currentModSlides.length === 0 || activeSlideIndex >= currentModSlides.length - 1) &&
-                          activeModuleIndex >= activeModules.length - 1
-                        }
-                        onClick={() => {
-                          if (currentModSlides.length > 0 && activeSlideIndex < currentModSlides.length - 1) {
-                            setActiveSlideIndex((prev) => prev + 1);
-                          } else if (activeModuleIndex < activeModules.length - 1) {
-                            selectSlide(activeModuleIndex + 1);
+                        <button
+                          type="button"
+                          disabled={
+                            (currentModSlides.length === 0 || activeSlideIndex >= currentModSlides.length - 1) &&
+                            activeModuleIndex >= activeModules.length - 1
                           }
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
-                      >
-                        <span>
-                          {currentModSlides.length > 0 && activeSlideIndex < currentModSlides.length - 1
-                            ? 'Next Slide'
-                            : 'Next Module'}
-                        </span>
-                        <ChevronRight className="h-4 w-4" aria-hidden="true" />
-                      </button>
+                          onClick={() => {
+                            if (currentModSlides.length > 0 && activeSlideIndex < currentModSlides.length - 1) {
+                              setActiveSlideIndex((prev) => prev + 1);
+                            } else if (activeModuleIndex < activeModules.length - 1) {
+                              selectSlide(activeModuleIndex + 1);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                        >
+                          <span>
+                            {currentModSlides.length > 0 && activeSlideIndex < currentModSlides.length - 1
+                              ? 'Next Slide'
+                              : 'Next Unit'}
+                          </span>
+                          <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 pt-1">
+                        <button
+                          type="button"
+                          disabled={activeModuleIndex <= 0}
+                          onClick={() => selectSlide(activeModuleIndex - 1)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-[#1E3A5F] disabled:opacity-35 disabled:cursor-not-allowed"
+                        >
+                          <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Previous Unit</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={activeModuleIndex >= activeModules.length - 1}
+                          onClick={() => selectSlide(activeModuleIndex + 1)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-[#1E3A5F] hover:underline disabled:opacity-35 disabled:cursor-not-allowed"
+                        >
+                          <span>Next Unit</span>
+                          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
                     </div>
 
                     {/* Inline Ask Kuzipa About This Slide Panel */}
@@ -1485,7 +1646,11 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                     </span>
 
                     <span className="text-xs font-mono text-slate-500 tabular-nums">
-                      {progress.totalModules} {progress.totalModules === 1 ? 'module' : 'modules'}
+                      {progress.totalModules} {progress.totalModules === 1 ? 'unit' : 'units'}
+                      {(() => {
+                        const slideTotal = countCourseSlides(course);
+                        return slideTotal > 0 ? ` · ${slideTotal} slides` : '';
+                      })()}
                     </span>
                   </div>
 
@@ -1759,10 +1924,91 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                 </div>
               </div>
 
+              <div className="rounded-lg border border-[#1E3A5F]/20 bg-[#1E3A5F]/5 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-[#1E3A5F]">
+                      Multi-Unit Course Builder (Batched Generation)
+                    </p>
+                    <p className="text-[11px] text-slate-600">
+                      Builds 6–10 units in batches of 2 units per call with 5–8 structured slides each.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={generatingBatch}
+                    onClick={handleGenerateFullCourseBatches}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49] disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {generatingBatch ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        <span>Generating Batches…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Generate {batchTargetUnits} Units</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <label className="text-[11px] font-medium text-slate-700 space-y-1">
+                    <span>Duration</span>
+                    <select
+                      value={batchDurationWeeks}
+                      onChange={(e) => {
+                        const weeks = Number(e.target.value);
+                        setBatchDurationWeeks(weeks);
+                        setBatchTargetUnits(weeks >= 6 ? 8 : 6);
+                      }}
+                      className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                    >
+                      <option value={2}>2 weeks (6–8 units)</option>
+                      <option value={3}>3 weeks (6–8 units)</option>
+                      <option value={4}>4 weeks (6–8 units)</option>
+                      <option value={6}>6 weeks (8–10 units)</option>
+                    </select>
+                  </label>
+                  <label className="text-[11px] font-medium text-slate-700 space-y-1">
+                    <span>Total Units</span>
+                    <select
+                      value={batchTargetUnits}
+                      onChange={(e) => setBatchTargetUnits(Number(e.target.value))}
+                      className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                    >
+                      {(batchDurationWeeks >= 6 ? [8, 9, 10] : [6, 7, 8]).map((n) => (
+                        <option key={n} value={n}>
+                          {n} units
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="text-[11px] font-medium text-slate-700 space-y-1">
+                    <span>Slides per Unit</span>
+                    <select
+                      value={batchSlidesPerUnit}
+                      onChange={(e) => setBatchSlidesPerUnit(Number(e.target.value))}
+                      className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                    >
+                      {[5, 6, 7, 8].map((n) => (
+                        <option key={n} value={n}>
+                          {n} slides ({n * batchTargetUnits} total)
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                {batchProgressText && (
+                  <p className="text-xs font-medium text-[#1E3A5F]">{batchProgressText}</p>
+                )}
+              </div>
+
               <div className="space-y-3 pt-2">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-semibold text-slate-900">
-                    Course Modules ({draftModules.length})
+                    Course Units ({draftModules.length})
                   </h3>
                   <button
                     type="button"
@@ -1771,7 +2017,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                         ...prev,
                         {
                           id: `mod-${prev.length + 1}`,
-                          title: `Module ${prev.length + 1}`,
+                          title: `Unit ${prev.length + 1}`,
                           content: '',
                           keyTakeaways: '',
                           quizPrompt: '',
@@ -1782,7 +2028,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Add Module</span>
+                    <span>Add Unit</span>
                   </button>
                 </div>
 
@@ -1810,12 +2056,12 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                           {generatingSlidesIdx === idx ? (
                             <>
                               <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                              <span>Generating 14+ Slides…</span>
+                              <span>Generating {batchSlidesPerUnit} Slides…</span>
                             </>
                           ) : (
                             <>
                               <Sparkles className="h-3 w-3" aria-hidden="true" />
-                              <span>Generate Deep Slides</span>
+                              <span>Generate {batchSlidesPerUnit} Slides</span>
                             </>
                           )}
                         </button>

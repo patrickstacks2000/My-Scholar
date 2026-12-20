@@ -4,6 +4,7 @@ import {
   buildExamMarkingReport,
   computeExamMaxScore,
   computePracticeExamMetrics,
+  countEssayWords,
   DEFAULT_PASS_PERCENTAGE,
   EXAM_DIFFICULTIES,
   EXAM_DURATION_PRESETS,
@@ -11,12 +12,15 @@ import {
   filterPracticeExams,
   filterQuizlets,
   formatTimerSeconds,
+  getEssayWordTarget,
   getExamBlueprint,
+  hasMultiPartSubQuestions,
   normalizePracticeExamQuestions,
   normalizeQuizletQuestions,
   sanitizeAndValidatePracticeExam,
   sanitizeAndValidateQuizlet,
   stripUnverifiedInstitutionMentions,
+  validateExamMatchesBlueprint,
   type PracticeAttempt,
   type PracticeExam,
   type Quizlet,
@@ -300,25 +304,72 @@ test('extractExamReportFromAttempt recomputes stale totals from questionResults'
   assert.equal(report.percentage, 100);
 });
 
-test('getExamBlueprint covers all 30/45/60/90/120 duration presets and easy/medium/hard difficulties', () => {
-  assert.deepEqual([...EXAM_DURATION_PRESETS], [30, 45, 60, 90, 120]);
+test('getExamBlueprint covers 30/45/60/90/120/180 presets and custom durations with 10-15m Section B essays', () => {
+  assert.deepEqual([...EXAM_DURATION_PRESETS], [30, 45, 60, 90, 120, 180]);
   assert.deepEqual([...EXAM_DIFFICULTIES], ['easy', 'medium', 'hard']);
 
-  const easy45 = getExamBlueprint(45, 'easy');
-  assert.equal(easy45.durationMins, 45);
-  assert.equal(easy45.difficulty, 'easy');
-  assert.equal(easy45.mcqCount, 10);
-  assert.equal(easy45.shortAnswerCount, 4);
-  assert.equal(easy45.totalMarks, 26);
+  const b30 = getExamBlueprint(30, 'easy');
+  assert.equal(b30.mcqCount, 10);
+  assert.equal(b30.shortAnswerCount, 3);
+  assert.equal(b30.totalMarks, 50);
 
-  const hard90 = getExamBlueprint(90, 'hard');
-  assert.equal(hard90.durationMins, 90);
-  assert.equal(hard90.difficulty, 'hard');
-  assert.equal(hard90.mcqCount, 15);
-  assert.equal(hard90.shortAnswerCount, 7);
-  assert.equal(hard90.mcqMarksEach, 2);
-  assert.equal(hard90.shortAnswerMarksEach, 8);
-  assert.equal(hard90.totalMarks, 86);
+  const b45 = getExamBlueprint(45, 'easy');
+  assert.equal(b45.mcqCount, 15);
+  assert.equal(b45.shortAnswerCount, 4);
+  assert.equal(b45.totalMarks, 75);
+
+  const b60 = getExamBlueprint(60, 'medium');
+  assert.equal(b60.mcqCount, 18);
+  assert.equal(b60.shortAnswerCount, 5);
+  assert.equal(b60.totalMarks, 90);
+
+  const b90 = getExamBlueprint(90, 'hard');
+  assert.equal(b90.mcqCount, 22);
+  assert.equal(b90.shortAnswerCount, 6);
+  assert.equal(b90.totalMarks, 110);
+
+  const b120 = getExamBlueprint(120, 'hard');
+  assert.equal(b120.mcqCount, 28);
+  assert.equal(b120.shortAnswerCount, 8);
+  assert.equal(b120.totalMarks, 146);
+
+  const b180 = getExamBlueprint(180, 'hard');
+  assert.equal(b180.mcqCount, 40);
+  assert.equal(b180.shortAnswerCount, 10);
+  assert.equal(b180.totalMarks, 190);
+
+  const custom75 = getExamBlueprint(75, 'medium');
+  assert.equal(custom75.durationMins, 75);
+  assert.ok(custom75.shortAnswerMarksDistribution.every((m) => m >= 10 && m <= 15));
+
+  const custom150 = getExamBlueprint(150, 'hard');
+  assert.equal(custom150.durationMins, 150);
+  assert.ok(custom150.shortAnswerMarksDistribution.every((m) => m >= 10 && m <= 15));
+
+  assert.equal(getEssayWordTarget(10).label, '~150–250 words');
+  assert.equal(getEssayWordTarget(12).label, '~200–320 words');
+  assert.equal(getEssayWordTarget(15).label, '~250–400+ words');
+  assert.equal(countEssayWords('one two   three\nfour'), 4);
+  assert.equal(hasMultiPartSubQuestions('Case\n(a) Define [4 marks]\n(b) Apply [6 marks]'), true);
+  assert.equal(hasMultiPartSubQuestions('Explain inflation briefly.'), false);
+
+  const invalid = validateExamMatchesBlueprint(
+    [
+      {
+        id: 'x',
+        type: 'short_answer',
+        prompt: 'Too short',
+        options: [],
+        correct_index: null,
+        explanation: '',
+        max_marks: 5,
+        rubric_or_answer: '',
+      },
+    ],
+    b30
+  );
+  assert.equal(invalid.valid, false);
+  assert.ok(invalid.issues.length >= 3);
 });
 
 test('stripUnverifiedInstitutionMentions removes Zambian and regional campus names from unofficial docs', () => {

@@ -54,7 +54,8 @@ async function lecturerIdentity(req: Request): Promise<UserIdentity | null> {
     .maybeSingle();
   if (
     identity.role !== 'lecturer' ||
-    (profile?.lecturer_verified !== true && profile?.verification_status !== 'approved')
+    profile?.lecturer_verified !== true ||
+    String(profile?.verification_status ?? '').toLowerCase() !== 'approved'
   ) return null;
   return identity;
 }
@@ -195,78 +196,117 @@ router.get('/api/short-courses', async (req, res) => {
   }
 
   const courseRows = courses ?? [];
-  const results = [];
-  for (const course of courseRows) {
-    const paidAccess = await checkPaidCourseEnrollment(user.id, course.id, user.admin);
-    const enrolled = paidAccess.enrolled;
-    const { data: enrollment } = enrolled
-      ? await supabaseAdmin
-          .from('course_enrollments')
-          .select('id, completed_modules')
-          .eq('course_id', course.id)
-          .eq('user_id', user.id)
-          .maybeSingle()
-      : { data: null };
-    const { data: legacyEnrollment } =
-      enrolled && !enrollment
-        ? await supabaseAdmin
-            .from('short_course_enrollments')
-            .select('id, completed_modules')
-            .eq('course_id', course.id)
-            .eq('user_id', user.id)
-            .maybeSingle()
-        : { data: null };
-    const { data: modules, error: moduleError } = await supabaseAdmin.from('course_modules')
-      .select('id, title, content, summary, storage_path, original_filename, page_count, position, is_preview')
-      .eq('course_id', course.id)
-      .order('position');
-    if (moduleError) return fail(res, 500, 'Unable to load course modules.');
-    let remainingPreviewPages = Number(course.preview_slide_limit) || 0;
-    const visibleModules = (modules ?? []).map((module) => {
-      const pageCount = Number(module.page_count) || 1;
-      const previewPages = module.is_preview
-        ? Math.min(pageCount, remainingPreviewPages)
-        : 0;
-      if (!enrolled && module.is_preview) remainingPreviewPages -= previewPages;
-      const unlocked = enrolled || previewPages > 0;
-      const previewFileAccess = previewPages >= pageCount;
-      return {
-        ...module,
-        content: enrolled
-          ? module.content
-          : unlocked
-            ? getPreviewPageContent(String(module.content ?? ''), previewPages)
-            : '',
-        file_url: null as string | null,
-        locked: !unlocked,
-        preview_file_access: previewFileAccess,
-      };
-    });
-    for (const module of visibleModules) {
-      if (!module.locked && module.storage_path && (enrolled || module.preview_file_access)) {
-        const { data: signed } = await supabaseAdmin.storage.from(COURSE_BUCKET)
-          .createSignedUrl(module.storage_path, 300);
-        module.file_url = signed?.signedUrl ?? null;
-      }
-      delete (module as { storage_path?: string }).storage_path;
-      delete (module as { preview_file_access?: boolean }).preview_file_access;
-    }
-
-    const { data: assessments, error: assessmentError } = await supabaseAdmin.from('assessments')
-      .select('id, title, assessment_type, time_limit_seconds, pass_score_pct, max_attempts, shuffle_questions')
-      .eq('course_id', course.id)
-      .eq('is_published', true);
-    if (assessmentError) return fail(res, 500, 'Unable to load course assessments.');
-    const enriched = enrichWithCatalogMetadata(course as unknown as ShortCourse);
-    results.push({
-      ...enriched,
-      modules: visibleModules,
-      assessments: assessments ?? [],
-      enrollment: enrollment ?? legacyEnrollment ?? null,
-      enrolled,
-      final_exam_policy_badge: FINAL_EXAM_POLICY_BADGE,
-    });
+  const courseIds = courseRows.map((c) => c.id);
+  if (!courseIds.length) {
+    const finalCourses = slug ? [] : mergeCatalogShortCourses([] as ShortCourse[]);
+    res.json({ courses: finalCourses, course: undefined });
+    return;
   }
+
+  const [
+    { data: allModules, error: moduleError },
+    { data: allAssessments, error: assessmentError },
+    { data: courseEnrollments },
+    { data: legacyEnrollments },
+    paidAccessList,
+  ] = await Promise.all([
+    supabaseAdmin
+      .from('course_modules')
+      .select('id, course_id, title, content, summary, storage_path, original_filename, page_count, position, is_preview')
+      .in('course_id', courseIds)
+      .order('position'),
+    supabaseAdmin
+      .from('assessments')
+      .select('id, course_id, title, assessment_type, time_limit_seconds, pass_score_pct, max_attempts, shuffle_questions')
+      .in('course_id', courseIds)
+      .eq('is_published', true),
+    supabaseAdmin
+      .from('course_enrollments')
+      .select('id, course_id, completed_modules')
+      .in('course_id', courseIds)
+      .eq('user_id', user.id),
+    supabaseAdmin
+      .from('short_course_enrollments')
+      .select('id, course_id, completed_modules')
+      .in('course_id', courseIds)
+      .eq('user_id', user.id),
+    Promise.all(courseRows.map((c) => checkPaidCourseEnrollment(user.id, c.id, user.admin))),
+  ]);
+
+  if (moduleError) return fail(res, 500, 'Unable to load course modules.');
+  if (assessmentError) return fail(res, 500, 'Unable to load course assessments.');
+
+  const modulesByCourse = new Map<string, typeof allModules>();
+  for (const mod of allModules ?? []) {
+    const key = String(mod.course_id);
+    const arr = modulesByCourse.get(key) ?? [];
+    arr.push(mod);
+    modulesByCourse.set(key, arr);
+  }
+  const assessmentsByCourse = new Map<string, typeof allAssessments>();
+  for (const asm of allAssessments ?? []) {
+    const key = String(asm.course_id);
+    const arr = assessmentsByCourse.get(key) ?? [];
+    arr.push(asm);
+    assessmentsByCourse.set(key, arr);
+  }
+  const enrollmentByCourse = new Map((courseEnrollments ?? []).map((e) => [String(e.course_id), e]));
+  const legacyEnrollmentByCourse = new Map((legacyEnrollments ?? []).map((e) => [String(e.course_id), e]));
+
+  const results = await Promise.all(
+    courseRows.map(async (course, idx) => {
+      const enrolled = paidAccessList[idx]?.enrolled ?? false;
+      const enrollment = enrolled ? enrollmentByCourse.get(String(course.id)) ?? null : null;
+      const legacyEnrollment = enrolled && !enrollment ? legacyEnrollmentByCourse.get(String(course.id)) ?? null : null;
+      const modules = modulesByCourse.get(String(course.id)) ?? [];
+
+      let remainingPreviewPages = Number(course.preview_slide_limit) || 0;
+      const visibleModules = modules.map((module) => {
+        const pageCount = Number(module.page_count) || 1;
+        const previewPages = module.is_preview
+          ? Math.min(pageCount, remainingPreviewPages)
+          : 0;
+        if (!enrolled && module.is_preview) remainingPreviewPages -= previewPages;
+        const unlocked = enrolled || previewPages > 0;
+        const previewFileAccess = previewPages >= pageCount;
+        return {
+          ...module,
+          content: enrolled
+            ? module.content
+            : unlocked
+              ? getPreviewPageContent(String(module.content ?? ''), previewPages)
+              : '',
+          file_url: null as string | null,
+          locked: !unlocked,
+          preview_file_access: previewFileAccess,
+        };
+      });
+
+      await Promise.all(
+        visibleModules.map(async (module) => {
+          if (!module.locked && module.storage_path && (enrolled || module.preview_file_access)) {
+            const { data: signed } = await supabaseAdmin.storage.from(COURSE_BUCKET)
+              .createSignedUrl(module.storage_path, 300);
+            module.file_url = signed?.signedUrl ?? null;
+          }
+          delete (module as { storage_path?: string }).storage_path;
+          delete (module as { preview_file_access?: boolean }).preview_file_access;
+        })
+      );
+
+      const assessments = assessmentsByCourse.get(String(course.id)) ?? [];
+      const enriched = enrichWithCatalogMetadata(course as unknown as ShortCourse);
+      return {
+        ...enriched,
+        modules: visibleModules,
+        assessments,
+        enrollment: enrollment ?? legacyEnrollment ?? null,
+        enrolled,
+        final_exam_policy_badge: FINAL_EXAM_POLICY_BADGE,
+      };
+    })
+  );
+
   const finalCourses = slug ? results : mergeCatalogShortCourses(results as unknown as ShortCourse[]);
   res.json({ courses: finalCourses, course: slug ? results[0] : undefined });
 });
@@ -280,23 +320,53 @@ router.get('/api/lecturer/courses', async (req, res) => {
   if (!user.admin) query = query.eq('lecturer_id', user.id);
   const { data: courses, error } = await query;
   if (error) return fail(res, 500, 'Unable to load lecturer courses.');
-  const results = [];
-  for (const course of courses ?? []) {
-    const [{ data: modules, error: modulesError }, { data: assessments, error: assessmentsError }] =
-      await Promise.all([
-        supabaseAdmin.from('course_modules').select('*').eq('course_id', course.id).order('position'),
-        supabaseAdmin.from('assessments').select('*').eq('course_id', course.id).order('created_at'),
-      ]);
-    if (modulesError || assessmentsError) return fail(res, 500, 'Unable to load course studio data.');
-    const assessmentRows = [];
-    for (const assessment of assessments ?? []) {
-      const { data: questions, error: questionsError } = await supabaseAdmin.from('assessment_questions')
-        .select('*').eq('assessment_id', assessment.id).order('position');
-      if (questionsError) return fail(res, 500, 'Unable to load assessment questions.');
-      assessmentRows.push({ ...assessment, questions: questions ?? [] });
-    }
-    results.push({ ...course, modules: modules ?? [], assessments: assessmentRows });
+  const courseList = courses ?? [];
+  const courseIds = courseList.map((c) => c.id);
+  if (!courseIds.length) {
+    res.json({ courses: [] });
+    return;
   }
+
+  const [{ data: allModules, error: modulesError }, { data: allAssessments, error: assessmentsError }] =
+    await Promise.all([
+      supabaseAdmin.from('course_modules').select('*').in('course_id', courseIds).order('position'),
+      supabaseAdmin.from('assessments').select('*').in('course_id', courseIds).order('created_at'),
+    ]);
+  if (modulesError || assessmentsError) return fail(res, 500, 'Unable to load course studio data.');
+
+  const assessmentIds = (allAssessments ?? []).map((a) => a.id);
+  const { data: allQuestions, error: questionsError } = assessmentIds.length
+    ? await supabaseAdmin.from('assessment_questions').select('*').in('assessment_id', assessmentIds).order('position')
+    : { data: [] as Array<Record<string, unknown>>, error: null };
+  if (questionsError) return fail(res, 500, 'Unable to load assessment questions.');
+
+  const modulesByCourse = new Map<string, Array<Record<string, unknown>>>();
+  for (const mod of allModules ?? []) {
+    const key = String(mod.course_id);
+    const list = modulesByCourse.get(key) ?? [];
+    list.push(mod);
+    modulesByCourse.set(key, list);
+  }
+  const questionsByAssessment = new Map<string, Array<Record<string, unknown>>>();
+  for (const q of allQuestions ?? []) {
+    const key = String(q.assessment_id);
+    const list = questionsByAssessment.get(key) ?? [];
+    list.push(q);
+    questionsByAssessment.set(key, list);
+  }
+  const assessmentsByCourse = new Map<string, Array<Record<string, unknown>>>();
+  for (const asm of allAssessments ?? []) {
+    const key = String(asm.course_id);
+    const list = assessmentsByCourse.get(key) ?? [];
+    list.push({ ...asm, questions: questionsByAssessment.get(String(asm.id)) ?? [] });
+    assessmentsByCourse.set(key, list);
+  }
+
+  const results = courseList.map((course) => ({
+    ...course,
+    modules: modulesByCourse.get(String(course.id)) ?? [],
+    assessments: assessmentsByCourse.get(String(course.id)) ?? [],
+  }));
   res.json({ courses: results });
 });
 

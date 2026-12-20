@@ -1,4 +1,11 @@
-import { isApprovedLecturer, type Institution, type Profile, type Program } from './academic';
+import {
+  isApprovedLecturer,
+  normalizeCourseEntries,
+  type Institution,
+  type Profile,
+  type Program,
+} from './academic.ts';
+import { normalizeCoursesTaughtTags } from './lecturerOnboarding.ts';
 
 export const ALLOWED_SESSION_DURATIONS = [30, 45, 60, 90, 120] as const;
 export type SessionDurationOption = (typeof ALLOWED_SESSION_DURATIONS)[number];
@@ -144,8 +151,21 @@ export function rankLecturersForStudent(params: {
       .map((code) => code.trim().toUpperCase())
       .filter(Boolean)
   );
+  const studentEnrolled = normalizeCourseEntries(params.studentProfile.enrolled_courses);
+  for (const entry of studentEnrolled) {
+    if (entry.code.trim()) normalizedPreferred.add(entry.code.trim().toUpperCase());
+  }
+  const studentCourseTokens = Array.from(
+    new Set([
+      ...Array.from(normalizedPreferred).map((c) => c.toLowerCase()),
+      ...studentEnrolled
+        .map((c) => c.title.trim().toLowerCase())
+        .filter((t) => t.length >= 4),
+    ])
+  );
 
   const studentInstName = (params.studentProfile.institution_name ?? '').trim().toLowerCase();
+  const studentProgramName = (params.studentProfile.program_name ?? '').trim().toLowerCase();
 
   // Only list verified, approved, non-suspended lecturers
   const eligibleLecturers = params.lecturers.filter((lecturer) =>
@@ -154,6 +174,9 @@ export function rankLecturersForStudent(params: {
 
   const ranked: RankedLecturer[] = eligibleLecturers.map((lecturer) => {
     const lecturerCourses = coursesByLecturer.get(lecturer.id) ?? [];
+    const lecturerTags = normalizeCoursesTaughtTags(
+      lecturer.courses_taught ?? lecturer.teachable_courses
+    );
     const institution = lecturer.institution_id
       ? instMap.get(lecturer.institution_id) ?? null
       : null;
@@ -165,10 +188,18 @@ export function rankLecturersForStudent(params: {
     let matchScore = 20;
     const matchReasons: string[] = [];
 
-    if (
-      params.studentProfile.program_id &&
-      lecturer.program_id === params.studentProfile.program_id
-    ) {
+    const lectProgramName = (lecturer.program_name || program?.name || '').trim().toLowerCase();
+    const sameProgramById =
+      Boolean(params.studentProfile.program_id) &&
+      lecturer.program_id === params.studentProfile.program_id;
+    const sameProgramByName =
+      Boolean(studentProgramName) &&
+      Boolean(lectProgramName) &&
+      (lectProgramName === studentProgramName ||
+        lectProgramName.includes(studentProgramName) ||
+        studentProgramName.includes(lectProgramName));
+
+    if (sameProgramById || sameProgramByName) {
       matchScore += 40;
       matchReasons.push('Same Degree Program');
     }
@@ -195,12 +226,27 @@ export function rankLecturersForStudent(params: {
       matchReasons.push('Teaches Your Program');
     }
 
-    const matchedCourseCodes = lecturerCourses
-      .map((c) => c.course_code.trim().toUpperCase())
-      .filter((code) => normalizedPreferred.has(code));
-    if (matchedCourseCodes.length > 0) {
+    const matchedCourseLabels = new Set<string>();
+    for (const c of lecturerCourses) {
+      const codeUpper = c.course_code.trim().toUpperCase();
+      if (normalizedPreferred.has(codeUpper)) {
+        matchedCourseLabels.add(codeUpper);
+      }
+    }
+    for (const tag of lecturerTags) {
+      const tagLower = tag.toLowerCase();
+      const matched = studentCourseTokens.some(
+        (tok) => tok.length >= 3 && (tagLower.includes(tok) || tok.includes(tagLower))
+      );
+      if (matched) {
+        matchedCourseLabels.add(tag);
+      }
+    }
+    if (matchedCourseLabels.size > 0) {
       matchScore += 35;
-      matchReasons.push(`Course Match: ${matchedCourseCodes.slice(0, 2).join(', ')}`);
+      matchReasons.push(
+        `Course Match: ${Array.from(matchedCourseLabels).slice(0, 2).join(', ')}`
+      );
     }
 
     const defaultDurationMins =
@@ -260,12 +306,17 @@ export function filterLecturerDirectory(
       }
     }
 
+    const lecturerTags = normalizeCoursesTaughtTags(
+      entry.lecturer.courses_taught ?? entry.lecturer.teachable_courses
+    );
+
     if (courseQuery && courseQuery !== 'all') {
-      const hasCourse = entry.courses.some(
-        (c) =>
-          c.course_code.toLowerCase().includes(courseQuery) ||
-          c.course_title.toLowerCase().includes(courseQuery)
-      );
+      const hasCourse =
+        entry.courses.some(
+          (c) =>
+            c.course_code.toLowerCase().includes(courseQuery) ||
+            c.course_title.toLowerCase().includes(courseQuery)
+        ) || lecturerTags.some((tag) => tag.toLowerCase().includes(courseQuery));
       if (!hasCourse) return false;
     }
 
@@ -276,18 +327,25 @@ export function filterLecturerDirectory(
     if (query) {
       const name = (entry.lecturer.full_name || entry.lecturer.username).toLowerCase();
       const quals = (entry.lecturer.qualifications || '').toLowerCase();
+      const spec = (entry.lecturer.specialization || '').toLowerCase();
+      const bio = (entry.lecturer.bio || '').toLowerCase();
       const instName = entry.institutionDisplay.toLowerCase();
-      const progName = (entry.program?.name || '').toLowerCase();
-      const courseMatch = entry.courses.some(
-        (c) =>
-          c.course_code.toLowerCase().includes(query) ||
-          c.course_title.toLowerCase().includes(query)
-      );
+      const progName = (entry.lecturer.program_name || entry.program?.name || '').toLowerCase();
+      const mode = (entry.lecturer.teaching_mode || '').toLowerCase();
+      const courseMatch =
+        entry.courses.some(
+          (c) =>
+            c.course_code.toLowerCase().includes(query) ||
+            c.course_title.toLowerCase().includes(query)
+        ) || lecturerTags.some((tag) => tag.toLowerCase().includes(query));
       return (
         name.includes(query) ||
         quals.includes(query) ||
+        spec.includes(query) ||
+        bio.includes(query) ||
         instName.includes(query) ||
         progName.includes(query) ||
+        mode.includes(query) ||
         courseMatch
       );
     }
@@ -337,12 +395,18 @@ export function summarizeCommissionLedger(
 
 export function formatBookingStatusLabel(status: string | null | undefined): string {
   switch ((status ?? '').toLowerCase()) {
+    case 'awaiting_payment_verification':
+      return 'Awaiting Verification';
+    case 'paid_awaiting_lecturer':
+      return 'Payment Verified · Awaiting Lecturer';
     case 'pending':
       return 'Pending Confirmation';
     case 'confirmed':
       return 'Confirmed';
     case 'completed':
       return 'Completed';
+    case 'declined':
+      return 'Declined';
     case 'cancelled':
       return 'Cancelled';
     default:

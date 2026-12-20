@@ -9,8 +9,10 @@ import {
   ExternalLink,
   FileText,
   Layers,
+  Lock,
   PlaySquare,
   RefreshCw,
+  ShieldAlert,
   Sparkles,
   Upload,
 } from 'lucide-react';
@@ -26,7 +28,7 @@ import {
 } from 'recharts';
 import {
   ADMIN_SESSION_PROFILE_ID,
-  fetchAllAccessibleResources,
+  fetchDashboardResources,
   fetchExamCountdowns,
   fetchInstitutionsAndPrograms,
   fetchMyShortCourseEnrollments,
@@ -39,6 +41,7 @@ import {
   filterRealResourcesOnly,
   formatCategoryLabel,
   formatDurationSeconds,
+  isApprovedLecturer,
   type Institution,
   type Profile,
   type Program,
@@ -58,7 +61,6 @@ import {
 import { computeSubscriptionState } from '../utils/subscription';
 import type { WorkspaceSection } from './AppShell';
 import { UploadResourceModal } from './UploadResourceModal';
-import { StudentAcademicProgressModal } from './StudentAcademicProgressModal';
 
 interface DashboardViewProps {
   profile: Profile;
@@ -78,9 +80,8 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
-  const [progressModalOpen, setProgressModalOpen] = useState(false);
 
-  const loadDashboard = async () => {
+  const loadDashboard = async (forceRefresh: boolean = false) => {
     setLoading(true);
     setErrorMessage(null);
     try {
@@ -96,10 +97,10 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
         weeklyRes,
         countdownsRes,
       ] = await Promise.allSettled([
-        fetchAllAccessibleResources(),
-        fetchInstitutionsAndPrograms(),
+        fetchDashboardResources({ forceRefresh }),
+        fetchInstitutionsAndPrograms({ forceRefresh }),
         isRealUser ? fetchPracticeAttempts(profile.id) : Promise.resolve([]),
-        fetchShortCourses(),
+        fetchShortCourses({ forceRefresh }),
         isRealUser ? fetchMyShortCourseEnrollments(profile.id) : Promise.resolve([]),
         isRealUser
           ? fetchWeeklyStudyTopics(profile.id, currentWeekIso)
@@ -137,7 +138,7 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
   };
 
   useEffect(() => {
-    loadDashboard();
+    void loadDashboard(false);
   }, [profile.id, profile.institution_id, profile.program_id]);
 
   const realResources = useMemo(() => filterRealResourcesOnly(resources), [resources]);
@@ -199,14 +200,6 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
         </div>
 
         <div className="flex items-center gap-2.5 self-start sm:self-auto shrink-0 flex-wrap">
-          <button
-            type="button"
-            onClick={() => setProgressModalOpen(true)}
-            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0 shadow-sm"
-          >
-            <Award className="h-4 w-4" aria-hidden="true" />
-            <span>GPA &amp; Academic Progress</span>
-          </button>
           {canUploadResources(profile) && (
             <button
               type="button"
@@ -219,7 +212,7 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
           )}
           <button
             type="button"
-            onClick={loadDashboard}
+            onClick={() => void loadDashboard(true)}
             disabled={loading}
             className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
           >
@@ -232,12 +225,59 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
         </div>
       </section>
 
-      <StudentAcademicProgressModal
-        isOpen={progressModalOpen}
-        onClose={() => setProgressModalOpen(false)}
-        studentName={profile.full_name || 'Student'}
-        majorProgram={profile.program_name || program?.name || 'Academic Program'}
-      />
+      {profile.role === 'lecturer' && !isApprovedLecturer(profile) && (
+        <section
+          role="status"
+          data-testid="lecturer-verification-pending-banner"
+          className={`rounded-xl border p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 ${
+            profile.lecturer_status === 'rejected'
+              ? 'border-red-200 bg-red-50 text-red-950'
+              : profile.lecturer_status === 'changes_requested'
+                ? 'border-amber-300 bg-amber-50 text-amber-950'
+                : 'border-amber-200 bg-amber-50/80 text-amber-950'
+          }`}
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="mt-0.5 shrink-0">
+              {profile.lecturer_status === 'rejected' ? (
+                <ShieldAlert className="h-5 w-5 text-red-600" aria-hidden="true" />
+              ) : (
+                <Lock className="h-5 w-5 text-amber-700" aria-hidden="true" />
+              )}
+            </div>
+            <div className="min-w-0 space-y-1">
+              <p className="text-sm font-semibold">
+                {profile.lecturer_status === 'pending_review'
+                  ? 'Verification Pending — Publishing Locked Until Approved'
+                  : profile.lecturer_status === 'changes_requested'
+                    ? 'Changes Requested — Update Your Lecturer Profile'
+                    : profile.lecturer_status === 'rejected'
+                      ? 'Lecturer Application Not Approved'
+                      : 'Complete Your Lecturer Profile to Unlock Verification'}
+              </p>
+              <p className="text-xs leading-relaxed opacity-90">
+                {profile.lecturer_status === 'pending_review'
+                  ? 'Your complete profile has been submitted for Admin review. You can view your dashboard and edit your profile anytime, but publishing paid tuition listings, courses, and receiving booking payouts remain locked until a human admin approves your account.'
+                  : profile.lecturer_status === 'changes_requested'
+                    ? profile.admin_note ||
+                      'An administrator requested additional details on your Lecturer Profile before approval. Update the requested information and resubmit.'
+                    : profile.lecturer_status === 'rejected'
+                      ? profile.rejection_reason ||
+                        'Please review your Lecturer Profile details and contact support if you believe this decision should be reconsidered.'
+                      : 'Finish all required fields (100%) in your dedicated Lecturer Profile to submit for verification. Paid tuition listings and booking payouts stay locked until approved.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('lecturer_profile')}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0"
+          >
+            <span>Open Lecturer Profile</span>
+            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </section>
+      )}
 
       {errorMessage && (
         <div
@@ -250,7 +290,7 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
           </div>
           <button
             type="button"
-            onClick={loadDashboard}
+            onClick={() => void loadDashboard(true)}
             className="font-medium underline hover:no-underline whitespace-nowrap shrink-0"
           >
             Retry

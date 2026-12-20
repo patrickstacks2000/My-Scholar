@@ -84,9 +84,193 @@ import {
 } from '../utils/starterSeed';
 import { findDuplicateUploadMatch } from '../utils/uploadDedupe';
 import { exportStoredThreadsForUser } from '../utils/kuzipaThreads';
+import {
+  isNetworkFetchError,
+  resilientFetch,
+  sanitizeHttpErrorMessage,
+  toFriendlyFetchError,
+} from '../utils/resilientFetch';
+import {
+  cachedAsync,
+  invalidateClientCache,
+} from '../utils/clientCache';
 
 const SUPABASE_URL = 'https://vppnkktmckbnjehzpnbq.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_H6276gzvVlT9h9usoyk4sA_iv4weIPd';
+
+let cachedAccessToken: string | null = null;
+let cachedAccessTokenExpiresAtMs = 0;
+
+export function syncCachedSessionToken(
+  session: { access_token?: string | null; expires_at?: number | null } | null | undefined
+): void {
+  if (!session?.access_token) {
+    cachedAccessToken = null;
+    cachedAccessTokenExpiresAtMs = 0;
+    return;
+  }
+  cachedAccessToken = session.access_token;
+  cachedAccessTokenExpiresAtMs =
+    typeof session.expires_at === 'number' && Number.isFinite(session.expires_at)
+      ? session.expires_at * 1000
+      : Date.now() + 50 * 60_000;
+}
+
+function sessionHasOversizedMetadata(session: {
+  access_token?: string | null;
+  user?: { user_metadata?: Record<string, unknown> | null } | null;
+} | null | undefined): boolean {
+  if (!session?.access_token) return false;
+  if (session.access_token.length > 6000) return true;
+  const meta = session.user?.user_metadata;
+  if (!meta || typeof meta !== 'object') return false;
+  try {
+    const serialized = JSON.stringify(meta);
+    if (serialized.length > 2200) return true;
+    const lect = meta.lecturer_verification;
+    if (lect && typeof lect === 'object') {
+      return Object.values(lect as Record<string, unknown>).some(
+        (v) => typeof v === 'string' && v.trim().startsWith('data:')
+      );
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+const inflightSessionCompactions = new Map<string, Promise<unknown>>();
+
+/**
+ * Heals any session whose Supabase JWT grew large due to legacy user_metadata
+ * (e.g. inline base64 avatar) before subsequent requests hit Cloud Run header limits (HTTP 413).
+ */
+export async function ensureCompactSession<
+  T extends {
+    access_token: string;
+    refresh_token?: string;
+    expires_at?: number;
+    user?: { id?: string; email?: string | null; user_metadata?: Record<string, unknown> | null } | null;
+  },
+>(session: T | null | undefined): Promise<T | null> {
+  if (!session) return null;
+  if (!sessionHasOversizedMetadata(session)) {
+    syncCachedSessionToken(session);
+    return session;
+  }
+
+  const dedupeKey = `${session.user?.id || 'anon'}:${session.access_token.length}`;
+  const existingPromise = inflightSessionCompactions.get(dedupeKey) as Promise<T | null> | undefined;
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const task = (async (): Promise<T | null> => {
+    try {
+      const res = await resilientFetch(
+        '/api/auth/compact-metadata',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            accessToken: session.access_token,
+            refreshToken: session.refresh_token || '',
+          }),
+        },
+        { retries: 1, timeoutMs: 12_000 }
+      );
+      if (res.ok) {
+        const payload = (await res.json()) as {
+          session?: {
+            access_token?: string;
+            refresh_token?: string;
+            expires_at?: number;
+            user?: T['user'];
+          } | null;
+        };
+        if (payload.session?.access_token && payload.session?.refresh_token) {
+          await supabase.auth
+            .setSession({
+              access_token: payload.session.access_token,
+              refresh_token: payload.session.refresh_token,
+            })
+            .catch(() => undefined);
+          const nextSession = {
+            ...session,
+            ...payload.session,
+          } as T;
+          syncCachedSessionToken(nextSession);
+          return nextSession;
+        }
+      }
+    } catch {
+      // Fall through cleanly
+    }
+
+    syncCachedSessionToken(session);
+    return session;
+  })();
+
+  inflightSessionCompactions.set(dedupeKey, task);
+  try {
+    return await task;
+  } finally {
+    inflightSessionCompactions.delete(dedupeKey);
+  }
+}
+
+async function resilientSupabaseFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit
+): Promise<Response> {
+  const urlStr =
+    typeof input === 'string'
+      ? input
+      : input instanceof Request
+        ? input.url
+        : input.toString();
+
+  const isStorageUpload =
+    urlStr.includes('/storage/v1/object') &&
+    String(init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase() !== 'GET';
+  const directTimeoutMs = isStorageUpload ? 45_000 : 7_000;
+  const proxyTimeoutMs = isStorageUpload ? 45_000 : 15_000;
+
+  try {
+    return await resilientFetch(input, init, {
+      retries: 0,
+      timeoutMs: directTimeoutMs,
+    });
+  } catch (err) {
+    if (
+      typeof window !== 'undefined' &&
+      isNetworkFetchError(err) &&
+      urlStr.startsWith(SUPABASE_URL)
+    ) {
+      const proxyPath = `/api/sb${urlStr.slice(SUPABASE_URL.length)}`;
+      if (input instanceof Request) {
+        const method = input.method || 'GET';
+        const hasBody = method !== 'GET' && method !== 'HEAD';
+        const bodyBuf = hasBody ? await input.clone().arrayBuffer() : undefined;
+        return await resilientFetch(
+          proxyPath,
+          {
+            method,
+            headers: input.headers,
+            body: bodyBuf && bodyBuf.byteLength > 0 ? bodyBuf : undefined,
+          },
+          { retries: 1, retryDelayMs: 250, timeoutMs: proxyTimeoutMs }
+        );
+      }
+      return await resilientFetch(proxyPath, init, {
+        retries: 1,
+        retryDelayMs: 250,
+        timeoutMs: proxyTimeoutMs,
+      });
+    }
+    throw err;
+  }
+}
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
   auth: {
@@ -94,21 +278,57 @@ export const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
     autoRefreshToken: true,
     detectSessionInUrl: true,
   },
+  global: {
+    fetch: resilientSupabaseFetch,
+  },
 });
 
 export async function lookupEmailByUsername(username: string): Promise<string | null> {
   const cleanUsername = normalizeUsername(username);
   if (!cleanUsername) return null;
 
-  const { data, error } = await supabase.rpc('get_email_by_username', {
-    p_username: cleanUsername,
-  });
+  let rpcErrorMessage: string | null = null;
+  try {
+    const { data, error } = await supabase.rpc('get_email_by_username', {
+      p_username: cleanUsername,
+    });
 
-  if (error) {
-    throw new Error(`Unable to verify username: ${error.message}`);
+    if (!error) {
+      return typeof data === 'string' && data.trim() ? data.trim().toLowerCase() : null;
+    }
+    rpcErrorMessage = error.message || '';
+  } catch (err) {
+    rpcErrorMessage = err instanceof Error ? err.message : String(err);
   }
 
-  return typeof data === 'string' && data.trim() ? data.trim().toLowerCase() : null;
+  // Same-origin fallback if direct RPC failed due to network/ISP issues
+  try {
+    const fallbackRes = await resilientFetch('/api/auth/resolve-username', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: cleanUsername }),
+    });
+    if (fallbackRes.ok) {
+      const payload = (await fallbackRes.json()) as { email?: string | null };
+      return typeof payload.email === 'string' && payload.email.trim()
+        ? payload.email.trim().toLowerCase()
+        : null;
+    }
+  } catch (fallbackErr) {
+    if (isNetworkFetchError(fallbackErr) || (rpcErrorMessage && /failed to fetch/i.test(rpcErrorMessage))) {
+      throw new Error(
+        'Connection error while verifying your username. Please check your internet connection and try again.'
+      );
+    }
+  }
+
+  if (rpcErrorMessage && /failed to fetch|network/i.test(rpcErrorMessage)) {
+    throw new Error(
+      'Connection error while verifying your username. Please check your internet connection and try again.'
+    );
+  }
+
+  throw new Error(`Unable to verify username: ${rpcErrorMessage || 'Unknown error'}`);
 }
 
 export type SignUpAccountResult =
@@ -158,11 +378,8 @@ export async function signUpWithAccount(params: {
     options: {
       emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
       data: {
-        username: cleanUsername,
-        full_name: cleanFullName,
         role: params.role,
-        institution_name: cleanInstitutionName,
-        marketing_opt_in: marketingOptIn,
+        full_name: cleanFullName,
       },
     },
   });
@@ -397,16 +614,25 @@ export async function signInWithIdentifier(params: {
     if (msg.includes('invalid login credentials')) {
       throw new Error('Incorrect username/email or password.');
     }
-    throw new Error(error.message);
+    if (isNetworkFetchError(error) || msg.includes('failed to fetch') || msg.includes('network')) {
+      throw new Error(
+        'Connection error while signing in. Please check your internet connection and try again.'
+      );
+    }
+    throw new Error(sanitizeHttpErrorMessage(error.message, 'Unable to sign in right now.'));
   }
 
   if (!data.user) {
     throw new Error('Sign in failed: user record missing.');
   }
 
+  const activeSession = await ensureCompactSession(data.session);
+  const activeUserMeta =
+    activeSession?.user?.user_metadata ?? data.user.user_metadata;
+
   const profile = await fetchOrCreateProfile(data.user.id, fallbackUsername, {
     email: data.user.email || emailToUse,
-    userMetadata: data.user.user_metadata,
+    userMetadata: activeUserMeta,
   });
 
   return { kind: 'user', userId: data.user.id, profile };
@@ -475,10 +701,87 @@ export async function fetchProfile(userId: string): Promise<Profile | null> {
     .maybeSingle();
 
   if (error) {
-    throw new Error(error.message);
+    throw new Error(sanitizeHttpErrorMessage(error.message, 'Unable to load user profile.'));
   }
 
   return (data as Profile | null) ?? null;
+}
+
+function mergeLecturerFallbackFromAuthMeta(
+  profileRow: Profile,
+  userMetadata?: Record<string, unknown> | null
+): Profile {
+  const fallback =
+    userMetadata &&
+    typeof userMetadata === 'object' &&
+    userMetadata.lecturer_verification &&
+    typeof userMetadata.lecturer_verification === 'object'
+      ? (userMetadata.lecturer_verification as Record<string, unknown>)
+      : null;
+
+  let merged: Profile = profileRow;
+  if (fallback) {
+    merged = {
+      ...profileRow,
+      is_verified_lecturer:
+        profileRow.is_verified_lecturer ??
+        (typeof fallback.is_verified_lecturer === 'boolean'
+          ? fallback.is_verified_lecturer
+          : undefined),
+      lecturer_status:
+        profileRow.lecturer_status ??
+        (typeof fallback.lecturer_status === 'string'
+          ? (fallback.lecturer_status as Profile['lecturer_status'])
+          : undefined),
+      department:
+        profileRow.department ??
+        (typeof fallback.department === 'string' ? fallback.department : undefined),
+      program_name:
+        profileRow.program_name ??
+        (typeof fallback.program_name === 'string' ? fallback.program_name : undefined),
+      courses_taught:
+        profileRow.courses_taught ??
+        (Array.isArray(fallback.courses_taught)
+          ? (fallback.courses_taught as string[])
+          : undefined),
+      specialization:
+        profileRow.specialization ??
+        (typeof fallback.specialization === 'string' ? fallback.specialization : undefined),
+      teaching_experience_summary:
+        profileRow.teaching_experience_summary ??
+        (typeof fallback.teaching_experience_summary === 'string'
+          ? fallback.teaching_experience_summary
+          : undefined),
+      bio: profileRow.bio ?? (typeof fallback.bio === 'string' ? fallback.bio : undefined),
+      teaching_mode:
+        profileRow.teaching_mode ??
+        (typeof fallback.teaching_mode === 'string'
+          ? (fallback.teaching_mode as Profile['teaching_mode'])
+          : undefined),
+      availability:
+        profileRow.availability ??
+        (typeof fallback.availability === 'string' ? fallback.availability : undefined),
+      session_rate_zmw:
+        profileRow.session_rate_zmw ??
+        (typeof fallback.session_rate_zmw === 'number' ? fallback.session_rate_zmw : undefined),
+      qualifications:
+        profileRow.qualifications ??
+        (typeof fallback.qualifications === 'string' ? fallback.qualifications : null),
+    };
+  }
+
+  // Ensure an admin-verified lecturer with profile identity details is never bounced back into OnboardingWizard
+  if (
+    merged.role === 'lecturer' &&
+    !merged.onboarding_completed &&
+    (merged.is_verified_lecturer === true || merged.lecturer_verified === true) &&
+    String(merged.lecturer_status || merged.verification_status || '').toLowerCase() === 'approved' &&
+    Boolean(merged.full_name?.trim())
+  ) {
+    merged = { ...merged, onboarding_completed: true };
+  }
+
+  return merged;
 }
 
 export async function fetchOrCreateProfile(
@@ -496,19 +799,26 @@ export async function fetchOrCreateProfile(
       : null;
 
   if (existing) {
-    if (!existing.email && authEmail && !authEmail.endsWith('@myscholar.local')) {
-      const { data: synced } = await supabase
-        .from('profiles')
-        .update({
-          email: authEmail,
-          correspondence_email: existing.correspondence_email || authEmail,
-        })
-        .eq('id', userId)
-        .select('*')
-        .maybeSingle();
-      if (synced) return synced as Profile;
+    const hydrated = mergeLecturerFallbackFromAuthMeta(existing, options?.userMetadata);
+    if (!hydrated.email && authEmail && !authEmail.endsWith('@myscholar.local')) {
+      try {
+        const { data: synced } = await supabase
+          .from('profiles')
+          .update({
+            email: authEmail,
+            correspondence_email: hydrated.correspondence_email || authEmail,
+          })
+          .eq('id', userId)
+          .select('*')
+          .maybeSingle();
+        if (synced) {
+          return mergeLecturerFallbackFromAuthMeta(synced as Profile, options?.userMetadata);
+        }
+      } catch {
+        // Ignore non-fatal email backfill failure so login never blocks
+      }
     }
-    return existing;
+    return hydrated;
   }
 
   const meta = options?.userMetadata ?? {};
@@ -549,29 +859,38 @@ export async function fetchOrCreateProfile(
   if (error || !data) {
     throw new Error(error?.message || 'Unable to load user profile.');
   }
-  return data as Profile;
+  return mergeLecturerFallbackFromAuthMeta(data as Profile, options?.userMetadata);
 }
 
-export async function fetchInstitutionsAndPrograms(): Promise<{
+export async function fetchInstitutionsAndPrograms(options?: {
+  forceRefresh?: boolean;
+}): Promise<{
   institutions: Institution[];
   programs: Program[];
 }> {
-  const [instResult, progResult] = await Promise.all([
-    supabase.from('institutions').select('id, name, short_code').order('name', { ascending: true }),
-    supabase.from('programs').select('id, institution_id, name').order('name', { ascending: true }),
-  ]);
+  return cachedAsync(
+    'catalog:institutions_and_programs',
+    10 * 60_000,
+    async () => {
+      const [instResult, progResult] = await Promise.all([
+        supabase.from('institutions').select('id, name, short_code').order('name', { ascending: true }),
+        supabase.from('programs').select('id, institution_id, name').order('name', { ascending: true }),
+      ]);
 
-  if (instResult.error) {
-    throw new Error(`Failed to load universities: ${instResult.error.message}`);
-  }
-  if (progResult.error) {
-    throw new Error(`Failed to load programs: ${progResult.error.message}`);
-  }
+      if (instResult.error) {
+        throw new Error(`Failed to load universities: ${instResult.error.message}`);
+      }
+      if (progResult.error) {
+        throw new Error(`Failed to load programs: ${progResult.error.message}`);
+      }
 
-  return {
-    institutions: (instResult.data ?? []) as Institution[],
-    programs: (progResult.data ?? []) as Program[],
-  };
+      return {
+        institutions: (instResult.data ?? []) as Institution[],
+        programs: (progResult.data ?? []) as Program[],
+      };
+    },
+    options
+  );
 }
 
 export async function uploadLecturerCredentialDoc(params: {
@@ -779,6 +1098,12 @@ const RESOURCE_SELECT_LEGACY =
 const RESOURCE_SELECT_FULL =
   `${RESOURCE_SELECT_LEGACY}, submitted_by_user_id, submitted_by_role, reward_granted, file_sha256, source_type, file_size_bytes, is_paid, price_zmw`;
 
+const RESOURCE_SELECT_DASHBOARD_LEGACY =
+  'id, title, hub_type, category, course_code, academic_year, media_url, duration_seconds, uploaded_by, contributor_id, origin_scope, approval_status, is_demo, program_id, institution_id, created_at';
+
+const RESOURCE_SELECT_DASHBOARD_FULL =
+  `${RESOURCE_SELECT_DASHBOARD_LEGACY}, submitted_by_user_id`;
+
 function isMissingResourceTrackingColumnError(err: { code?: string; message?: string } | null): boolean {
   if (!err) return false;
   if (err.code === '42703' || err.code === 'PGRST204') return true;
@@ -827,32 +1152,81 @@ export async function fetchHubResources(hubType: HubType): Promise<Resource[]> {
   );
 }
 
-export async function fetchAllAccessibleResources(): Promise<Resource[]> {
-  let { data, error } = await supabase
-    .from('resources')
-    .select(RESOURCE_SELECT_FULL)
-    .or('is_demo.is.null,is_demo.eq.false')
-    .order('created_at', { ascending: false });
+export async function fetchDashboardResources(options?: {
+  forceRefresh?: boolean;
+}): Promise<Resource[]> {
+  return cachedAsync(
+    'resources:dashboard',
+    2 * 60_000,
+    async () => {
+      let { data, error } = await supabase
+        .from('resources')
+        .select(RESOURCE_SELECT_DASHBOARD_FULL)
+        .or('is_demo.is.null,is_demo.eq.false')
+        .order('created_at', { ascending: false })
+        .limit(250);
 
-  if (error && isMissingResourceTrackingColumnError(error)) {
-    const fallback = await supabase
-      .from('resources')
-      .select(RESOURCE_SELECT_LEGACY)
-      .or('is_demo.is.null,is_demo.eq.false')
-      .order('created_at', { ascending: false });
-    data = fallback.data as typeof data;
-    error = fallback.error;
-  }
+      if (error && isMissingResourceTrackingColumnError(error)) {
+        const fallback = await supabase
+          .from('resources')
+          .select(RESOURCE_SELECT_DASHBOARD_LEGACY)
+          .or('is_demo.is.null,is_demo.eq.false')
+          .order('created_at', { ascending: false })
+          .limit(250);
+        data = fallback.data as typeof data;
+        error = fallback.error;
+      }
 
-  if (error) {
-    throw new Error(error.message);
-  }
+      if (error) {
+        throw new Error(error.message);
+      }
 
-  return ((data ?? []) as Resource[]).filter(
-    (r) =>
-      r.is_demo !== true &&
-      r.approval_status !== 'pending' &&
-      r.approval_status !== 'rejected'
+      return ((data ?? []) as Resource[]).filter(
+        (r) =>
+          r.is_demo !== true &&
+          r.approval_status !== 'pending' &&
+          r.approval_status !== 'rejected'
+      );
+    },
+    options
+  );
+}
+
+export async function fetchAllAccessibleResources(options?: {
+  forceRefresh?: boolean;
+}): Promise<Resource[]> {
+  return cachedAsync(
+    'resources:all_accessible',
+    2 * 60_000,
+    async () => {
+      let { data, error } = await supabase
+        .from('resources')
+        .select(RESOURCE_SELECT_FULL)
+        .or('is_demo.is.null,is_demo.eq.false')
+        .order('created_at', { ascending: false });
+
+      if (error && isMissingResourceTrackingColumnError(error)) {
+        const fallback = await supabase
+          .from('resources')
+          .select(RESOURCE_SELECT_LEGACY)
+          .or('is_demo.is.null,is_demo.eq.false')
+          .order('created_at', { ascending: false });
+        data = fallback.data as typeof data;
+        error = fallback.error;
+      }
+
+      if (error) {
+        throw new Error(error.message);
+      }
+
+      return ((data ?? []) as Resource[]).filter(
+        (r) =>
+          r.is_demo !== true &&
+          r.approval_status !== 'pending' &&
+          r.approval_status !== 'rejected'
+      );
+    },
+    options
   );
 }
 
@@ -1196,6 +1570,7 @@ export async function createStudyResource(params: {
     throw new Error(error?.message || 'Failed to save study resource.');
   }
 
+  invalidateClientCache('resources:');
   const created = data as Resource;
   return {
     ...created,
@@ -1382,10 +1757,23 @@ export function createAdminSessionProfile(username: string = 'Admin'): Profile {
 }
 
 export async function getSupabaseAccessToken(): Promise<string | null> {
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
-  return session?.access_token ?? activeAdminSessionToken ?? null;
+  if (cachedAccessToken && Date.now() < cachedAccessTokenExpiresAtMs - 30_000) {
+    return cachedAccessToken;
+  }
+  try {
+    const sessionResult = await Promise.race([
+      supabase.auth.getSession(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 6_000)),
+    ]);
+    const session = sessionResult?.data?.session ?? null;
+    if (session?.access_token) {
+      syncCachedSessionToken(session);
+      return session.access_token;
+    }
+  } catch {
+    // Fall back to any cached or admin token
+  }
+  return cachedAccessToken ?? activeAdminSessionToken ?? null;
 }
 
 export async function askKuzipa(params: {
@@ -1883,22 +2271,29 @@ export async function createTuitionBooking(params: {
   return data as TuitionBooking;
 }
 
-export async function fetchLecturerWorkspaceData(lecturerId: string): Promise<{
+export async function fetchLecturerWorkspaceData(
+  lecturerId: string,
+  options?: { includeBookings?: boolean }
+): Promise<{
   courses: LecturerCourse[];
   bookings: TuitionBooking[];
   ledger: CommissionLedgerEntry[];
 }> {
+  const includeBookings = options?.includeBookings !== false;
+
   const [courseResult, bookingResult, ledgerResult] = await Promise.all([
     supabase
       .from('lecturer_courses')
       .select('id, lecturer_id, course_code, course_title, program_id, institution_id, created_at')
       .eq('lecturer_id', lecturerId)
       .order('created_at', { ascending: false }),
-    supabase
-      .from('tuition_bookings')
-      .select(TUITION_BOOKING_SELECT)
-      .eq('lecturer_id', lecturerId)
-      .order('session_date', { ascending: true }),
+    includeBookings
+      ? supabase
+          .from('tuition_bookings')
+          .select(TUITION_BOOKING_SELECT)
+          .eq('lecturer_id', lecturerId)
+          .order('session_date', { ascending: true })
+      : Promise.resolve({ data: [] as TuitionBooking[], error: null }),
     supabase
       .from('commission_ledger')
       .select(
@@ -1919,7 +2314,9 @@ export async function fetchLecturerWorkspaceData(lecturerId: string): Promise<{
   }
 
   const bookingRows = (bookingResult.data ?? []) as TuitionBooking[];
-  const studentIds = Array.from(new Set(bookingRows.map((b) => b.student_id).filter(Boolean)));
+  const studentIds = includeBookings
+    ? Array.from(new Set(bookingRows.map((b) => b.student_id).filter(Boolean)))
+    : [];
 
   let studentMap = new Map<
     string,
@@ -1947,10 +2344,12 @@ export async function fetchLecturerWorkspaceData(lecturerId: string): Promise<{
 
   return {
     courses: (courseResult.data ?? []) as LecturerCourse[],
-    bookings: bookingRows.map((b) => ({
-      ...b,
-      student: studentMap.get(b.student_id) ?? null,
-    })),
+    bookings: includeBookings
+      ? bookingRows.map((b) => ({
+          ...b,
+          student: studentMap.get(b.student_id) ?? null,
+        }))
+      : [],
     ledger: (ledgerResult.data ?? []) as CommissionLedgerEntry[],
   };
 }
@@ -2665,17 +3064,26 @@ const SHORT_ENROLLMENT_SELECT =
 const SHORT_ENROLLMENT_SELECT_EXTENDED =
   `${SHORT_ENROLLMENT_SELECT}, status, payment_verified, payment_id`;
 
-export async function fetchShortCourses(): Promise<ShortCourse[]> {
-  const { data, error } = await supabase
-    .from('short_courses')
-    .select(SHORT_COURSE_SELECT)
-    .order('created_at', { ascending: false });
+export async function fetchShortCourses(options?: {
+  forceRefresh?: boolean;
+}): Promise<ShortCourse[]> {
+  return cachedAsync(
+    'short_courses:catalog',
+    2 * 60_000,
+    async () => {
+      const { data, error } = await supabase
+        .from('short_courses')
+        .select(SHORT_COURSE_SELECT)
+        .order('created_at', { ascending: false });
 
-  if (error) {
-    return mergeCatalogShortCourses(STARTER_SHORT_COURSES);
-  }
-  const withStarters = mergeWithStarterSeed((data ?? []) as ShortCourse[], STARTER_SHORT_COURSES);
-  return mergeCatalogShortCourses(withStarters);
+      if (error) {
+        return mergeCatalogShortCourses(STARTER_SHORT_COURSES);
+      }
+      const withStarters = mergeWithStarterSeed((data ?? []) as ShortCourse[], STARTER_SHORT_COURSES);
+      return mergeCatalogShortCourses(withStarters);
+    },
+    options
+  );
 }
 
 export async function fetchMyShortCourseEnrollments(
@@ -2801,6 +3209,7 @@ export async function generateShortCourseSlides(params: {
   summary?: string;
   moduleTitle?: string;
   durationWeeks?: number;
+  slidesPerUnit?: number;
 }): Promise<{ slides: ShortCourseSlide[]; worksheetOutline: string }> {
   const token = await getSupabaseAccessToken();
   if (!token) {
@@ -2828,12 +3237,65 @@ export async function generateShortCourseSlides(params: {
   };
 }
 
+export interface GeneratedUnitsBatchResponse {
+  units: ShortCourseModule[];
+  batchMeta: {
+    unitStartIndex: number;
+    unitCount: number;
+    totalUnits: number;
+    slidesPerUnit: number;
+    nextUnitStartIndex: number | null;
+    done: boolean;
+  };
+  provider: string;
+}
+
+export async function generateShortCourseUnitsBatch(params: {
+  title: string;
+  courseCode?: string;
+  summary?: string;
+  durationWeeks?: number;
+  totalUnits: number;
+  unitStartIndex: number;
+  unitBatchSize?: number;
+  slidesPerUnit?: number;
+  unitTitles?: string[];
+}): Promise<GeneratedUnitsBatchResponse> {
+  const token = await getSupabaseAccessToken();
+  if (!token) {
+    throw new Error('Sign in as a verified lecturer or administrator to generate course units.');
+  }
+  const res = await fetch('/api/short-courses/generate-slides', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      ...params,
+      batchMode: true,
+    }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as Partial<GeneratedUnitsBatchResponse> & {
+    error?: string;
+  };
+  if (!res.ok || !Array.isArray(payload.units) || !payload.batchMeta) {
+    throw new Error(payload.error || 'Unable to generate course units right now.');
+  }
+  return {
+    units: payload.units,
+    batchMeta: payload.batchMeta,
+    provider: payload.provider ?? 'ai',
+  };
+}
+
 export interface AdminResourceRow extends Resource {
   contributor?: {
     id: string;
     username: string;
     full_name: string | null;
     email?: string | null;
+    role?: string | null;
     subscription_tier?: string | null;
     trial_ends_at?: string | null;
   } | null;
@@ -2899,48 +3361,63 @@ export async function adminLoginRequest(
   username: string,
   password: string
 ): Promise<{ token: string; admin: { username: string } }> {
-  const res = await fetch('/api/admin/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  });
-  const data = (await res.json()) as {
-    token?: string;
-    admin?: { username: string };
-    error?: string;
-  };
-  if (!res.ok || !data.token || !data.admin) {
-    throw new Error(data.error || 'Admin authentication failed.');
+  try {
+    const res = await resilientFetch('/api/admin/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    const data = (await res.json()) as {
+      token?: string;
+      admin?: { username: string };
+      error?: string;
+    };
+    if (!res.ok || !data.token || !data.admin) {
+      throw new Error(data.error || 'Admin authentication failed.');
+    }
+    return { token: data.token, admin: data.admin };
+  } catch (err) {
+    throw toFriendlyFetchError(
+      err,
+      'Unable to reach the Admin authentication server. Please check your connection and try again.'
+    );
   }
-  return { token: data.token, admin: data.admin };
 }
 
 export async function fetchAdminOverview(adminToken: string): Promise<AdminOverviewPayload> {
-  const res = await fetch('/api/admin/overview', {
-    headers: { Authorization: `Bearer ${adminToken}` },
-  });
-  const data = (await res.json()) as AdminOverviewPayload & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Unable to load Admin Portal overview.');
+  try {
+    const res = await resilientFetch('/api/admin/overview', {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    const data = (await res.json()) as AdminOverviewPayload & { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || 'Unable to load Admin Portal overview.');
+    }
+    return data;
+  } catch (err) {
+    throw toFriendlyFetchError(
+      err,
+      'Unable to load Admin Portal users and overview. Please check your connection and tap Refresh.'
+    );
   }
-  return data;
 }
 
 export async function fetchSignedCredentialUrl(
   adminToken: string,
-  docUrlOrPath: string
+  docUrlOrPath: string,
+  bucket?: 'lecturer-credentials' | 'scholar-files'
 ): Promise<string> {
-  const res = await fetch('/api/admin/signed-doc-url', {
+  const res = await resilientFetch('/api/admin/signed-doc-url', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${adminToken}`,
     },
-    body: JSON.stringify({ docUrlOrPath }),
+    body: JSON.stringify({ docUrlOrPath, ...(bucket ? { bucket } : {}) }),
   });
   const data = (await res.json()) as { url?: string; error?: string };
   if (!res.ok || !data.url) {
-    throw new Error(data.error || 'Unable to generate qualification document link.');
+    throw new Error(data.error || 'Unable to generate document access link.');
   }
   return data.url;
 }
@@ -3935,7 +4412,7 @@ export async function requestOwnAccountDeletion(params: {
   }
 
   if (payload.status === 'deleted') {
-    await supabase.auth.signOut().catch(() => undefined);
+    await signOutUser();
     return {
       deletedImmediately: true,
       message:
@@ -3955,9 +4432,15 @@ export async function requestOwnAccountDeletion(params: {
 }
 
 export async function signOutUser(): Promise<void> {
-  const { error } = await supabase.auth.signOut();
-  if (error) {
-    throw new Error(error.message);
+  syncCachedSessionToken(null);
+  invalidateClientCache();
+  try {
+    const { error } = await supabase.auth.signOut();
+    if (error) {
+      await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
+    }
+  } catch {
+    await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
   }
 }
 
@@ -3965,7 +4448,7 @@ export async function fetchExamDraft(): Promise<unknown> {
   const token = await getSupabaseAccessToken();
   if (!token) return null;
   try {
-    const res = await fetch('/api/exam-draft', {
+    const res = await resilientFetch('/api/exam-draft', {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) return null;
@@ -3980,7 +4463,7 @@ export async function saveExamDraft(draft: unknown): Promise<void> {
   const token = await getSupabaseAccessToken();
   if (!token) return;
   try {
-    await fetch('/api/exam-draft', {
+    await resilientFetch('/api/exam-draft', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -3997,7 +4480,7 @@ export async function fetchLecturerPayoutClaims(): Promise<Array<Record<string, 
   const token = await getSupabaseAccessToken();
   if (!token) return [];
   try {
-    const res = await fetch('/api/lecturer/payout-claims', {
+    const res = await resilientFetch('/api/lecturer/payout-claims', {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) return [];
@@ -4011,7 +4494,7 @@ export async function fetchLecturerPayoutClaims(): Promise<Array<Record<string, 
 export async function fetchLecturerCourseCredits(): Promise<number> {
   const token = await getSupabaseAccessToken();
   if (!token) throw new Error('Authentication required.');
-  const res = await fetch('/api/lecturer/course-credit', {
+  const res = await resilientFetch('/api/lecturer/course-credit', {
     headers: { Authorization: `Bearer ${token}` },
   });
   const data = (await res.json().catch(() => ({}))) as { lecturer_credit_zmw?: number; error?: string };

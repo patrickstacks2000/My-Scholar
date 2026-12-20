@@ -74,6 +74,7 @@ export function AdminFinanceTab({
         enrollments: overview.finance?.enrollments ?? [],
         shortCourses: overview.finance?.shortCourses ?? [],
         profiles: overview.profiles ?? [],
+        payments: overview.payments ?? [],
       }),
     [overview]
   );
@@ -127,24 +128,33 @@ export function AdminFinanceTab({
                 : `User ${String(payment.user_id || '').slice(0, 8)}`;
 
               const planText = typeof payment.plan === 'string' ? payment.plan : '';
-              const fallbackPurpose = planText.startsWith('short_course:')
-                ? `Short Course (${planText.slice('short_course:'.length).slice(0, 8)}…)`
-                : planText.startsWith('paid_material:')
-                  ? `Paid Material (${planText.slice('paid_material:'.length).slice(0, 8)}…)`
-                  : planText === 'tier_2' || planText === 'tier_1' || planText === 'monthly'
-                    ? 'Monthly Subscription (ZMW 30/mo)'
-                    : 'General Payment Request';
-              const purposeText = payment.payment_purpose?.trim() || fallbackPurpose;
-              const categoryText = (
-                payment.payment_category ||
-                (planText.startsWith('short_course:')
-                  ? 'short_course'
+              const rawCat = String(payment.payment_category || '').trim().toLowerCase();
+              const isTuitionPayment =
+                rawCat === 'tuition' ||
+                planText === 'tuition_booking' ||
+                planText.startsWith('tuition_booking:');
+              const fallbackPurpose = isTuitionPayment
+                ? `Tuition Booking (${planText.startsWith('tuition_booking:') ? planText.slice('tuition_booking:'.length).slice(0, 8) + '…' : 'session'})`
+                : planText.startsWith('short_course:')
+                  ? `Short Course (${planText.slice('short_course:'.length).slice(0, 8)}…)`
                   : planText.startsWith('paid_material:')
-                    ? 'paid_material'
-                    : planText
-                      ? 'subscription'
-                      : 'general')
-              ).replace(/_/g, ' ');
+                    ? `Paid Material (${planText.slice('paid_material:'.length).slice(0, 8)}…)`
+                    : planText === 'tier_2' || planText === 'tier_1' || planText === 'monthly'
+                      ? 'Monthly Subscription (ZMW 30/mo)'
+                      : 'General Payment Request';
+              const purposeText = payment.payment_purpose?.trim() || fallbackPurpose;
+              const categoryText = isTuitionPayment
+                ? 'ZMW Tuition'
+                : (
+                    payment.payment_category ||
+                    (planText.startsWith('short_course:')
+                      ? 'short_course'
+                      : planText.startsWith('paid_material:')
+                        ? 'paid_material'
+                        : planText
+                          ? 'subscription'
+                          : 'general')
+                  ).replace(/_/g, ' ');
               const refText =
                 payment.reference_code?.trim() || payment.payment_reference?.trim() || null;
 
@@ -161,7 +171,13 @@ export function AdminFinanceTab({
                       <span className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
                         {formatZmw(payment.amount_zmw)}
                       </span>
-                      <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium capitalize text-slate-700">
+                      <span
+                        className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                          isTuitionPayment
+                            ? 'bg-blue-50 text-[#1E3A5F] border border-blue-200'
+                            : 'bg-slate-100 capitalize text-slate-700'
+                        }`}
+                      >
                         {categoryText}
                       </span>
                       {refText ? (
@@ -194,6 +210,11 @@ export function AdminFinanceTab({
                     </div>
                     <p className="text-xs font-medium text-slate-800">
                       Purpose: <span className="font-normal text-slate-700">{purposeText}</span>
+                      {isTuitionPayment && (
+                        <span className="ml-2 text-[11px] text-[#1E3A5F]">
+                          (Verifying unlocks only this tuition booking)
+                        </span>
+                      )}
                     </p>
                     <p className="text-xs text-slate-500">
                       {payment.payer?.email ? `${payment.payer.email} · ` : ''}
@@ -482,7 +503,10 @@ export function AdminFinanceTab({
                       <td className="px-4 py-3 whitespace-nowrap">
                         <span
                           className={`inline-block rounded-md px-2 py-0.5 text-xs font-medium ${
-                            row.status === 'paid_out' || row.status === 'completed' || row.status === 'active'
+                            row.status === 'paid_out' ||
+                            row.status === 'completed' ||
+                            row.status === 'active' ||
+                            row.status === 'verified'
                               ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                               : row.status === 'ready_for_payout'
                               ? 'bg-blue-50 text-[#1E3A5F] border border-blue-200'

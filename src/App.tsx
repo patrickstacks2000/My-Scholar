@@ -16,6 +16,7 @@ import {
 import { KuzipaView } from './components/KuzipaView';
 import { LecturerHubView } from './components/LecturerHubView';
 import { LegalDocumentModal, LegalDocumentPage } from './components/LegalDocumentView';
+import { LecturerProfileView } from './components/LecturerProfileView';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { ProfileView } from './components/ProfileView';
 import { ResetPasswordView } from './components/ResetPasswordView';
@@ -32,12 +33,15 @@ import { VideoHubView } from './components/VideoHubView';
 import {
   ADMIN_SESSION_PROFILE_ID,
   createAdminSessionProfile,
+  ensureCompactSession,
   fetchOrCreateProfile,
   persistTourDismissed,
   setActiveAdminToken,
   signOutUser,
   supabase,
+  syncCachedSessionToken,
 } from './lib/supabase';
+import { sanitizeHttpErrorMessage } from './utils/resilientFetch';
 import {
   canUploadResources,
   isAccountSuspended,
@@ -102,6 +106,8 @@ export default function App() {
   const [legalModalDoc, setLegalModalDoc] = useState<LegalDocId | null>(null);
   const [tourOpen, setTourOpen] = useState(false);
   const tourCheckedForUserRef = useRef<string | null>(null);
+  const profileRef = useRef<Profile | null>(null);
+  profileRef.current = profile;
 
   const navigateToLegalRoute = (docId: LegalDocId) => {
     setLegalModalDoc(null);
@@ -183,10 +189,14 @@ export default function App() {
       }
     }
 
+    let deferredProfileTimer: number | null = null;
+
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (event, session) => {
+    } = supabase.auth.onAuthStateChange((event, session) => {
       if (!mounted) return;
+      syncCachedSessionToken(session);
+
       if (event === 'PASSWORD_RECOVERY') {
         isRecoveryUrl = true;
         setPasswordRecoveryMode(true);
@@ -210,55 +220,91 @@ export default function App() {
         return;
       }
       if (event === 'SIGNED_IN' && session?.user && !isRecoveryUrl) {
-        try {
-          const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
-          const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
-            email: session.user.email ?? null,
-            userMetadata: session.user.user_metadata,
-          });
-          if (mounted) {
-            setProfile((current) => current ?? normalizeProfileForSession(loadedProfile));
-          }
-        } catch {
-          // Handled by bootstrapSession or explicit sign-in call
+        // Defer outside Supabase's Web Lock callback to prevent navigator.locks deadlock
+        const signedInSession = session;
+        const userId = signedInSession.user.id;
+        const userEmail = signedInSession.user.email ?? null;
+        if (deferredProfileTimer !== null) {
+          window.clearTimeout(deferredProfileTimer);
         }
+        deferredProfileTimer = window.setTimeout(() => {
+          deferredProfileTimer = null;
+          if (!mounted || profileRef.current?.id === userId) return;
+          const fallbackName = userEmail?.split('@')[0] ?? 'scholar';
+          void ensureCompactSession(signedInSession)
+            .then((compacted) => {
+              if (!mounted || profileRef.current?.id === userId) return null;
+              const userMetadata = compacted?.user?.user_metadata ?? signedInSession.user.user_metadata;
+              return fetchOrCreateProfile(userId, fallbackName, {
+                email: userEmail,
+                userMetadata,
+              });
+            })
+            .then((loadedProfile) => {
+              if (!mounted || !loadedProfile) return;
+              setProfile((current) =>
+                current && current.id === userId ? current : normalizeProfileForSession(loadedProfile)
+              );
+            })
+            .catch(() => {
+              // Handled by bootstrapSession or explicit sign-in call
+            });
+        }, 0);
       }
     });
 
     const bootstrapSession = async () => {
       try {
-        const {
-          data: { session },
-          error,
-        } = await supabase.auth.getSession();
+        const result = await Promise.race([
+          (async () => {
+            const {
+              data: { session },
+              error,
+            } = await supabase.auth.getSession();
 
-        if (error) {
-          throw new Error(error.message);
-        }
+            if (error) {
+              throw new Error(error.message);
+            }
 
-        if (session?.user && mounted) {
-          setRecoveryEmail(session.user.email ?? null);
-          const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
-          const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
-            email: session.user.email ?? null,
-            userMetadata: session.user.user_metadata,
-          });
-          if (mounted) {
-            setProfile(normalizeProfileForSession(loadedProfile));
-          }
-        } else if (mounted && typeof window !== 'undefined') {
-          const storedAdminToken = window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY);
-          if (storedAdminToken) {
-            setAdminToken(storedAdminToken);
-            setActiveAdminToken(storedAdminToken);
-            setProfile(createAdminSessionProfile('Admin'));
-          }
-        }
+            const compactedSession = await ensureCompactSession(session);
+            const activeSession = compactedSession ?? session;
+
+            if (activeSession?.user && mounted) {
+              setRecoveryEmail(activeSession.user.email ?? null);
+              const fallbackName = activeSession.user.email?.split('@')[0] ?? 'scholar';
+              const loadedProfile = await fetchOrCreateProfile(activeSession.user.id, fallbackName, {
+                email: activeSession.user.email ?? null,
+                userMetadata: activeSession.user.user_metadata,
+              });
+              if (mounted) {
+                setProfile(normalizeProfileForSession(loadedProfile));
+              }
+            } else if (mounted && typeof window !== 'undefined') {
+              const storedAdminToken = window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY);
+              if (storedAdminToken) {
+                setAdminToken(storedAdminToken);
+                setActiveAdminToken(storedAdminToken);
+                setProfile(createAdminSessionProfile('Admin'));
+              }
+            }
+          })(),
+          new Promise<never>((_, reject) =>
+            window.setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    'Loading your account timed out. Please check your connection and try again.'
+                  )
+                ),
+              14_000
+            )
+          ),
+        ]);
+        void result;
       } catch (err) {
         if (mounted) {
-          setSessionError(
-            err instanceof Error ? err.message : 'Unable to restore session.'
-          );
+          const raw = err instanceof Error ? err.message : 'Unable to restore session.';
+          setSessionError(sanitizeHttpErrorMessage(raw, 'Unable to restore session.'));
         }
       } finally {
         if (mounted) {
@@ -267,10 +313,13 @@ export default function App() {
       }
     };
 
-    bootstrapSession();
+    void bootstrapSession();
 
     return () => {
       mounted = false;
+      if (deferredProfileTimer !== null) {
+        window.clearTimeout(deferredProfileTimer);
+      }
       subscription.unsubscribe();
     };
   }, []);
@@ -284,8 +333,7 @@ export default function App() {
 
     const canEnterWorkspace =
       !isAccountSuspended(profile) &&
-      (profile.onboarding_completed || profile.role === 'admin') &&
-      !(profile.role === 'lecturer' && !isApprovedLecturer(profile));
+      (profile.onboarding_completed || profile.role === 'admin');
 
     if (!canEnterWorkspace) return;
 
@@ -310,6 +358,8 @@ export default function App() {
   const handleSignOut = async () => {
     try {
       await signOutUser();
+    } catch {
+      // Clear local session state even if network sign-out fails
     } finally {
       applyAdminToken(null);
       setProfile(null);
@@ -382,16 +432,30 @@ export default function App() {
             Session check failed
           </h1>
           <p className="mt-2 text-sm text-slate-600">{sessionError}</p>
-          <button
-            type="button"
-            onClick={() => {
-              setSessionError(null);
-              setProfile(null);
-            }}
-            className="mt-4 rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49]"
-          >
-            Return to Sign In
-          </button>
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                if (typeof window !== 'undefined') {
+                  window.location.reload();
+                }
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSessionError(null);
+                setProfile(null);
+                void signOutUser().catch(() => undefined);
+              }}
+              className="rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49]"
+            >
+              Return to Sign In
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -486,8 +550,13 @@ export default function App() {
         <OnboardingWizard
           profile={profile}
           onCompleted={(updatedProfile) => {
-            setProfile(normalizeProfileForSession(updatedProfile));
-            setSection('dashboard');
+            const normalized = normalizeProfileForSession(updatedProfile);
+            setProfile(normalized);
+            setSection(
+              normalized.role === 'lecturer' && !isApprovedLecturer(normalized)
+                ? 'lecturer_profile'
+                : 'dashboard'
+            );
           }}
           onSignedOut={() => {
             setProfile(null);
@@ -501,27 +570,11 @@ export default function App() {
     );
   }
 
-  if (profile.role === 'lecturer' && !isApprovedLecturer(profile)) {
-    return (
-      <>
-        <AccountStatusLockout
-          profile={profile}
-          mode="pending_lecturer"
-          onProfileRefreshed={(updated) => setProfile(normalizeProfileForSession(updated))}
-          onSignOut={handleSignOut}
-          onOpenAdminPortal={() => setAdminPortalOpen(true)}
-          onOpenLegal={(docId) => setLegalModalDoc(docId)}
-        />
-        {renderAdminSignInModal()}
-        {renderLegalModal()}
-      </>
-    );
-  }
-
   const effectiveSection: WorkspaceSection =
     (section === 'upload' && !canUploadResources(profile)) ||
     (section === 'teaching' && !isApprovedLecturer(profile)) ||
     (section === 'studio' && !isApprovedLecturer(profile)) ||
+    (section === 'lecturer_profile' && profile.role !== 'lecturer') ||
     (section === 'admin' && profile.role !== 'admin')
       ? 'dashboard'
       : section;
@@ -613,6 +666,12 @@ export default function App() {
           <PaymentsView
             profile={profile}
             onProfileRefreshed={(updated) => setProfile(normalizeProfileForSession(updated))}
+          />
+        )}
+        {effectiveSection === 'lecturer_profile' && profile.role === 'lecturer' && (
+          <LecturerProfileView
+            profile={profile}
+            onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
           />
         )}
         {effectiveSection === 'profile' && (

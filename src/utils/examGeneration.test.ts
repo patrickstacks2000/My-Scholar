@@ -142,13 +142,13 @@ test('generatePracticeExamFast produces mixed MCQ and short-answer mock exam', a
   });
 
   assert.equal(result.provider, 'groq');
-  assert.equal(result.questions.length, 11);
+  assert.equal(result.questions.length, 13);
   assert.equal(result.questions[0].type, 'mcq');
   assert.equal(result.questions.filter((q) => q.type === 'short_answer').length, 3);
-  assert.equal(result.mcqCount, 8);
+  assert.equal(result.mcqCount, 10);
   assert.equal(result.shortAnswerCount, 3);
-  assert.equal(result.totalMarks, 23);
-  assert.equal(result.questionCount, 11);
+  assert.equal(result.totalMarks, 50);
+  assert.equal(result.questionCount, 13);
   assert.equal(result.durationMins, 30);
   assert.equal(result.difficulty, 'medium');
   assert.equal(result.passPercentage, 50);
@@ -259,52 +259,60 @@ test('generatePracticeExamFast filters blank options before clamping correct_ind
   assert.equal(result.questions[0].rubric_or_answer, 'Stack');
   assert.equal(result.durationMins, 30);
   assert.equal(result.difficulty, 'medium');
-  assert.equal(result.totalMarks, 24);
+  assert.equal(result.mcqCount, 10);
+  assert.equal(result.shortAnswerCount, 3);
+  assert.equal(result.totalMarks, 50);
+  const essays = result.questions.filter((q) => q.type === 'short_answer');
+  assert.ok(essays.every((q) => q.max_marks >= 10 && q.max_marks <= 15));
+  assert.ok(essays.every((q) => /\(a\)/i.test(q.prompt) && /\(b\)/i.test(q.prompt)));
 });
 
-test('generatePracticeExamFast scales across 30/45/60/90/120 min presets and easy/medium/hard difficulty', async () => {
+test('generatePracticeExamFast scales across 30/45/60/90/120/180 presets and custom durations with heavy multi-part essays', async () => {
   const failingFetch: typeof fetch = async () => {
     throw new Error('Offline fallback check');
   };
 
-  const easy30 = await generatePracticeExamFast({
-    topic: 'Linear Algebra',
-    courseCode: 'MA110',
-    durationMins: 30,
-    difficulty: 'easy',
-    fetchImpl: failingFetch,
-  });
-  assert.equal(easy30.provider, 'fallback');
-  assert.equal(easy30.durationMins, 30);
-  assert.equal(easy30.difficulty, 'easy');
-  assert.equal(easy30.mcqCount, 8);
-  assert.equal(easy30.shortAnswerCount, 3);
-  assert.equal(easy30.totalMarks, 20);
+  const cases = [
+    [30, 'easy', 10, 3, 50],
+    [45, 'medium', 15, 4, 75],
+    [60, 'medium', 18, 5, 90],
+    [90, 'hard', 22, 6, 110],
+    [120, 'hard', 28, 8, 146],
+    [180, 'hard', 40, 10, 190],
+  ] as const;
 
-  const med60 = await generatePracticeExamFast({
-    topic: 'Macroeconomics',
-    courseCode: 'EC202',
-    durationMins: 60,
+  for (const [duration, diff, expMcq, expEssay, expTotal] of cases) {
+    const res = await generatePracticeExamFast({
+      topic: 'Applied Macroeconomics',
+      courseCode: 'EC202',
+      durationMins: duration,
+      difficulty: diff,
+      fetchImpl: failingFetch,
+    });
+    assert.equal(res.provider, 'fallback');
+    assert.equal(res.durationMins, duration);
+    assert.equal(res.difficulty, diff);
+    assert.equal(res.mcqCount, expMcq);
+    assert.equal(res.shortAnswerCount, expEssay);
+    assert.equal(res.totalMarks, expTotal);
+    const essays = res.questions.filter((q) => q.type === 'short_answer');
+    assert.ok(essays.every((q) => q.max_marks >= 10 && q.max_marks <= 15));
+    assert.ok(essays.every((q) => /\(a\)/i.test(q.prompt) && /\(b\)/i.test(q.prompt)));
+    assert.equal(/unza|cbu|mulungushi|unilagos|harvard/i.test(JSON.stringify(res.questions)), false);
+  }
+
+  const custom75 = await generatePracticeExamFast({
+    topic: 'Financial Econometrics',
+    courseCode: 'EC410',
+    durationMins: 75,
     difficulty: 'medium',
     fetchImpl: failingFetch,
   });
-  assert.equal(med60.durationMins, 60);
-  assert.equal(med60.difficulty, 'medium');
-  assert.equal(med60.mcqCount, 12);
-  assert.equal(med60.shortAnswerCount, 5);
-  assert.equal(med60.totalMarks, 42);
-
-  const hard120 = await generatePracticeExamFast({
-    topic: 'Financial Econometrics',
-    courseCode: 'EC410',
-    durationMins: 120,
-    difficulty: 'hard',
-    fetchImpl: failingFetch,
-  });
-  assert.equal(hard120.durationMins, 120);
-  assert.equal(hard120.difficulty, 'hard');
-  assert.equal(hard120.mcqCount, 20);
-  assert.equal(hard120.shortAnswerCount, 10);
-  assert.equal(hard120.totalMarks, 120);
+  assert.equal(custom75.durationMins, 75);
+  const cEssays = custom75.questions.filter((q) => q.type === 'short_answer');
+  assert.ok(cEssays.length >= 4);
+  assert.ok(cEssays.every((q) => q.max_marks >= 10 && q.max_marks <= 15));
+  assert.ok(cEssays.every((q) => /\(a\)/i.test(q.prompt) && /\(b\)/i.test(q.prompt)));
 });
+
 

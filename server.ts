@@ -69,7 +69,18 @@ import {
   extractClientIp,
   logServerError,
 } from './src/utils/serverRateLimit.ts';
-import { STARTER_PRACTICE_EXAMS, STARTER_QUIZLETS } from './src/utils/starterSeed.ts';
+import {
+  STARTER_PRACTICE_EXAMS,
+  STARTER_QUIZLETS,
+  STARTER_SHORT_COURSES,
+} from './src/utils/starterSeed.ts';
+import { CATALOG_25_SHORT_COURSES } from './src/utils/shortCourseCatalog25.ts';
+import { normalizeShortCourseModules } from './src/utils/shortCourses.ts';
+import {
+  generateCourseWorkbookPdfBytes,
+  generateUnitWorkbookPdfBytes,
+  hasRealWorkbookContent,
+} from './src/utils/workbookPdf.ts';
 import { dispatchWhatsAppReminder } from './server/lib/whatsappReminders.ts';
 import { assertPaidAccess } from './server/lib/entitlements.ts';
 import { supabaseAdmin } from './server/lib/supabaseAdmin.ts';
@@ -78,6 +89,9 @@ import directMessagesRouter from './server/routes/direct-messages.ts';
 import socialDmRouter from './server/routes/social-dm.ts';
 import shortCoursesRouter from './server/routes/short-courses.ts';
 import videoHubRouter from './server/routes/video-hub.ts';
+import { createLecturerOnboardingRouter } from './server/routes/lecturer-onboarding.ts';
+import { createTuitionBookingsRouter } from './server/routes/tuition-bookings.ts';
+import { compactLecturerAuthMetadata } from './server/lib/lecturerMetadata.ts';
 
 const SERVER_FILE_HUB_CACHE_TTL_MS = 5 * 60 * 1000;
 const fileHubSearchServerCache = new Map<
@@ -546,20 +560,179 @@ function extractScholarFilesBucketPath(urlOrPath: string): string {
   return '';
 }
 
+function resolveAdminStorageDocTarget(
+  docUrlOrPath: string,
+  preferredBucket?: string
+):
+  | { kind: 'storage'; bucket: 'lecturer-credentials' | 'scholar-files'; path: string }
+  | { kind: 'external'; url: string }
+  | null {
+  const trimmed = docUrlOrPath.trim();
+  if (!trimmed || /[\u0000-\u001f]/.test(trimmed)) return null;
+  if (/^(javascript|data|vbscript):/i.test(trimmed)) return null;
+
+  const scholarPath = extractScholarFilesBucketPath(trimmed);
+  if (scholarPath) {
+    if (scholarPath.split('/').some((seg) => seg === '..')) return null;
+    return { kind: 'storage', bucket: 'scholar-files', path: scholarPath };
+  }
+
+  const credMarkers = [
+    '/storage/v1/object/public/lecturer-credentials/',
+    '/storage/v1/object/sign/lecturer-credentials/',
+    '/storage/v1/object/authenticated/lecturer-credentials/',
+    '/storage/v1/object/lecturer-credentials/',
+  ];
+  for (const marker of credMarkers) {
+    const idx = trimmed.indexOf(marker);
+    if (idx !== -1) {
+      const rest = trimmed.slice(idx + marker.length).split('?')[0];
+      let decoded = rest;
+      try {
+        decoded = decodeURIComponent(rest);
+      } catch {
+        decoded = rest;
+      }
+      if (!decoded || decoded.split('/').some((seg) => seg === '..')) return null;
+      return { kind: 'storage', bucket: 'lecturer-credentials', path: decoded };
+    }
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return { kind: 'external', url: parsed.toString() };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  const clean = trimmed.replace(/^\/+/, '');
+  if (!clean || clean.split('/').some((seg) => seg === '..')) return null;
+  if (clean.startsWith('scholar-files/')) {
+    const rest = clean.slice('scholar-files/'.length);
+    return rest ? { kind: 'storage', bucket: 'scholar-files', path: rest } : null;
+  }
+  if (clean.startsWith('lecturer-credentials/')) {
+    const rest = clean.slice('lecturer-credentials/'.length);
+    return rest ? { kind: 'storage', bucket: 'lecturer-credentials', path: rest } : null;
+  }
+  return {
+    kind: 'storage',
+    bucket: preferredBucket === 'scholar-files' ? 'scholar-files' : 'lecturer-credentials',
+    path: clean,
+  };
+}
+
 function classifyGeminiError(err: unknown) {
   return classifyGeminiServerError(err);
 }
 
 async function startServer() {
   const app = express();
+
+  // Same-origin Supabase proxy fallback so browser Auth/REST/Storage calls never fail with
+  // TypeError: Failed to fetch on restricted mobile networks or strict browser environments.
+  // Security: strictly pinned to SUPABASE_URL, allowlists /rest/v1/, /auth/v1/, /storage/v1/,
+  // and NEVER injects SUPABASE_SERVICE_ROLE_KEY (forwards only caller's own apikey/Authorization).
+  app.use('/api/sb', express.raw({ type: '*/*', limit: '75mb' }), async (req: Request, res: Response) => {
+    const subPath = req.url || '';
+    if (
+      subPath.includes('..') ||
+      subPath.startsWith('//') ||
+      !/^\/(?:rest|auth|storage)\/v1(?:\/|\?|$)/.test(subPath)
+    ) {
+      res.status(400).json({ error: 'Invalid Supabase proxy path.' });
+      return;
+    }
+
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(subPath, SUPABASE_URL);
+      if (targetUrl.origin !== SUPABASE_URL) {
+        res.status(400).json({ error: 'Invalid proxy target.' });
+        return;
+      }
+    } catch {
+      res.status(400).json({ error: 'Malformed proxy URL.' });
+      return;
+    }
+
+    const forwardHeaders: Record<string, string> = {};
+    const allowHeaders = [
+      'apikey',
+      'authorization',
+      'content-type',
+      'prefer',
+      'range',
+      'accept',
+      'accept-profile',
+      'content-profile',
+      'x-client-info',
+      'x-upsert',
+      'cache-control',
+    ];
+    for (const h of allowHeaders) {
+      const val = req.headers[h];
+      if (typeof val === 'string' && val.trim()) {
+        forwardHeaders[h] = val;
+      }
+    }
+    if (!forwardHeaders.apikey) {
+      forwardHeaders.apikey = SUPABASE_PUBLISHABLE_KEY;
+    }
+
+    const method = (req.method || 'GET').toUpperCase();
+    const hasBody =
+      method !== 'GET' &&
+      method !== 'HEAD' &&
+      Buffer.isBuffer(req.body) &&
+      req.body.length > 0;
+
+    try {
+      const upstreamTimeoutMs = subPath.includes('/storage/v1/object') ? 75_000 : 25_000;
+      const upstream = await fetch(targetUrl.toString(), {
+        method,
+        headers: forwardHeaders,
+        body: hasBody ? req.body : undefined,
+        signal: AbortSignal.timeout(upstreamTimeoutMs),
+      });
+
+      const responseHeadersToCopy = [
+        'content-type',
+        'content-range',
+        'content-disposition',
+        'cache-control',
+        'x-total-count',
+        'preference-applied',
+      ];
+      for (const h of responseHeadersToCopy) {
+        const v = upstream.headers.get(h);
+        if (v) res.setHeader(h, v);
+      }
+
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      res.status(upstream.status).send(buf);
+    } catch (err) {
+      logServerError('supabase.proxy', err);
+      res.status(502).json({
+        error: 'Unable to reach authentication and database service right now. Please try again.',
+      });
+    }
+  });
+
   app.use(
     express.json({
-      limit: '16mb',
+      limit: '100mb',
       verify: (req, _res, buf) => {
         (req as unknown as { rawBody?: Buffer }).rawBody = buf;
       },
     })
   );
+  app.use(express.urlencoded({ limit: '100mb', extended: true }));
   app.use(campaignsRunDueRouter);
   app.use(directMessagesRouter);
   app.use(socialDmRouter);
@@ -567,6 +740,135 @@ async function startServer() {
   app.use(videoHubRouter);
   app.get('/api/health', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true });
+  });
+
+  app.post('/api/auth/resolve-username', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { username?: unknown };
+    const cleanUsername =
+      typeof body.username === 'string'
+        ? body.username.trim().toLowerCase().replace(/^@+/, '').replace(/\s+/g, '')
+        : '';
+    if (!cleanUsername) {
+      res.status(400).json({ error: 'Username is required.' });
+      return;
+    }
+
+    const { key } = getSupabaseServerKey();
+    try {
+      const rpcRes = await fetch(`${SUPABASE_URL}/rest/v1/rpc/get_email_by_username`, {
+        method: 'POST',
+        headers: {
+          apikey: SUPABASE_PUBLISHABLE_KEY,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ p_username: cleanUsername }),
+      });
+      if (rpcRes.ok) {
+        const email = (await rpcRes.json()) as unknown;
+        if (typeof email === 'string' && email.trim()) {
+          res.json({ email: email.trim().toLowerCase() });
+          return;
+        }
+      }
+
+      const profRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/profiles?username=ilike.${encodeURIComponent(cleanUsername)}&select=email,correspondence_email&limit=1`,
+        {
+          headers: {
+            apikey: key,
+            Authorization: `Bearer ${key}`,
+          },
+        }
+      );
+      if (profRes.ok) {
+        const rows = (await profRes.json()) as Array<{
+          email?: string | null;
+          correspondence_email?: string | null;
+        }>;
+        const found = rows?.[0];
+        const resolved = (found?.email || found?.correspondence_email || '').trim().toLowerCase();
+        res.json({ email: resolved || null });
+        return;
+      }
+
+      res.json({ email: null });
+    } catch (err) {
+      logServerError('auth.resolve-username', err);
+      res.status(502).json({
+        error: 'Unable to verify username right now. Please try again in a moment.',
+      });
+    }
+  });
+
+  // Heals accounts whose Supabase Auth user_metadata became oversized (e.g., inline base64 avatar),
+  // accepting tokens in POST JSON body rather than Authorization headers so GFE never returns HTTP 413.
+  app.post('/api/auth/compact-metadata', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { accessToken?: unknown; refreshToken?: unknown };
+    const accessToken = typeof body.accessToken === 'string' ? body.accessToken.trim() : '';
+    const refreshToken = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
+    if (!accessToken) {
+      res.status(400).json({ error: 'accessToken is required.' });
+      return;
+    }
+
+    try {
+      const userRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+        method: 'GET',
+        headers: {
+          apikey: SUPABASE_PUBLISHABLE_KEY,
+          Authorization: `Bearer ${accessToken}`,
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!userRes.ok) {
+        res.status(401).json({ error: 'Invalid or expired session token.' });
+        return;
+      }
+
+      const authUser = (await userRes.json()) as {
+        id?: string;
+        user_metadata?: Record<string, unknown>;
+      };
+      if (!authUser?.id) {
+        res.status(401).json({ error: 'User identity could not be verified.' });
+        return;
+      }
+
+      const { key, usingServiceRole } = getSupabaseServerKey();
+      const compactResult = await compactLecturerAuthMetadata({
+        supabaseUrl: SUPABASE_URL,
+        serverKey: key,
+        usingServiceRole,
+        userId: authUser.id,
+        userAccessToken: accessToken,
+        existingUserMetadata: authUser.user_metadata ?? {},
+      });
+
+      let refreshedSession: Record<string, unknown> | null = null;
+      if (refreshToken) {
+        const refreshRes = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+          method: 'POST',
+          headers: {
+            apikey: SUPABASE_PUBLISHABLE_KEY,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ refresh_token: refreshToken }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (refreshRes.ok) {
+          refreshedSession = (await refreshRes.json()) as Record<string, unknown>;
+        }
+      }
+
+      res.json({
+        compacted: compactResult.compacted,
+        resolvedAvatarUrl: compactResult.resolvedAvatarUrl,
+        session: refreshedSession,
+      });
+    } catch (err) {
+      logServerError('auth.compact-metadata', err);
+      res.status(502).json({ error: 'Unable to compact session metadata right now.' });
+    }
   });
 
   app.post('/api/admin/login', (req: Request, res: Response) => {
@@ -621,7 +923,7 @@ async function startServer() {
           { headers }
         ),
         fetch(
-          `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,created_at&order=created_at.desc`,
+          `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,slug,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,modules_json,created_at&order=created_at.desc`,
           { headers }
         ),
         fetch(
@@ -662,11 +964,36 @@ async function startServer() {
         ).catch(() => null),
       ]);
 
-      const profiles = profilesRes.ok ? ((await profilesRes.json()) as Array<Record<string, unknown>>) : [];
+      let profiles: Array<Record<string, unknown>> = [];
+      if (profilesRes.ok) {
+        profiles = (await profilesRes.json()) as Array<Record<string, unknown>>;
+      } else {
+        const fallbackProfilesRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/profiles?select=*&order=created_at.desc`,
+          { headers }
+        ).catch(() => null);
+        if (fallbackProfilesRes && fallbackProfilesRes.ok) {
+          profiles = (await fallbackProfilesRes.json()) as Array<Record<string, unknown>>;
+        } else {
+          logServerError(
+            'admin.overview.profiles',
+            new Error(`Profiles query failed (${profilesRes.status})`)
+          );
+        }
+      }
       const bookings = bookingsRes.ok ? ((await bookingsRes.json()) as Array<Record<string, unknown>>) : [];
-      const shortCourses = shortCoursesRes.ok
-        ? ((await shortCoursesRes.json()) as Array<Record<string, unknown>>)
-        : [];
+      let shortCourses: Array<Record<string, unknown>> = [];
+      if (shortCoursesRes.ok) {
+        shortCourses = (await shortCoursesRes.json()) as Array<Record<string, unknown>>;
+      } else {
+        const legacyCoursesRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,created_at&order=created_at.desc`,
+          { headers }
+        ).catch(() => null);
+        if (legacyCoursesRes && legacyCoursesRes.ok) {
+          shortCourses = (await legacyCoursesRes.json()) as Array<Record<string, unknown>>;
+        }
+      }
       let rawResources: Array<Record<string, unknown>> = [];
       if (resourcesRes.ok) {
         rawResources = (await resourcesRes.json()) as Array<Record<string, unknown>>;
@@ -789,12 +1116,17 @@ async function startServer() {
         };
       });
 
-      const pendingLecturers = profiles.filter(
-        (p) =>
-          p.role === 'lecturer' &&
-          (p.verification_status === 'pending' || p.lecturer_verified !== true) &&
-          p.verification_status !== 'rejected'
-      );
+      const pendingLecturers = profiles.filter((p) => {
+        if (p.role !== 'lecturer') return false;
+        const verStatus = String(p.lecturer_status ?? p.verification_status ?? '').toLowerCase();
+        if (p.is_verified_lecturer === true || (p.lecturer_verified === true && verStatus === 'approved')) {
+          return false;
+        }
+        if (verStatus === 'rejected' || verStatus === 'draft' || verStatus === 'changes_requested') {
+          return false;
+        }
+        return verStatus === 'pending_review' || verStatus === 'pending';
+      });
 
       const pendingContributionsCount = resources.filter(
         (r) => r.approval_status === 'pending'
@@ -856,28 +1188,33 @@ async function startServer() {
       return;
     }
 
-    const body = (req.body ?? {}) as { docUrlOrPath?: string };
+    const body = (req.body ?? {}) as { docUrlOrPath?: string; bucket?: string };
     const rawDoc = typeof body.docUrlOrPath === 'string' ? body.docUrlOrPath.trim() : '';
     if (!rawDoc) {
-      res.status(400).json({ error: 'Qualification document path is required.' });
+      res.status(400).json({ error: 'Document path or URL is required.' });
       return;
     }
 
-    const objectPath = extractCredentialBucketPath(rawDoc);
-    if (!objectPath) {
-      res.json({ url: rawDoc });
+    const target = resolveAdminStorageDocTarget(rawDoc, body.bucket);
+    if (!target) {
+      res.status(400).json({ error: 'Invalid or unsupported document link.' });
+      return;
+    }
+
+    if (target.kind === 'external') {
+      res.json({ url: target.url, isStorageObject: false });
       return;
     }
 
     const { key } = getSupabaseServerKey();
-    const encodedPath = objectPath
+    const encodedPath = target.path
       .split('/')
       .map((seg) => encodeURIComponent(seg))
       .join('/');
 
     try {
       const signRes = await fetch(
-        `${SUPABASE_URL}/storage/v1/object/sign/lecturer-credentials/${encodedPath}`,
+        `${SUPABASE_URL}/storage/v1/object/sign/${target.bucket}/${encodedPath}`,
         {
           method: 'POST',
           headers: {
@@ -895,7 +1232,7 @@ async function startServer() {
           const signedUrl = signJson.signedURL.startsWith('http')
             ? signJson.signedURL
             : `${SUPABASE_URL}/storage/v1${signJson.signedURL}`;
-          res.json({ url: signedUrl });
+          res.json({ url: signedUrl, bucket: target.bucket, isStorageObject: true });
           return;
         }
       }
@@ -903,10 +1240,18 @@ async function startServer() {
       res.json({
         url: rawDoc.startsWith('http')
           ? rawDoc
-          : `${SUPABASE_URL}/storage/v1/object/public/lecturer-credentials/${encodedPath}`,
+          : `${SUPABASE_URL}/storage/v1/object/public/${target.bucket}/${encodedPath}`,
+        bucket: target.bucket,
+        isStorageObject: true,
       });
     } catch {
-      res.json({ url: rawDoc });
+      res.json({
+        url: rawDoc.startsWith('http')
+          ? rawDoc
+          : `${SUPABASE_URL}/storage/v1/object/public/${target.bucket}/${encodedPath}`,
+        bucket: target.bucket,
+        isStorageObject: true,
+      });
     }
   });
 
@@ -931,13 +1276,39 @@ async function startServer() {
     }
 
     const { key, usingServiceRole } = getSupabaseServerKey();
-    const payload =
+    const corePayload =
       decision === 'approve'
-        ? { lecturer_verified: true, verification_status: 'approved' }
-        : { lecturer_verified: false, verification_status: 'rejected' };
+        ? {
+            lecturer_verified: true,
+            verification_status: 'approved',
+            is_suspended: false,
+            onboarding_completed: true,
+          }
+        : {
+            lecturer_verified: false,
+            verification_status: 'rejected',
+          };
+    const extendedPayload =
+      decision === 'approve'
+        ? {
+            ...corePayload,
+            is_verified_lecturer: true,
+            lecturer_status: 'approved',
+            admin_note: null,
+            rejection_reason: null,
+            reviewed_at: new Date().toISOString(),
+            reviewed_by: auth.username || 'admin',
+          }
+        : {
+            ...corePayload,
+            is_verified_lecturer: false,
+            lecturer_status: 'rejected',
+            reviewed_at: new Date().toISOString(),
+            reviewed_by: auth.username || 'admin',
+          };
 
     try {
-      const patchRes = await fetch(
+      let patchRes = await fetch(
         `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(lecturerId)}`,
         {
           method: 'PATCH',
@@ -947,11 +1318,30 @@ async function startServer() {
             'Content-Type': 'application/json',
             Prefer: 'return=representation',
           },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(extendedPayload),
+          signal: AbortSignal.timeout(12_000),
         }
       );
 
-      const rows = (await patchRes.json()) as Array<Record<string, unknown>> & { message?: string };
+      let rows = (await patchRes.json()) as Array<Record<string, unknown>> & { message?: string };
+      if (!patchRes.ok && /column .* does not exist|pgrst204|42703/i.test(String(rows?.message ?? ''))) {
+        patchRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(lecturerId)}`,
+          {
+            method: 'PATCH',
+            headers: {
+              apikey: key,
+              Authorization: `Bearer ${key}`,
+              'Content-Type': 'application/json',
+              Prefer: 'return=representation',
+            },
+            body: JSON.stringify(corePayload),
+            signal: AbortSignal.timeout(12_000),
+          }
+        );
+        rows = (await patchRes.json()) as Array<Record<string, unknown>> & { message?: string };
+      }
+
       if (!patchRes.ok) {
         res.status(patchRes.status).json({ error: rows?.message || 'Unable to update lecturer verification status.' });
         return;
@@ -966,12 +1356,47 @@ async function startServer() {
         return;
       }
 
+      if (decision === 'approve' && usingServiceRole) {
+        void compactLecturerAuthMetadata({
+          supabaseUrl: SUPABASE_URL,
+          serverKey: key,
+          usingServiceRole,
+          userId: lecturerId,
+          extraPatch: extendedPayload,
+        });
+      }
+
       res.json({ profile: rows[0] });
     } catch (err) {
       logServerError('admin.lecturers.decision', err);
       res.status(500).json({ error: 'Unable to process lecturer decision.' });
     }
   });
+
+  app.use(
+    createLecturerOnboardingRouter({
+      supabaseUrl: SUPABASE_URL,
+      getServerKey: getSupabaseServerKey,
+      verifyUser: verifySupabaseUser,
+      verifyAdmin: verifyAdminRequest,
+      logError: logServerError,
+      getAiKeys: () => ({
+        groqKey: process.env.GROQ_API_KEY?.trim(),
+        geminiKey: process.env.GEMINI_API_KEY?.trim(),
+        groqModel: process.env.GROQ_MODEL?.trim(),
+        geminiModel: KUZIPA_MODEL,
+      }),
+    })
+  );
+
+  app.use(
+    createTuitionBookingsRouter({
+      supabaseUrl: SUPABASE_URL,
+      getServerKey: getSupabaseServerKey,
+      verifyUser: verifySupabaseUser,
+      logError: logServerError,
+    })
+  );
 
   app.patch('/api/admin/users/:id/access', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req.headers.authorization);
@@ -1011,7 +1436,10 @@ async function startServer() {
         updatePayload.subscription_tier = 'tier_2';
         updatePayload.onboarding_completed = true;
         updatePayload.lecturer_verified = true;
+        updatePayload.is_verified_lecturer = true;
         updatePayload.verification_status = 'approved';
+        updatePayload.lecturer_status = 'approved';
+        updatePayload.is_suspended = false;
       } else if (nextRole === 'lecturer') {
         updatePayload.role = 'lecturer';
       } else if (nextRole === 'student') {
@@ -3556,6 +3984,160 @@ async function startServer() {
     });
   });
 
+  app.get('/api/short-courses/:courseId/workbook', async (req: Request, res: Response) => {
+    const rawCourseId = String(req.params.courseId ?? '').trim();
+    if (!rawCourseId || !/^[a-zA-Z0-9_-]{2,140}$/.test(rawCourseId)) {
+      res.status(400).json({ error: 'Invalid course identifier.' });
+      return;
+    }
+
+    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    if (!identity.valid) {
+      res.status(401).json({
+        error: 'Sign in and enroll in this course to download the full workbook.',
+        code: 'AUTH_REQUIRED',
+      });
+      return;
+    }
+
+    // Resolve canonical course metadata (DB first, then catalog/starter seed fallback)
+    let resolvedCourse: {
+      id: string;
+      title: string;
+      slug?: string;
+      track_code?: string;
+      difficulty?: string;
+      duration_weeks?: number;
+      category?: string | null;
+      summary?: string | null;
+      instructor_display_name?: string | null;
+      assessment_plan?: string;
+      modules_json: unknown;
+      lecturer_id?: string | null;
+    } | null = null;
+
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawCourseId);
+    try {
+      const dbQuery = isUuid
+        ? supabaseAdmin.from('short_courses').select('*').eq('id', rawCourseId).maybeSingle()
+        : supabaseAdmin.from('short_courses').select('*').eq('slug', rawCourseId).maybeSingle();
+      const { data: dbRow } = await dbQuery;
+      if (dbRow && typeof dbRow === 'object') {
+        resolvedCourse = dbRow as NonNullable<typeof resolvedCourse>;
+      }
+    } catch {
+      // Fall back to bundled catalog/starter seed lookup below
+    }
+
+    if (!resolvedCourse) {
+      const needle = rawCourseId.toLowerCase();
+      const catalogMatch = CATALOG_25_SHORT_COURSES.find(
+        (c) =>
+          c.id.toLowerCase() === needle ||
+          (c.slug ?? '').toLowerCase() === needle ||
+          (c.track_code ?? '').toLowerCase() === needle
+      );
+      const starterMatch = STARTER_SHORT_COURSES.find(
+        (c) => c.id.toLowerCase() === needle || (c.slug ?? '').toLowerCase() === needle
+      );
+      const found = catalogMatch ?? starterMatch ?? null;
+      if (found) {
+        resolvedCourse = {
+          id: found.id,
+          title: found.title,
+          slug: found.slug,
+          track_code: found.track_code,
+          difficulty: found.difficulty,
+          duration_weeks: found.duration_weeks,
+          category: found.category,
+          summary: found.summary,
+          instructor_display_name: found.instructor_display_name,
+          assessment_plan: found.assessment_plan,
+          modules_json: found.modules_json,
+          lecturer_id: found.lecturer_id,
+        };
+      }
+    }
+
+    // Strict server-side entitlement check: ONLY admin, course owner, or active verified
+    // enrollment in short_course_enrollments / course_enrollments. ZMW 30 subscriptions NEVER qualify.
+    const entitlementCourseId = resolvedCourse?.id ?? rawCourseId;
+    const isCourseOwner = Boolean(
+      resolvedCourse?.lecturer_id &&
+        identity.userId &&
+        resolvedCourse.lecturer_id === identity.userId
+    );
+    if (!isCourseOwner) {
+      const accessDecision = await assertPaidAccess(
+        {
+          userId: identity.userId ?? undefined,
+          isAdmin: identity.isAdmin,
+        },
+        { requiresPaidCourse: entitlementCourseId }
+      );
+      if (!accessDecision.allowed) {
+        const status = accessDecision.status === 401 ? 401 : 403;
+        res.status(status).json({
+          error:
+            status === 401
+              ? 'Sign in and enroll in this course to download the full workbook.'
+              : 'Enroll in this course to download the full workbook.',
+          code: status === 401 ? 'AUTH_REQUIRED' : 'PAID_COURSE_REQUIRED',
+        });
+        return;
+      }
+    }
+
+    if (!resolvedCourse) {
+      res.status(404).json({ error: 'Short course not found.' });
+      return;
+    }
+
+    const modules = normalizeShortCourseModules(resolvedCourse.modules_json);
+    const usableUnits = modules.filter((m) => hasRealWorkbookContent(m));
+    if (usableUnits.length === 0) {
+      res.status(404).json({
+        error: 'No downloadable PDF workbook content is available for this course yet.',
+      });
+      return;
+    }
+
+    const rawUnitIndex = req.query.unitIndex;
+    try {
+      let pdfResult: { bytes: Uint8Array; filename: string };
+      if (rawUnitIndex !== undefined && String(rawUnitIndex).trim() !== '') {
+        const parsedIdx = Number(rawUnitIndex);
+        if (!Number.isInteger(parsedIdx) || parsedIdx < 0 || parsedIdx >= modules.length) {
+          res.status(400).json({ error: 'Invalid unit index for workbook export.' });
+          return;
+        }
+        const targetUnit = modules[parsedIdx];
+        if (!hasRealWorkbookContent(targetUnit)) {
+          res.status(404).json({ error: 'This unit does not have downloadable workbook content yet.' });
+          return;
+        }
+        pdfResult = generateUnitWorkbookPdfBytes(
+          resolvedCourse,
+          targetUnit,
+          parsedIdx,
+          modules.length
+        );
+      } else {
+        pdfResult = generateCourseWorkbookPdfBytes(resolvedCourse, usableUnits);
+      }
+
+      const safeFilename = pdfResult.filename.replace(/[^a-zA-Z0-9._-]/g, '-');
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.status(200).send(Buffer.from(pdfResult.bytes));
+    } catch (err) {
+      logServerError('workbook-pdf-export', err);
+      res.status(500).json({ error: 'Unable to generate PDF workbook right now.' });
+    }
+  });
+
   app.post('/api/short-courses/generate-slides', async (req: Request, res: Response) => {
     const identity = await verifyLecturerOrAdminIdentity(req.headers.authorization);
     if (!identity.valid) {
@@ -3565,7 +4147,7 @@ async function startServer() {
       return;
     }
 
-    if (!(await applyAiRateLimit(req, res, identity, 'short-course-slides', 20))) {
+    if (!(await applyAiRateLimit(req, res, identity, 'short-course-slides', 25))) {
       return;
     }
 
@@ -3575,15 +4157,39 @@ async function startServer() {
       summary?: string;
       moduleTitle?: string;
       durationWeeks?: number;
+      totalUnits?: number;
+      unitStartIndex?: number;
+      unitBatchSize?: number;
+      slidesPerUnit?: number;
+      unitTitles?: string[];
+      batchMode?: boolean;
     };
     const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
     const courseCode =
       typeof body.courseCode === 'string' ? body.courseCode.trim().toUpperCase().slice(0, 30) : 'GENERAL';
     const summary = typeof body.summary === 'string' ? body.summary.trim().slice(0, 500) : '';
     const moduleTitle = typeof body.moduleTitle === 'string' ? body.moduleTitle.trim().slice(0, 140) : '';
-    const durationWeeks = Number(body.durationWeeks) >= 6 ? 6 : 3;
-    const batchOneCount = durationWeeks >= 6 ? 8 : 7;
-    const batchTwoCount = durationWeeks >= 6 ? 8 : 7;
+    const durationWeeks = Number(body.durationWeeks) >= 6 ? 6 : Math.max(2, Math.min(4, Number(body.durationWeeks) || 3));
+    const isBatchMode =
+      Boolean(body.batchMode) ||
+      body.unitStartIndex !== undefined ||
+      body.unitBatchSize !== undefined ||
+      body.totalUnits !== undefined ||
+      Array.isArray(body.unitTitles);
+
+    const minTotalUnits = durationWeeks >= 6 ? 8 : 6;
+    const maxTotalUnits = durationWeeks >= 6 ? 10 : 8;
+    const totalUnits = Math.max(
+      minTotalUnits,
+      Math.min(maxTotalUnits, Math.round(Number(body.totalUnits) || (durationWeeks >= 6 ? 10 : 6)))
+    );
+    const slidesPerUnit = Math.max(
+      5,
+      Math.min(8, Math.round(Number(body.slidesPerUnit) || (durationWeeks >= 6 ? 7 : 6)))
+    );
+    const unitStartIndex = Math.max(0, Math.min(totalUnits - 1, Math.floor(Number(body.unitStartIndex) || 0)));
+    const rawBatchSize = Math.max(1, Math.min(3, Math.floor(Number(body.unitBatchSize) || 2)));
+    const unitCount = Math.max(1, Math.min(rawBatchSize, totalUnits - unitStartIndex));
 
     if (!title) {
       res.status(400).json({ error: 'Provide a short course title before generating slides.' });
@@ -3592,47 +4198,186 @@ async function startServer() {
 
     const groqKey = process.env.GROQ_API_KEY?.trim();
     const geminiKey = process.env.GEMINI_API_KEY?.trim();
-    if (!groqKey && !geminiKey) {
-      res.status(503).json({ error: 'AI slide generation is not configured on the server.' });
-      return;
-    }
 
-    const requestSlideBatch = async (
-      batchLabel: string,
-      batchInstructions: string,
-      includeWorksheet: boolean
-    ): Promise<{
-      slides: Array<{
-        title: string;
-        sectionType: string;
-        body: string;
-        keyPoints: string[];
-        speakerNotes: string;
-      }>;
-      worksheetOutline?: string;
-    }> => {
-      const systemPrompt = [
-        'You are Kuzipa, a curriculum designer for My Scholar.',
-        'Generate rich, university-grade, neutral course-scoped slides with zero unverified institution names.',
-        'Use clean text with ZERO raw markdown hashes (#) or double asterisks (**).',
-        includeWorksheet
-          ? 'Output ONLY JSON matching: {"slides":[{"title":"string","sectionType":"objectives|concepts|worked_example|pitfalls|checklist|exercise|summary","body":"detailed paragraph(s)","keyPoints":["3-4 crisp bullets"],"speakerNotes":"detailed lecturer guidance"}],"worksheetOutline":"step-by-step downloadable checklist and practice template"}'
-          : 'Output ONLY JSON matching: {"slides":[{"title":"string","sectionType":"objectives|concepts|worked_example|pitfalls|checklist|exercise|summary","body":"detailed paragraph(s)","keyPoints":["3-4 crisp bullets"],"speakerNotes":"detailed lecturer guidance"}]}',
-      ].join('\n');
-      const userPrompt = [
-        `Course Code: ${courseCode}`,
-        `Course Title: ${title}`,
-        moduleTitle ? `Module Focus: ${moduleTitle}` : '',
-        `Summary: ${summary || title}`,
-        `Batch (${batchLabel}): ${batchInstructions}`,
-      ]
-        .filter(Boolean)
-        .join('\n');
+    const stripMd = (val: unknown): string =>
+      typeof val === 'string' ? val.replace(/^#{1,6}\s*|\*\*/g, '').trim() : '';
 
-      let rawText = '';
+    const VALID_SECTIONS = new Set([
+      'objectives',
+      'concepts',
+      'worked_example',
+      'edge_cases',
+      'checklist',
+      'exercise',
+      'summary',
+    ]);
+
+    const sanitizeSlide = (
+      raw: Record<string, unknown>,
+      unitId: string,
+      slideIdx: number,
+      unitName: string
+    ) => {
+      const slideTitle = stripMd(raw.title) || `${unitName} — Part ${slideIdx + 1}`;
+      const slideBody =
+        stripMd(raw.body ?? raw.content) ||
+        `This teaching slide deepens understanding of "${unitName}" within ${title}. Review the key points, structured block, and lecturer notes below before continuing.`;
+      const rawSection = stripMd(raw.sectionType ?? raw.section_type).toLowerCase();
+      const mappedSection = rawSection === 'pitfalls' ? 'edge_cases' : rawSection;
+      const sectionType = VALID_SECTIONS.has(mappedSection) ? mappedSection : 'concepts';
+      const keyPoints = Array.isArray(raw.keyPoints ?? raw.key_points)
+        ? ((raw.keyPoints ?? raw.key_points) as unknown[])
+            .map((kp) => stripMd(kp))
+            .filter(Boolean)
+            .slice(0, 5)
+        : [];
+      if (keyPoints.length === 0) {
+        keyPoints.push(
+          `Master the core reasoning behind ${slideTitle}.`,
+          `Verify assumptions and edge cases before finalizing outputs.`
+        );
+      }
+      const speakerNotes =
+        stripMd(raw.speakerNotes ?? raw.speaker_notes) ||
+        `Walk learners carefully through "${slideTitle}" step by step, pausing to examine assumptions, edge cases, and exam marking rubrics for ${courseCode}. Highlight how strong scripts distinguish definitions, calculation steps, and boundary checks.`;
+
+      let commonPitfalls: string[] | undefined;
+      if (Array.isArray(raw.commonPitfalls ?? raw.common_pitfalls)) {
+        const items = ((raw.commonPitfalls ?? raw.common_pitfalls) as unknown[])
+          .map((c) => stripMd(c))
+          .filter(Boolean)
+          .slice(0, 4);
+        if (items.length > 0) commonPitfalls = items;
+      }
+      if (!commonPitfalls) {
+        commonPitfalls = [
+          `Skipping input and unit verification before applying "${slideTitle}" rules or formulas.`,
+          `Stating a final conclusion without documenting intermediate steps, assumptions, or boundary checks.`,
+        ];
+      }
+
+      let workedExample:
+        | { title: string; problem: string; steps: string[]; solution: string }
+        | undefined;
+      const rawWe = raw.workedExample ?? raw.worked_example;
+      if (rawWe && typeof rawWe === 'object') {
+        const w = rawWe as Record<string, unknown>;
+        const problem = stripMd(w.problem ?? w.scenario);
+        const steps = Array.isArray(w.steps) ? w.steps.map((st) => stripMd(st)).filter(Boolean) : [];
+        const solution = stripMd(w.solution ?? w.answer ?? w.result);
+        if (problem || solution || steps.length > 0) {
+          workedExample = {
+            title: stripMd(w.title) || 'Worked Example',
+            problem: problem || `Apply ${slideTitle} to a realistic ${courseCode} case.`,
+            steps: steps.length > 0 ? steps : ['Define inputs and constraints.', 'Execute the core method step by step.', 'Verify the result against control checks.'],
+            solution: solution || 'Verified output meeting unit rubric criteria.',
+          };
+        }
+      }
+
+      let comparisonTable:
+        | { caption?: string; headers: string[]; rows: string[][] }
+        | undefined;
+      const rawTbl = raw.comparisonTable ?? raw.comparison_table;
+      if (rawTbl && typeof rawTbl === 'object') {
+        const t = rawTbl as Record<string, unknown>;
+        const headers = Array.isArray(t.headers) ? t.headers.map((h) => stripMd(h)).filter(Boolean) : [];
+        const rows = Array.isArray(t.rows)
+          ? t.rows
+              .filter((r): r is unknown[] => Array.isArray(r))
+              .map((r) => r.map((c) => stripMd(c)))
+              .filter((r) => r.some(Boolean))
+          : [];
+        if (headers.length >= 2 && rows.length >= 1) {
+          const caption = stripMd(t.caption);
+          comparisonTable = { ...(caption ? { caption } : {}), headers, rows };
+        }
+      }
+
+      let checklist: string[] | undefined;
+      if (Array.isArray(raw.checklist)) {
+        const items = raw.checklist.map((c) => stripMd(c)).filter(Boolean);
+        if (items.length > 0) checklist = items;
+      }
+
+      let practicePrompt:
+        | { prompt: string; hint?: string; rubric?: string }
+        | undefined;
+      const rawPp = raw.practicePrompt ?? raw.practice_prompt;
+      if (typeof rawPp === 'string' && stripMd(rawPp)) {
+        practicePrompt = { prompt: stripMd(rawPp) };
+      } else if (rawPp && typeof rawPp === 'object') {
+        const p = rawPp as Record<string, unknown>;
+        const prompt = stripMd(p.prompt ?? p.question ?? p.task);
+        if (prompt) {
+          const hint = stripMd(p.hint);
+          const rubric = stripMd(p.rubric);
+          practicePrompt = {
+            prompt,
+            ...(hint ? { hint } : {}),
+            ...(rubric ? { rubric } : {}),
+          };
+        }
+      }
+
+      // Guarantee every slide has at least one structured teaching block
+      if (!workedExample && !comparisonTable && !checklist && !practicePrompt) {
+        const mod4 = slideIdx % 4;
+        if (mod4 === 0) {
+          checklist = [
+            `Reviewed core concepts introduced in "${slideTitle}"`,
+            'Identified input assumptions and boundary conditions',
+            `Prepared notes in the ${courseCode} PDF workbook`,
+          ];
+        } else if (mod4 === 1) {
+          comparisonTable = {
+            caption: `${slideTitle} — Key Comparison`,
+            headers: ['Aspect', 'Weak Approach', 'Mastery Standard'],
+            rows: [
+              ['Setup', 'Unstated assumptions', 'Explicit scope & units'],
+              ['Execution', 'Skipped intermediate checks', 'Transparent step-by-step trace'],
+              ['Review', 'No sanity check', 'Verified against rubric'],
+            ],
+          };
+        } else if (mod4 === 2) {
+          workedExample = {
+            title: `Applied Trace: ${slideTitle}`,
+            problem: `Demonstrate "${unitName}" on a realistic ${courseCode} scenario.`,
+            steps: [
+              'State the core principle or formula before substituting values.',
+              'Work through each intermediate transformation carefully.',
+              'Confirm units, edge cases, and reasonableness of the final output.',
+            ],
+            solution: 'Complete, auditable answer aligned with course grading standards.',
+          };
+        } else {
+          practicePrompt = {
+            prompt: `Explain how "${slideTitle}" prevents a common error in ${unitName}, giving one concrete example.`,
+            hint: `Anchor your answer in ${keyPoints[0]}`,
+            rubric: 'Clear concept statement, realistic example, and explicit verification step.',
+          };
+        }
+      }
+
+      return {
+        id: `${unitId}-s${slideIdx + 1}`,
+        title: slideTitle,
+        sectionType,
+        body: slideBody,
+        keyPoints,
+        speakerNotes,
+        commonPitfalls,
+        ...(workedExample ? { workedExample } : {}),
+        ...(comparisonTable ? { comparisonTable } : {}),
+        ...(checklist ? { checklist } : {}),
+        ...(practicePrompt ? { practicePrompt } : {}),
+      };
+    };
+
+    const callModelJson = async (systemPrompt: string, userPrompt: string): Promise<{ text: string; provider: string }> => {
       if (groqKey) {
         const controller = new AbortController();
-        const tid = setTimeout(() => controller.abort(), 14_000);
+        const tid = setTimeout(() => controller.abort(), 16_000);
         try {
           const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
             method: 'POST',
@@ -3647,97 +4392,274 @@ async function startServer() {
                 { role: 'user', content: userPrompt },
               ],
               temperature: 0.25,
-              max_tokens: 3200,
+              max_tokens: 3800,
               response_format: { type: 'json_object' },
             }),
             signal: controller.signal,
           });
           if (groqRes.ok) {
             const j = (await groqRes.json()) as { choices?: Array<{ message?: { content?: string } }> };
-            rawText = j.choices?.[0]?.message?.content ?? '';
+            const content = j.choices?.[0]?.message?.content ?? '';
+            if (content.trim()) return { text: content, provider: 'groq' };
           }
+        } catch {
+          // Fall through to Gemini fallback
         } finally {
           clearTimeout(tid);
         }
       }
 
-      if (!rawText && geminiKey) {
-        const ai = new GoogleGenAI({ apiKey: geminiKey });
-        const resp = await ai.models.generateContent({
-          model: KUZIPA_MODEL,
-          contents: `${systemPrompt}\n\n${userPrompt}`,
-          config: { responseMimeType: 'application/json' },
-        });
-        rawText = (resp.text ?? '').trim();
+      if (geminiKey) {
+        try {
+          const ai = new GoogleGenAI({ apiKey: geminiKey });
+          const resp = await ai.models.generateContent({
+            model: KUZIPA_MODEL,
+            contents: `${systemPrompt}\n\n${userPrompt}`,
+            config: { responseMimeType: 'application/json' },
+          });
+          const text = (resp.text ?? '').trim();
+          if (text) return { text, provider: 'gemini' };
+        } catch {
+          // Fall through to structured curriculum fallback
+        }
       }
 
-      const parsed = JSON.parse(rawText || '{"slides":[]}') as {
-        slides?: Array<{
-          title?: string;
-          sectionType?: string;
-          body?: string;
-          keyPoints?: string[];
-          speakerNotes?: string;
-        }>;
-        worksheetOutline?: string;
-      };
+      return { text: '', provider: 'template_fallback' };
+    };
 
-      const slides = Array.isArray(parsed.slides)
-        ? parsed.slides
-            .filter((s) => s && typeof s.title === 'string' && typeof s.body === 'string')
-            .map((s) => ({
-              title: s.title!.replace(/^#{1,6}\s*|\*\*/g, '').trim(),
-              sectionType:
-                typeof s.sectionType === 'string' ? s.sectionType.trim() : 'concepts',
-              body: s.body!.replace(/^#{1,6}\s*|\*\*/g, '').trim(),
-              keyPoints: Array.isArray(s.keyPoints)
-                ? s.keyPoints
-                    .map((kp) => String(kp).replace(/^#{1,6}\s*|\*\*/g, '').trim())
-                    .filter(Boolean)
-                : [],
-              speakerNotes:
-                typeof s.speakerNotes === 'string'
-                  ? s.speakerNotes.replace(/^#{1,6}\s*|\*\*/g, '').trim()
-                  : '',
-            }))
-        : [];
-
+    const buildFallbackUnit = (unitIdx: number, requestedTitle: string) => {
+      const unitId = `unit-${unitIdx + 1}`;
+      const unitName = requestedTitle || `Unit ${unitIdx + 1}: Applied Foundations & Practice`;
+      const sectionPlan = ['objectives', 'concepts', 'worked_example', 'edge_cases', 'checklist', 'exercise', 'concepts', 'summary'];
+      const slides = Array.from({ length: slidesPerUnit }, (_, sIdx) =>
+        sanitizeSlide(
+          {
+            title:
+              sIdx === 0
+                ? 'Learning Objectives & Scope'
+                : sIdx === 1
+                  ? 'Core Concepts & Framework'
+                  : sIdx === 2
+                    ? 'Step-by-Step Worked Example'
+                    : sIdx === 3
+                      ? 'Edge Cases & Common Pitfalls'
+                      : sIdx === 4
+                        ? 'Verification & Audit Checklist'
+                        : sIdx === 5
+                          ? 'Applied Practice Exercise'
+                          : sIdx === 6
+                            ? 'Reference Comparison & Controls'
+                            : 'Unit Synthesis & Exam Readiness',
+            sectionType: sectionPlan[sIdx] || 'concepts',
+            body: [
+              `Core Concept Breakdown: In Unit ${unitIdx + 1} (${unitName}) of "${title}", this teaching slide provides a rigorous, multi-paragraph university lecture deep dive rather than a short briefing. ${summary || 'Focus on how the governing concepts, definitions, and structural rules connect directly to real analytical work and timed examination requirements.'}`,
+              `Real-World & Regional Context: When applying "${unitName}" in Zambian and broader Southern African academic or workplace settings—such as balancing Kwacha-denominated operating constraints, auditing institutional records across districts, or defending technical designs under limited connectivity—markers and decision-makers reward transparent assumptions, reproducible step-by-step logic, and explicit verification gates.`,
+              `Study Discipline & Exam Framing: Work through the key takeaways, common pitfalls, and structured block below actively on paper before checking the final solution or self-check rubric. Under exam conditions, clear intermediate working secures partial method marks and protects against careless sign or boundary errors.`,
+            ].join('\n\n'),
+            keyPoints: [
+              `Connect "${unitName}" directly to ${courseCode} course learning outcomes and exam rubrics.`,
+              'Separate raw inputs, transparent calculation/logic steps, and verified outputs cleanly.',
+              'Check boundary conditions, units, currencies, and missing records prior to sign-off.',
+              'Record your worked response and self-check reflections inside your enrolled workbook.',
+            ],
+            commonPitfalls: [
+              `Treating "${unitName}" as passive reading instead of reproducing worked calculations cold.`,
+              'Skipping intermediate assumptions or failing to run an independent sanity check before finalizing.',
+            ],
+            speakerNotes: `Guide learners thoroughly through Unit ${unitIdx + 1} Slide ${sIdx + 1} ("${unitName}"). Pause after the Core Concept Breakdown to ask learners for a concrete example from their own coursework or local economy. Remind them that high-scoring answers on timed papers combine crisp opening definitions, complete intermediate working, and explicit edge-case awareness.`,
+          },
+          unitId,
+          sIdx,
+          unitName
+        )
+      );
       return {
+        id: unitId,
+        title: unitName,
+        week: Math.min(durationWeeks, Math.floor((unitIdx * durationWeeks) / totalUnits) + 1),
+        content: `${unitName}: ${summary || `Comprehensive university-level unit covering core theory, worked examples, edge cases, and exam practice for ${title}.`}`,
+        keyTakeaways: `Master ${unitName} principles, worked steps, edge-case checks, and applied rubric expectations.`,
+        quizPrompt: `Apply the main concepts from ${unitName} to a realistic ${courseCode} problem, showing your steps and one verification check.`,
+        quizRubric: 'Clear setup, accurate step-by-step reasoning, explicit edge-case check, and concise conclusion.',
+        learningObjectives: [
+          `Explain the core concepts and workflow of ${unitName}.`,
+          'Work through applied calculations or structured comparisons accurately.',
+          'Identify common pitfalls and verify outputs using the unit checklist.',
+        ],
+        prerequisites:
+          unitIdx === 0
+            ? [`Foundational readiness for ${title}.`]
+            : [`Completion of Unit ${unitIdx} slides and practice prompt.`],
         slides,
-        worksheetOutline:
-          typeof parsed.worksheetOutline === 'string'
-            ? parsed.worksheetOutline.replace(/^#{1,6}\s*|\*\*/g, '').trim()
-            : undefined,
+        worksheetOutline: `${courseCode} - Unit ${unitIdx + 1}: ${unitName}\n\nIncludes objectives, worked example, comparison table, verification checklist, and lined reflection spaces.`,
       };
     };
 
     try {
-      const [batch1, batch2] = await Promise.all([
-        requestSlideBatch(
-          'Part 1: Foundations & Worked Examples',
-          `Generate exactly ${batchOneCount} slides covering: (1) Learning objectives & prerequisites, (2-4) Core concept walkthroughs & frameworks, and (5-${batchOneCount}) Worked numerical, formula, or code step-by-step examples.`,
-          false
-        ),
-        requestSlideBatch(
-          'Part 2: Edge Cases, Checklists & Synthesis',
-          `Generate exactly ${batchTwoCount} slides covering: (1-2) Edge cases & common pitfalls, (3-4) Audit & verification checklists, (5-6) Applied mini-exercise & discussion prompts, and (7-${batchTwoCount}) Executive summary & next-step takeaways. Also include worksheetOutline.`,
-          true
-        ),
-      ]);
+      if (isBatchMode) {
+        const defaultUnitNames = [
+          'Foundations & Core Framework',
+          'Analytical Methods & Core Models',
+          'Step-by-Step Workflows & Application',
+          'Worked Cases & Quantitative Practice',
+          'Edge Cases, Diagnostics & Error Control',
+          'Applied Workshop & Integration',
+          'Sensitivity, Audit & Quality Gates',
+          'Real-World Scenarios & Decision Trade-Offs',
+          'Capstone Synthesis & Handover',
+          'Final Exam Readiness & Strategy',
+        ];
+        const requestedUnits = Array.from({ length: unitCount }, (_, offset) => {
+          const idx = unitStartIndex + offset;
+          const customTitle =
+            Array.isArray(body.unitTitles) && typeof body.unitTitles[idx] === 'string' && body.unitTitles[idx].trim()
+              ? body.unitTitles[idx].trim().slice(0, 140)
+              : '';
+          return {
+            idx,
+            name: customTitle || `Unit ${idx + 1}: ${defaultUnitNames[idx % defaultUnitNames.length]}`,
+          };
+        });
 
-      const cleanSlides = [...batch1.slides, ...batch2.slides].slice(0, 22).map((s, idx) => ({
-        id: `slide-${idx + 1}`,
-        ...s,
-      }));
+        const systemPrompt = [
+          'You are Kuzipa, a university curriculum designer for My Scholar.',
+          'Generate substantive, LONG-FORM multi-slide university course units — never brief 2-minute summaries or 1-slide stubs.',
+          'Each slide body MUST contain rich multi-paragraph teaching prose (targeting 300-450 words total across body, worked example, pitfalls, notes, and self-check prompt), grounded naturally in Zambian/African contexts where appropriate (without naming unverified universities).',
+          'Zero unverified university names, zero placeholder text, zero raw markdown hashes (#) or double asterisks (**).',
+          `Return ONLY valid JSON matching: {"units":[{"title":"string","content":"summary paragraph","keyTakeaways":"string","quizPrompt":"string","quizRubric":"string","learningObjectives":["3 items"],"prerequisites":["1-2 items"],"worksheetOutline":"string","slides":[{"title":"string","sectionType":"objectives|concepts|worked_example|edge_cases|checklist|exercise|summary","body":"3 rich paragraphs separated by \\n\\n covering core concept breakdown, real-world framing, and exam nuance","keyPoints":["3-4 crisp bullets"],"commonPitfalls":["2 specific traps to avoid"],"speakerNotes":"expanded lecturer notes with edge cases and exam tips","workedExample":{"title":"string","problem":"string","steps":["3-4 steps"],"solution":"string"},"checklist":["3-4 items"],"comparisonTable":{"caption":"string","headers":["Col1","Col2","Col3"],"rows":[["a","b","c"]]},"practicePrompt":{"prompt":"string","hint":"string","rubric":"string"}}]}]}`,
+          'Every slide MUST include commonPitfalls, expanded speakerNotes, and at least one of workedExample, checklist, comparisonTable, or practicePrompt (keep JSON valid and un-truncated).',
+        ].join('\n');
 
-      if (cleanSlides.length === 0) {
-        res.status(502).json({ error: 'Unable to structure slides cleanly. Please try again.' });
+        const userPrompt = [
+          `Course Code: ${courseCode}`,
+          `Course Title: ${title}`,
+          `Course Summary: ${summary || title}`,
+          `Duration: ${durationWeeks} weeks | Total Units: ${totalUnits}`,
+          `Generate ONLY this batch (${requestedUnits.length} units), with EXACTLY ${slidesPerUnit} slides per unit:`,
+          ...requestedUnits.map((u) => `- Unit ${u.idx + 1}: ${u.name}`),
+        ].join('\n');
+
+        const { text: rawText, provider } = await callModelJson(systemPrompt, userPrompt);
+        let parsedUnits: Array<Record<string, unknown>> = [];
+        if (rawText) {
+          try {
+            const parsed = JSON.parse(rawText) as { units?: unknown[] };
+            if (Array.isArray(parsed.units)) {
+              parsedUnits = parsed.units.filter((u): u is Record<string, unknown> => Boolean(u && typeof u === 'object'));
+            }
+          } catch {
+            parsedUnits = [];
+          }
+        }
+
+        const units = requestedUnits.map((reqUnit, offset) => {
+          const candidate = parsedUnits[offset];
+          if (!candidate) return buildFallbackUnit(reqUnit.idx, reqUnit.name);
+
+          const unitId = `unit-${reqUnit.idx + 1}`;
+          const unitName = stripMd(candidate.title) || reqUnit.name;
+          const rawSlides = Array.isArray(candidate.slides)
+            ? candidate.slides.filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+            : [];
+          const normalizedSlides = rawSlides
+            .slice(0, 8)
+            .map((s, sIdx) => sanitizeSlide(s, unitId, sIdx, unitName));
+
+          // Pad to minimum requested slidesPerUnit (at least 5) if model returned fewer
+          const targetSlideLen = Math.max(5, slidesPerUnit);
+          while (normalizedSlides.length < targetSlideLen) {
+            const fallback = buildFallbackUnit(reqUnit.idx, unitName);
+            normalizedSlides.push(fallback.slides[normalizedSlides.length % fallback.slides.length]);
+            normalizedSlides[normalizedSlides.length - 1] = {
+              ...normalizedSlides[normalizedSlides.length - 1],
+              id: `${unitId}-s${normalizedSlides.length}`,
+            };
+          }
+
+          return {
+            id: unitId,
+            title: unitName,
+            week: Math.min(durationWeeks, Math.floor((reqUnit.idx * durationWeeks) / totalUnits) + 1),
+            content:
+              stripMd(candidate.content) ||
+              normalizedSlides.slice(0, 2).map((s) => `${s.title}: ${s.body}`).join('\n\n'),
+            keyTakeaways: stripMd(candidate.keyTakeaways) || `Core mastery takeaways for ${unitName}.`,
+            quizPrompt:
+              stripMd(candidate.quizPrompt) ||
+              `Apply ${unitName} principles to a worked ${courseCode} problem with verification checks.`,
+            quizRubric: stripMd(candidate.quizRubric) || 'Accurate reasoning, structured steps, and edge-case check.',
+            learningObjectives: Array.isArray(candidate.learningObjectives)
+              ? candidate.learningObjectives.map((x) => stripMd(x)).filter(Boolean).slice(0, 5)
+              : [`Master core concepts and applied steps in ${unitName}.`],
+            prerequisites: Array.isArray(candidate.prerequisites)
+              ? candidate.prerequisites.map((x) => stripMd(x)).filter(Boolean).slice(0, 3)
+              : [`Foundational familiarity with ${title}.`],
+            slides: normalizedSlides,
+            worksheetOutline:
+              stripMd(candidate.worksheetOutline) ||
+              `${courseCode} - ${unitName} workbook outline with structured exercises and checklist.`,
+          };
+        });
+
+        const nextUnitStartIndex = unitStartIndex + units.length;
+        res.json({
+          units,
+          batchMeta: {
+            unitStartIndex,
+            unitCount: units.length,
+            totalUnits,
+            slidesPerUnit,
+            nextUnitStartIndex: nextUnitStartIndex < totalUnits ? nextUnitStartIndex : null,
+            done: nextUnitStartIndex >= totalUnits,
+          },
+          provider,
+        });
         return;
       }
 
+      // Legacy single-module request mode (kept backward-compatible with enriched structured blocks)
+      const targetModName = moduleTitle || title;
+      const singleUnit = await (async () => {
+        const systemPrompt = [
+          'You are Kuzipa, a curriculum designer for My Scholar.',
+          'Generate rich, university-grade, neutral course-scoped slides with zero unverified institution names and zero raw markdown hashes (#) or double asterisks (**).',
+          'Every slide MUST include at least one of workedExample, checklist, comparisonTable, or practicePrompt.',
+          `Output ONLY JSON matching: {"slides":[{"title":"string","sectionType":"objectives|concepts|worked_example|edge_cases|checklist|exercise|summary","body":"detailed paragraph(s)","keyPoints":["3 crisp bullets"],"speakerNotes":"lecturer guidance","workedExample":{"title":"string","problem":"string","steps":["3 steps"],"solution":"string"},"checklist":["3 items"],"comparisonTable":{"caption":"string","headers":["Col1","Col2"],"rows":[["a","b"]]},"practicePrompt":{"prompt":"string","hint":"string","rubric":"string"}}],"worksheetOutline":"string"}`,
+        ].join('\n');
+        const userPrompt = [
+          `Course Code: ${courseCode}`,
+          `Course Title: ${title}`,
+          `Module Focus: ${targetModName}`,
+          `Summary: ${summary || title}`,
+          `Generate exactly ${slidesPerUnit} substantive slides covering objectives, concepts, worked example, edge cases, checklist, and practice exercise.`,
+        ].join('\n');
+        const { text: rawText } = await callModelJson(systemPrompt, userPrompt);
+        if (rawText) {
+          try {
+            const parsed = JSON.parse(rawText) as {
+              slides?: Array<Record<string, unknown>>;
+              worksheetOutline?: string;
+            };
+            if (Array.isArray(parsed.slides) && parsed.slides.length > 0) {
+              const slides = parsed.slides
+                .slice(0, 8)
+                .map((s, idx) => sanitizeSlide(s, 'slide', idx, targetModName));
+              return {
+                slides,
+                worksheetOutline: stripMd(parsed.worksheetOutline),
+              };
+            }
+          } catch {
+            // fallback below
+          }
+        }
+        const fb = buildFallbackUnit(0, targetModName);
+        return { slides: fb.slides, worksheetOutline: fb.worksheetOutline };
+      })();
+
       res.json({
-        slides: cleanSlides,
-        worksheetOutline: batch2.worksheetOutline || '',
+        slides: singleUnit.slides,
+        worksheetOutline: singleUnit.worksheetOutline,
       });
     } catch (err) {
       logServerError('shortCourses.generateSlides', err);
@@ -4710,6 +5632,7 @@ async function startServer() {
         'subscription',
         'short_course',
         'paid_material',
+        'tuition',
         'exam_unlock',
         'general',
       ].includes(rawCategory)
@@ -5084,6 +6007,56 @@ async function startServer() {
               },
               { onConflict: 'user_id,resource_id' }
             );
+          }
+        } else if (
+          category === 'tuition' ||
+          planStr === 'tuition_booking' ||
+          planStr.startsWith('tuition_booking:')
+        ) {
+          // Strictly update ONLY the linked tuition booking — NEVER unlock subscriptions, short courses, or paid materials
+          const payMeta =
+            updatedPayment.metadata && typeof updatedPayment.metadata === 'object'
+              ? (updatedPayment.metadata as Record<string, unknown>)
+              : {};
+          const bookingId =
+            (typeof payMeta.booking_id === 'string' && payMeta.booking_id.trim()) ||
+            (planStr.startsWith('tuition_booking:')
+              ? planStr.slice('tuition_booking:'.length).split(':')[0].trim()
+              : '');
+          if (bookingId && /^[A-Za-z0-9-]+$/.test(bookingId)) {
+            const { error: flipErr } = await supabaseAdmin
+              .from('tuition_bookings')
+              .update({ status: 'paid_awaiting_lecturer', updated_at: nowIso })
+              .eq('id', bookingId);
+            if (flipErr) {
+              // Fallback if DB check constraint or updated_at column doesn't exist yet
+              await supabaseAdmin
+                .from('tuition_bookings')
+                .update({ status: 'confirmed' })
+                .eq('id', bookingId);
+            }
+          }
+        }
+      } else if (normalizedAction === 'reject') {
+        if (
+          category === 'tuition' ||
+          planStr === 'tuition_booking' ||
+          planStr.startsWith('tuition_booking:')
+        ) {
+          const payMeta =
+            updatedPayment.metadata && typeof updatedPayment.metadata === 'object'
+              ? (updatedPayment.metadata as Record<string, unknown>)
+              : {};
+          const bookingId =
+            (typeof payMeta.booking_id === 'string' && payMeta.booking_id.trim()) ||
+            (planStr.startsWith('tuition_booking:')
+              ? planStr.slice('tuition_booking:'.length).split(':')[0].trim()
+              : '');
+          if (bookingId && /^[A-Za-z0-9-]+$/.test(bookingId)) {
+            await supabaseAdmin
+              .from('tuition_bookings')
+              .update({ status: 'cancelled' })
+              .eq('id', bookingId);
           }
         }
       }

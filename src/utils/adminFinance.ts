@@ -99,6 +99,26 @@ function profileDisplayName(profile: Profile | undefined, fallback: string): str
   return profile.full_name?.trim() || `@${profile.username}`;
 }
 
+export interface FinancePaymentRecord {
+  id: string;
+  user_id?: string | null;
+  plan?: string | null;
+  amount_zmw: number;
+  payment_category?: string | null;
+  payment_purpose?: string | null;
+  reference_code?: string | null;
+  payment_reference?: string | null;
+  status?: string | null;
+  verification_status?: string | null;
+  created_at?: string | null;
+  payer?: {
+    id: string;
+    username: string;
+    full_name: string | null;
+  } | null;
+  metadata?: Record<string, unknown> | null;
+}
+
 export function buildAdminFinanceReport(params: {
   adminTransactions: RawAdminFinancialTransaction[];
   commissionLedger: AdminCommissionLedgerRow[];
@@ -106,6 +126,7 @@ export function buildAdminFinanceReport(params: {
   enrollments: ShortCourseEnrollment[];
   shortCourses: ShortCourse[];
   profiles: Profile[];
+  payments?: FinancePaymentRecord[];
   nowMs?: number;
 }): {
   rows: FinanceTransactionRow[];
@@ -325,6 +346,70 @@ export function buildAdminFinanceReport(params: {
     });
   }
 
+  // Fallback for manual ZMW Tuition payments not already settled in commission_ledger / admin_financial_transactions
+  const coveredBookingIds = new Set<string>();
+  for (const cl of params.commissionLedger) {
+    if (cl.booking_id) coveredBookingIds.add(cl.booking_id);
+  }
+  for (const pay of params.payments ?? []) {
+    const cat = String(pay.payment_category ?? '').trim().toLowerCase();
+    const plan = String(pay.plan ?? '').trim().toLowerCase();
+    const isTuition =
+      cat === 'tuition' || plan === 'tuition_booking' || plan.startsWith('tuition_booking:');
+    if (!isTuition) continue;
+
+    const meta = (pay.metadata && typeof pay.metadata === 'object' ? pay.metadata : {}) as Record<
+      string,
+      unknown
+    >;
+    let bookingId = typeof meta.booking_id === 'string' ? meta.booking_id : '';
+    if (!bookingId && plan.startsWith('tuition_booking:')) {
+      bookingId = String(pay.plan ?? '').slice('tuition_booking:'.length).trim();
+    }
+    if (bookingId && coveredBookingIds.has(bookingId)) continue;
+
+    const statusLower = String(pay.status ?? 'pending').toLowerCase();
+    const verLower = String(pay.verification_status ?? '').toLowerCase();
+    if (statusLower === 'rejected' || verLower === 'rejected') continue;
+    const isVerified =
+      statusLower === 'approved' || statusLower === 'completed' || verLower === 'verified';
+
+    const matchedBooking = bookingId ? bookingMap.get(bookingId) : undefined;
+    const lecturerProfile = matchedBooking ? profileMap.get(matchedBooking.lecturer_id) : undefined;
+    const studentProfile = pay.user_id ? profileMap.get(pay.user_id) : undefined;
+    const gross = roundMoney(toNumber(pay.amount_zmw));
+    const commission = isVerified ? roundMoney(gross * 0.3) : 0;
+    const creatorShare = isVerified ? roundMoney(gross - commission) : 0;
+    const refCode = pay.reference_code?.trim() || pay.payment_reference?.trim() || '';
+
+    rows.push({
+      id: `tpay-${pay.id}`,
+      stream: 'tuition_session',
+      sourceGroup: 'tuition',
+      typeLabel: 'ZMW Tuition',
+      itemTitle:
+        pay.payment_purpose?.trim() ||
+        (matchedBooking ? `${matchedBooking.course_code} Tuition Session` : 'Tuition Booking') +
+          (refCode ? ` · Ref: ${refCode}` : ''),
+      payerName: pay.payer
+        ? pay.payer.full_name?.trim() || `@${pay.payer.username}`
+        : profileDisplayName(studentProfile, 'Student'),
+      creatorName:
+        (typeof meta.lecturer_name === 'string' ? meta.lecturer_name : '') ||
+        profileDisplayName(lecturerProfile, 'Verified Lecturer'),
+      grossAmountZmw: gross,
+      commissionRateLabel: isVerified ? '30% Commission' : 'Pending Verification',
+      appCommissionZmw: commission,
+      appNetEarningsZmw: commission,
+      creatorPayoutZmw: creatorShare,
+      status: isVerified ? 'verified' : 'pending_verification',
+      createdAt: pay.created_at ?? null,
+      commissionLedgerId: null,
+      canMarkPaidOut: false,
+      paidOutAt: null,
+    });
+  }
+
   // Add active paid subscriptions from profiles if not already tracked in admin_financial_transactions
   let tier1Count = 0;
   let tier2Count = 0;
@@ -496,6 +581,10 @@ export function formatFinanceStatusLabel(status: string | null | undefined): str
       return 'Ready for Payout';
     case 'held_in_escrow':
       return 'Held in Escrow';
+    case 'verified':
+      return 'Verified';
+    case 'pending_verification':
+      return 'Awaiting Verification';
     case 'completed':
       return 'Completed';
     case 'active':

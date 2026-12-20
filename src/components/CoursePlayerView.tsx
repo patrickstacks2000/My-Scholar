@@ -2,11 +2,23 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock3, Download, Lock, Send, Sparkles } from 'lucide-react';
 import { askKuzipa as askKuzipaService } from '../lib/supabase';
 import type { Profile } from '../utils/academic';
-import { courseApi, CourseApiError, type StudioAssessment, type StudioQuestion } from '../utils/courseStudioApi';
-import { FINAL_EXAM_POLICY_BADGE, type ShortCourseSlide } from '../utils/shortCourses';
+import {
+  courseApi,
+  CourseApiError,
+  downloadProtectedWorkbookPdf,
+  type StudioAssessment,
+  type StudioQuestion,
+} from '../utils/courseStudioApi';
+import {
+  estimateUnitReadMinutes,
+  FINAL_EXAM_POLICY_BADGE,
+  type ShortCourseSlide,
+} from '../utils/shortCourses';
 import { formatPendingVerificationReceipt } from '../utils/subscription';
+import { hasRealWorkbookContent } from '../utils/workbookPdf';
 import { GeneralPaymentRequestForm } from './GeneralPaymentRequestForm';
 import { MarkdownContent } from './MarkdownContent';
+import { SlideStructuredBlocks } from './SlideBlocks';
 
 interface PlayerModule {
   id: string;
@@ -61,6 +73,7 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
   const [askQuestion, setAskQuestion] = useState('');
   const [askAnswer, setAskAnswer] = useState('');
   const [asking, setAsking] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
 
   const loadCourse = async () => {
     setLoading(true);
@@ -92,20 +105,79 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
     .map((module) => `${module.title}\n${module.content || module.summary}`)
     .join('\n\n'), [course]);
 
-  const downloadWorkbook = () => {
-    if (!course || !currentModule) return;
-    const text =
-      currentModule.worksheetOutline ||
-      `# ${course.title} — ${currentModule.title}\n\n${currentModule.content || currentModule.summary}`;
-    const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `${course.slug || 'course'}-module-${activeModule + 1}-workbook.md`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+  const canAccessDownloads = Boolean(course && (course.enrolled || profile.role === 'admin'));
+  const currentUnitReadMins = currentModule
+    ? estimateUnitReadMinutes({
+        content: currentModule.content || currentModule.summary,
+        slides: currentModule.slides,
+      })
+    : 0;
+  const unitProgressPct =
+    currentSlides.length > 0
+      ? Math.round(((activeSlideIndex + 1) / currentSlides.length) * 100)
+      : course && course.modules.length > 0
+        ? Math.round(((activeModule + 1) / course.modules.length) * 100)
+        : 0;
+
+  const canExportUnitPdf = Boolean(
+    canAccessDownloads &&
+      course &&
+      currentModule &&
+      hasRealWorkbookContent({
+        id: currentModule.id,
+        title: currentModule.title,
+        content: currentModule.content || currentModule.summary,
+        slides: currentModule.slides,
+        worksheetOutline: currentModule.worksheetOutline,
+      })
+  );
+
+  const canExportFullCoursePdf = Boolean(
+    canAccessDownloads &&
+      course &&
+      course.modules.some((m) =>
+        hasRealWorkbookContent({
+          id: m.id,
+          title: m.title,
+          content: m.content || m.summary,
+          slides: m.slides,
+          worksheetOutline: m.worksheetOutline,
+        })
+      )
+  );
+
+  const downloadWorkbook = async () => {
+    if (!course || !currentModule || !canExportUnitPdf || downloadingPdf) return;
+    setError('');
+    setDownloadingPdf(true);
+    try {
+      await downloadProtectedWorkbookPdf(course.id, activeModule);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : 'Enroll in this course to download the full workbook.'
+      );
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
+
+  const downloadFullWorkbook = async () => {
+    if (!course || !canExportFullCoursePdf || downloadingPdf) return;
+    setError('');
+    setDownloadingPdf(true);
+    try {
+      await downloadProtectedWorkbookPdf(course.id);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : 'Enroll in this course to download the full workbook.'
+      );
+    } finally {
+      setDownloadingPdf(false);
+    }
   };
 
   const submitAnswers = async () => {
@@ -202,62 +274,134 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
       {result && <div role="status" className={`rounded-lg border p-4 text-sm ${result.passed ? 'border-emerald-200 bg-emerald-50 text-emerald-950' : 'border-amber-200 bg-amber-50 text-amber-950'}`}>Score: {result.score}/{result.max_score} ({result.score_pct}%). {result.needs_review ? 'Short answers are awaiting lecturer review; this score is preliminary.' : result.passed ? (result.certificate_eligible ? 'Passed (≥ 75%). Certificate unlocked!' : 'Pass score achieved.') : (result.locked ? 'Final Exam locked after 1 attempt. Pass mark (75%) not achieved; contact an administrator for a reset.' : 'Pass score not achieved.')}</div>}
 
       <div className="grid gap-5 lg:grid-cols-[270px_1fr]">
-        <nav className="space-y-2 rounded-xl border border-slate-200 bg-white p-4" aria-label="Course modules">
-          <h2 className="mb-2 text-sm font-semibold">Course modules</h2>
-          {course.modules.map((module, index) => (
-            <button type="button" key={module.id} onClick={() => { setActiveModule(index); setActiveSlideIndex(0); setShowSpeakerNotes(false); }} className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-sm ${index === activeModule ? 'border-[#1E3A5F] bg-blue-50' : 'border-slate-200'}`}>
-              <span>{index + 1}. {module.title}</span>
-              {module.locked && !course.enrolled && <Lock className="h-4 w-4 shrink-0 text-amber-700" aria-label="Locked" />}
-            </button>
-          ))}
-          {!course.modules.length && <p className="text-sm text-slate-500">Modules are being prepared.</p>}
+        <nav className="space-y-2 rounded-xl border border-slate-200 bg-white p-4 self-start" aria-label="Course units">
+          <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Course Units ({course.modules.length})</h2>
+          {course.modules.map((module, index) => {
+            const readMins = estimateUnitReadMinutes({
+              content: module.content || module.summary,
+              slides: module.slides,
+            });
+            return (
+              <button
+                type="button"
+                key={module.id}
+                onClick={() => {
+                  setActiveModule(index);
+                  setActiveSlideIndex(0);
+                  setShowSpeakerNotes(false);
+                }}
+                className={`flex w-full items-start justify-between gap-2 rounded-lg border px-3 py-2.5 text-left text-sm transition-colors ${
+                  index === activeModule ? 'border-[#1E3A5F] bg-[#1E3A5F]/[0.05] text-slate-900 font-medium' : 'border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <span className="line-clamp-2">{index + 1}. {module.title}</span>
+                  <span className="block text-[11px] font-normal text-slate-500 tabular-nums">
+                    {module.slides?.length ? `${module.slides.length} slides · ` : ''}~{readMins} min read
+                  </span>
+                </div>
+                {module.locked && !course.enrolled && <Lock className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" aria-label="Locked" />}
+              </button>
+            );
+          })}
+          {!course.modules.length && <p className="text-sm text-slate-500">Units are being prepared.</p>}
         </nav>
 
         <div className="space-y-5">
-          <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-7 space-y-4">
+          <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-8 space-y-5">
             {currentModule && !locked ? <>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <p className="text-xs uppercase tracking-wide text-slate-500">Module {activeModule + 1} of {course.modules.length}{currentSlides.length > 0 ? ` · Slide ${activeSlideIndex + 1} of ${currentSlides.length}` : ''}</p>
-                  <h2 className="mt-1 text-xl font-semibold text-slate-900">{currentModule.title}</h2>
+              <div className="space-y-3 border-b border-slate-100 pb-5">
+                <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                  <div className="h-full bg-[#1E3A5F] transition-all duration-300" style={{ width: `${unitProgressPct}%` }} />
                 </div>
-                <button type="button" onClick={downloadWorkbook} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">
-                  <Download className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
-                  <span>Download Workbook</span>
-                </button>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-medium text-slate-500 tabular-nums">
+                      Unit {activeModule + 1}
+                      {currentSlides.length > 0 ? ` · Slide ${activeSlideIndex + 1} of ${currentSlides.length}` : ''}
+                      {` · ~${currentUnitReadMins} min read`}
+                    </p>
+                    <h2 className="mt-1 font-display text-2xl font-semibold text-slate-900">{currentModule.title}</h2>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!canAccessDownloads ? (
+                      <button
+                        type="button"
+                        disabled
+                        title="Enroll in this course to download the full workbook"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-500 cursor-not-allowed whitespace-nowrap"
+                      >
+                        <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Enroll to Download</span>
+                      </button>
+                    ) : (
+                      <>
+                        {canExportUnitPdf && (
+                          <button type="button" disabled={downloadingPdf} onClick={() => void downloadWorkbook()} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap">
+                            <Download className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
+                            <span>{downloadingPdf ? 'Preparing PDF…' : 'Unit PDF Workbook'}</span>
+                          </button>
+                        )}
+                        {canExportFullCoursePdf && (
+                          <button type="button" disabled={downloadingPdf} onClick={() => void downloadFullWorkbook()} className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E3A5F]/30 bg-[#1E3A5F]/5 px-3 py-1.5 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F]/10 disabled:opacity-50 whitespace-nowrap">
+                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{downloadingPdf ? 'Preparing PDF…' : 'Full Course PDF'}</span>
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
               </div>
               {currentSlide ? (
-                <div className="space-y-3">
+                <div className="max-w-3xl mx-auto space-y-5">
                   <div className="flex gap-1.5 overflow-x-auto pb-1">
                     {currentSlides.map((s, sIdx) => (
-                      <button key={s.id} type="button" onClick={() => setActiveSlideIndex(sIdx)} className={`rounded-md border px-2.5 py-1 text-xs font-mono ${sIdx === activeSlideIndex ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white' : 'border-slate-200 bg-slate-50 text-slate-700'}`}>
+                      <button key={s.id} type="button" onClick={() => setActiveSlideIndex(sIdx)} className={`rounded-md border px-2.5 py-1 text-xs font-mono tabular-nums ${sIdx === activeSlideIndex ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white font-semibold' : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-[#1E3A5F]'}`}>
                         {sIdx + 1}
                       </button>
                     ))}
                   </div>
-                  <h3 className="text-base font-semibold text-slate-900">{currentSlide.title}</h3>
-                  <MarkdownContent text={currentSlide.body} />
-                  {currentSlide.keyPoints.length > 0 && (
-                    <ul className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1 text-sm text-slate-700 list-disc pl-6">
-                      {currentSlide.keyPoints.map((kp, kpIdx) => <li key={kpIdx}>{kp}</li>)}
-                    </ul>
-                  )}
+                  <h3 className="font-display text-xl font-semibold text-slate-900">{currentSlide.title}</h3>
+                  <div className="rounded-xl border border-slate-200 border-l-4 border-l-[#1E3A5F] bg-slate-50/45 p-5 sm:p-6 space-y-4">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-[#1E3A5F]">Core Concept Breakdown</p>
+                    <MarkdownContent text={currentSlide.body} className="text-[15px] leading-relaxed text-slate-800 space-y-3" />
+                    {currentSlide.keyPoints.length > 0 && (
+                      <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-2">
+                        <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">Key Takeaways</p>
+                        <ul className="space-y-1.5 text-sm text-slate-700 list-disc pl-5 leading-relaxed">
+                          {currentSlide.keyPoints.map((kp, kpIdx) => <li key={kpIdx}>{kp}</li>)}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                  <SlideStructuredBlocks slide={currentSlide} />
                   {currentSlide.speakerNotes && (
-                    <div className="rounded-lg border border-slate-200">
-                      <button type="button" onClick={() => setShowSpeakerNotes((p) => !p)} className="w-full flex items-center justify-between px-3 py-2 text-xs font-semibold text-slate-700">
-                        <span>Speaker Notes</span>
-                        {showSpeakerNotes ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                    <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                      <button type="button" onClick={() => setShowSpeakerNotes((p) => !p)} aria-expanded={showSpeakerNotes} className="w-full flex items-center justify-between px-5 py-3.5 text-xs font-semibold uppercase tracking-wide text-slate-800 hover:bg-slate-50">
+                        <span>Lecturer Notes &amp; Exam Tips</span>
+                        {showSpeakerNotes ? <ChevronUp className="h-4 w-4 text-slate-500" /> : <ChevronDown className="h-4 w-4 text-slate-500" />}
                       </button>
-                      {showSpeakerNotes && <p className="px-3 pb-3 text-xs text-slate-600">{currentSlide.speakerNotes}</p>}
+                      {showSpeakerNotes && <div className="px-5 pb-4 pt-2 text-sm text-slate-600 border-t border-slate-100 leading-relaxed">{currentSlide.speakerNotes}</div>}
                     </div>
                   )}
-                  <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-                    <button type="button" disabled={activeSlideIndex <= 0} onClick={() => setActiveSlideIndex((p) => Math.max(0, p - 1))} className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium disabled:opacity-40"><ChevronLeft className="h-3.5 w-3.5" />Prev Slide</button>
-                    <button type="button" disabled={activeSlideIndex >= currentSlides.length - 1} onClick={() => setActiveSlideIndex((p) => Math.min(currentSlides.length - 1, p + 1))} className="inline-flex items-center gap-1 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40">Next Slide<ChevronRight className="h-3.5 w-3.5" /></button>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">
+                    <button type="button" disabled={activeSlideIndex <= 0} onClick={() => setActiveSlideIndex((p) => Math.max(0, p - 1))} className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium disabled:opacity-40"><ChevronLeft className="h-3.5 w-3.5" />Prev Slide</button>
+                    <button type="button" disabled={activeSlideIndex >= currentSlides.length - 1} onClick={() => setActiveSlideIndex((p) => Math.min(currentSlides.length - 1, p + 1))} className="inline-flex items-center gap-1 rounded-lg bg-[#1E3A5F] px-3 py-2 text-xs font-medium text-white disabled:opacity-40">Next Slide<ChevronRight className="h-3.5 w-3.5" /></button>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                    <button type="button" disabled={activeModule <= 0} onClick={() => { setActiveModule((m) => Math.max(0, m - 1)); setActiveSlideIndex(0); setShowSpeakerNotes(false); }} className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-[#1E3A5F] disabled:opacity-35">
+                      <ChevronLeft className="h-3.5 w-3.5" />Previous Unit
+                    </button>
+                    <button type="button" disabled={activeModule >= course.modules.length - 1} onClick={() => { setActiveModule((m) => Math.min(course.modules.length - 1, m + 1)); setActiveSlideIndex(0); setShowSpeakerNotes(false); }} className="inline-flex items-center gap-1 text-xs font-medium text-[#1E3A5F] hover:underline disabled:opacity-35">
+                      Next Unit<ChevronRight className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 </div>
               ) : (
-                <MarkdownContent text={currentModule.content || currentModule.summary || 'Lesson notes are not available yet.'} className="mt-4" />
+                <div className="max-w-3xl mx-auto">
+                  <MarkdownContent text={currentModule.content || currentModule.summary || 'Lesson notes are not available yet.'} className="mt-4" />
+                </div>
               )}
               {currentModule.file_url && <a href={currentModule.file_url} target="_blank" rel="noreferrer" className="mt-4 inline-block text-sm text-[#1E3A5F] underline">Open slide deck PDF{currentModule.page_count ? ` (${currentModule.page_count} pages)` : ''}</a>}
             </> : (

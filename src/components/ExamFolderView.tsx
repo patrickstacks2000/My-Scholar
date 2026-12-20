@@ -39,6 +39,7 @@ import {
   buildExamMarkingReport,
   computePracticeExamMetrics,
   computeQuizletMetrics,
+  countEssayWords,
   DEFAULT_PASS_PERCENTAGE,
   EXAM_DIFFICULTIES,
   EXAM_DURATION_PRESETS,
@@ -46,12 +47,13 @@ import {
   filterPracticeExams,
   filterQuizlets,
   formatTimerSeconds,
+  getEssayWordTarget,
   getExamBlueprint,
+  normalizeDurationPreset,
   normalizeExamDifficulty,
   normalizePracticeExamQuestions,
   normalizeQuizletQuestions,
   type ExamDifficulty,
-  type ExamDurationPreset,
   type ExamMarkingReport,
   type PracticeAttempt,
   type PracticeExam,
@@ -110,13 +112,20 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
   const [quizletNotice, setQuizletNotice] = useState<string | null>(null);
   const [generatingExam, setGeneratingExam] = useState(false);
   const [examNotice, setExamNotice] = useState<string | null>(null);
-  const [selectedExamDuration, setSelectedExamDuration] = useState<ExamDurationPreset>(45);
+  const [selectedExamDuration, setSelectedExamDuration] = useState<number>(45);
+  const [customDurationInput, setCustomDurationInput] = useState<string>('');
   const [selectedExamDifficulty, setSelectedExamDifficulty] = useState<ExamDifficulty>('medium');
+  const [expandedEssays, setExpandedEssays] = useState<Record<string, boolean>>({});
+  const [draftRestored, setDraftRestored] = useState(false);
 
   const selectedExamBlueprint = useMemo(
     () => getExamBlueprint(selectedExamDuration, selectedExamDifficulty),
     [selectedExamDuration, selectedExamDifficulty]
   );
+
+  const draftStorageKey = activeExam
+    ? `myscholar_exam_draft_${profile.id}_${activeExam.id}`
+    : null;
 
   const { isCoolingDown, cooldownSeconds, startCooldown } = useAiCooldown(3000);
   const cleanCustomQuery = (searchQuery || courseFilter).trim();
@@ -281,13 +290,58 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
     [activeExam]
   );
 
+  const activeExamMcqs = useMemo(
+    () => activeExamQuestions.filter((q) => q.type === 'mcq'),
+    [activeExamQuestions]
+  );
+
+  const activeExamEssays = useMemo(
+    () => activeExamQuestions.filter((q) => q.type === 'short_answer'),
+    [activeExamQuestions]
+  );
+
+  const answeredMcqCount = useMemo(
+    () => activeExamMcqs.filter((q) => mcqSelections[q.id] !== undefined).length,
+    [activeExamMcqs, mcqSelections]
+  );
+
+  const answeredEssayCount = useMemo(
+    () => activeExamEssays.filter((q) => (shortAnswers[q.id] ?? '').trim().length > 0).length,
+    [activeExamEssays, shortAnswers]
+  );
+
   const activeExamMetrics = useMemo(
     () =>
       activeExam
-        ? computePracticeExamMetrics(activeExamQuestions, activeExam.duration_mins)
+        ? computePracticeExamMetrics(
+            activeExamQuestions,
+            activeExam.duration_mins,
+            activeExam.difficulty
+          )
         : null,
     [activeExam, activeExamQuestions]
   );
+
+  // Auto-save active exam draft to localStorage so refreshes never wipe answers
+  useEffect(() => {
+    if (!draftStorageKey || examReport) return;
+    const hasData =
+      Object.keys(mcqSelections).length > 0 ||
+      Object.values(shortAnswers).some((val) => val.length > 0);
+    if (!hasData) return;
+    try {
+      window.localStorage.setItem(
+        draftStorageKey,
+        JSON.stringify({
+          mcqSelections,
+          shortAnswers,
+          savedAt: new Date().toISOString(),
+        })
+      );
+    } catch {
+      // Ignore quota / privacy-mode storage errors
+    }
+  }, [draftStorageKey, examReport, mcqSelections, shortAnswers]);
 
   const startQuizlet = (quizlet: Quizlet) => {
     setActiveQuizlet(quizlet);
@@ -344,14 +398,61 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
 
   const openPracticeExam = (exam: PracticeExam) => {
     const normalizedQuestions = normalizePracticeExamQuestions(exam.questions_json);
-    const metrics = computePracticeExamMetrics(normalizedQuestions, exam.duration_mins);
+    const metrics = computePracticeExamMetrics(
+      normalizedQuestions,
+      exam.duration_mins,
+      exam.difficulty
+    );
+    const key = `myscholar_exam_draft_${profile.id}_${exam.id}`;
+    let restoredMcqs: Record<string, number> = {};
+    let restoredShorts: Record<string, string> = {};
+    let didRestore = false;
+
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          mcqSelections?: Record<string, number>;
+          shortAnswers?: Record<string, string>;
+        };
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.mcqSelections && typeof parsed.mcqSelections === 'object') {
+            restoredMcqs = parsed.mcqSelections;
+          }
+          if (parsed.shortAnswers && typeof parsed.shortAnswers === 'object') {
+            restoredShorts = parsed.shortAnswers;
+          }
+          didRestore =
+            Object.keys(restoredMcqs).length > 0 ||
+            Object.values(restoredShorts).some((v) => String(v ?? '').trim().length > 0);
+        }
+      }
+    } catch {
+      // Ignore corrupted draft
+    }
+
     setActiveExam(exam);
-    setMcqSelections({});
-    setShortAnswers({});
+    setMcqSelections(restoredMcqs);
+    setShortAnswers(restoredShorts);
+    setDraftRestored(didRestore);
+    setExpandedEssays({});
     setExamReport(null);
     setExamError(null);
     setTimerRunning(false);
     setSecondsLeft(metrics.durationMins * 60);
+  };
+
+  const handleResetExamDraft = () => {
+    if (draftStorageKey) {
+      try {
+        window.localStorage.removeItem(draftStorageKey);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    setMcqSelections({});
+    setShortAnswers({});
+    setDraftRestored(false);
   };
 
   const handleSubmitExamForMarking = async (event: React.FormEvent) => {
@@ -390,6 +491,14 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
       });
 
       setExamReport(report);
+      if (draftStorageKey) {
+        try {
+          window.localStorage.removeItem(draftStorageKey);
+        } catch {
+          // Ignore storage errors
+        }
+      }
+      setDraftRestored(false);
 
       try {
         const saved = await savePracticeAttempt({
@@ -1022,11 +1131,13 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                       Timed Practice Exams &amp; Kuzipa Marking
                     </h2>
                     <p className="mt-0.5 text-xs text-slate-600 tabular-nums">
-                      Selected paper format: {selectedExamBlueprint.durationMins} min ·{' '}
-                      {selectedExamBlueprint.difficultyLabel} difficulty ·{' '}
-                      {selectedExamBlueprint.mcqCount} MCQs +{' '}
-                      {selectedExamBlueprint.shortAnswerCount} structured questions (
-                      {selectedExamBlueprint.totalMarks} marks)
+                      Paper format: {selectedExamBlueprint.durationMins} min ·{' '}
+                      {selectedExamBlueprint.difficultyLabel} · Sec A: {selectedExamBlueprint.mcqCount} MCQs (
+                      {selectedExamBlueprint.mcqTotalMarks}m) + Sec B: {selectedExamBlueprint.shortAnswerCount} essays/cases (
+                      {selectedExamBlueprint.shortAnswerTotalMarks}m, 10–15m each) ={' '}
+                      <strong className="font-semibold text-slate-900">
+                        {selectedExamBlueprint.totalMarks} marks
+                      </strong>
                     </p>
                   </div>
                   <button
@@ -1058,26 +1169,47 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
                   <div>
                     <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                      Exam Duration
+                      Exam Duration (Preset or Custom 15–240 min)
                     </span>
-                    <div className="flex flex-wrap gap-1.5" role="group" aria-label="Mock exam duration">
+                    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Mock exam duration">
                       {EXAM_DURATION_PRESETS.map((mins) => {
-                        const active = selectedExamDuration === mins;
+                        const active = selectedExamDuration === mins && customDurationInput === '';
                         return (
                           <button
                             key={mins}
                             type="button"
-                            onClick={() => setSelectedExamDuration(mins)}
-                            className={`rounded-lg border px-3 py-1.5 text-xs font-medium tabular-nums transition-colors ${
+                            onClick={() => {
+                              setSelectedExamDuration(mins);
+                              setCustomDurationInput('');
+                            }}
+                            className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium tabular-nums transition-colors ${
                               active
                                 ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
                                 : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
                             }`}
                           >
-                            {mins} min
+                            {mins}m
                           </button>
                         );
                       })}
+                      <input
+                        type="number"
+                        min={15}
+                        max={240}
+                        step={5}
+                        aria-label="Custom exam duration in minutes"
+                        value={customDurationInput}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setCustomDurationInput(val);
+                          const parsed = Number(val);
+                          if (Number.isFinite(parsed) && parsed >= 15) {
+                            setSelectedExamDuration(normalizeDurationPreset(parsed));
+                          }
+                        }}
+                        placeholder="Custom"
+                        className="w-20 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 tabular-nums placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+                      />
                     </div>
                   </div>
 
@@ -1205,8 +1337,8 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                           ? 'Hard'
                           : 'Medium';
                     const breakdownParts = [
-                      metrics.mcqCount > 0 ? `${metrics.mcqCount} MCQ` : '',
-                      metrics.shortAnswerCount > 0 ? `${metrics.shortAnswerCount} short` : '',
+                      metrics.mcqCount > 0 ? `Sec A: ${metrics.mcqCount} MCQ` : '',
+                      metrics.shortAnswerCount > 0 ? `Sec B: ${metrics.shortAnswerCount} Essay` : '',
                     ].filter(Boolean);
                     return (
                       <article
@@ -1291,11 +1423,33 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                     </h2>
                   </div>
                   <p className="mt-1 text-xs text-slate-500 tabular-nums">
-                    {activeExamMetrics ? `${activeExamMetrics.questionCount} questions · ` : ''}
+                    {activeExamMetrics ? `${activeExamMetrics.durationMins} mins · ` : ''}
                     Total marks: {activeExamMetrics?.totalMarks ?? 0}
-                    {activeExamMetrics ? ` · ${activeExamMetrics.durationMins} mins · Pass ${activeExamMetrics.passPercentage}%` : ''}
+                    {activeExamMetrics ? ` · Pass ${activeExamMetrics.passPercentage}%` : ''}
                     {activeExam.academic_year ? ` · ${activeExam.academic_year}` : ''}
                   </p>
+                  {activeExamMetrics && !examReport && (
+                    <div className="mt-3 flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-700">
+                        <strong className="font-semibold text-slate-900">Section A (MCQ):</strong>
+                        {answeredMcqCount}/{activeExamMcqs.length} answered · {activeExamMetrics.mcqMaxMarks}m
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-700">
+                        <strong className="font-semibold text-slate-900">Section B (Essays):</strong>
+                        {answeredEssayCount}/{activeExamEssays.length} started · {activeExamMetrics.shortAnswerMaxMarks}m
+                      </span>
+                      {(draftRestored || answeredMcqCount > 0 || answeredEssayCount > 0) && (
+                        <button
+                          type="button"
+                          onClick={handleResetExamDraft}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-600 hover:text-red-700 hover:border-red-200 transition-colors"
+                        >
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                          <span>{draftRestored ? 'Draft restored · Reset' : 'Auto-saved · Reset'}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {secondsLeft !== null && !examReport && (
@@ -1444,78 +1598,159 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
                   </div>
                 </div>
               ) : (
-                <form onSubmit={handleSubmitExamForMarking} className="space-y-5">
-                  {activeExamQuestions.map((question, idx) => (
-                    <div
-                      key={question.id}
-                      className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
-                    >
-                      <div className="flex items-start justify-between gap-4">
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <span className="text-xs font-mono font-semibold text-slate-500">
-                            QUESTION {idx + 1}
-                          </span>
-                          <MarkdownContent
-                            text={question.prompt}
-                            className="text-base font-medium text-slate-900"
-                          />
-                        </div>
-                        <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-mono font-medium text-slate-700 tabular-nums shrink-0">
-                          {question.max_marks} {question.max_marks === 1 ? 'mark' : 'marks'}
-                        </span>
+                <form onSubmit={handleSubmitExamForMarking} className="space-y-6">
+                  {activeExamMcqs.length > 0 && (
+                    <div className="space-y-4">
+                      <div className="border-l-4 border-[#1E3A5F] pl-3.5">
+                        <h3 className="font-display text-base font-semibold text-slate-900">
+                          Section A — Multiple-Choice Questions
+                        </h3>
+                        <p className="text-xs text-slate-600 tabular-nums">
+                          {answeredMcqCount} of {activeExamMcqs.length} answered · Auto-graded instantly ·{' '}
+                          {activeExamMetrics?.mcqMaxMarks ?? 0} marks total
+                        </p>
                       </div>
 
-                      {question.type === 'mcq' ? (
-                        <div className="space-y-2">
-                          {question.options.map((optText, optIdx) => {
-                            const selected = mcqSelections[question.id] === optIdx;
-                            return (
-                              <button
-                                key={`${question.id}-opt-${optIdx}`}
-                                type="button"
-                                onClick={() =>
-                                  setMcqSelections((prev) => ({ ...prev, [question.id]: optIdx }))
-                                }
-                                aria-pressed={selected}
-                                className={`w-full text-left flex items-center gap-3 rounded-lg border px-4 py-2.5 text-sm transition-colors ${
-                                  selected
-                                    ? 'border-[#1E3A5F] bg-[#1E3A5F]/5 text-slate-900 font-medium'
-                                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                                }`}
-                              >
-                                <span className="font-mono text-xs font-semibold text-slate-500">
-                                  {OPTION_LETTERS[optIdx] ?? optIdx + 1}.
-                                </span>
-                                <span>{optText}</span>
-                              </button>
-                            );
-                          })}
+                      {activeExamMcqs.map((question, idx) => (
+                        <div
+                          key={question.id}
+                          className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4"
+                        >
+                          <div className="flex items-start justify-between gap-4">
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <span className="text-xs font-mono font-semibold text-slate-500">
+                                SECTION A · Q{idx + 1}
+                              </span>
+                              <MarkdownContent
+                                text={question.prompt}
+                                className="text-base font-medium text-slate-900"
+                              />
+                            </div>
+                            <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-mono font-medium text-slate-700 tabular-nums shrink-0">
+                              {question.max_marks} {question.max_marks === 1 ? 'mark' : 'marks'}
+                            </span>
+                          </div>
+
+                          <div className="space-y-2">
+                            {question.options.map((optText, optIdx) => {
+                              const selected = mcqSelections[question.id] === optIdx;
+                              return (
+                                <button
+                                  key={`${question.id}-opt-${optIdx}`}
+                                  type="button"
+                                  onClick={() =>
+                                    setMcqSelections((prev) => ({ ...prev, [question.id]: optIdx }))
+                                  }
+                                  aria-pressed={selected}
+                                  className={`w-full text-left flex items-center gap-3 rounded-lg border px-4 py-2.5 text-sm transition-colors ${
+                                    selected
+                                      ? 'border-[#1E3A5F] bg-[#1E3A5F]/5 text-slate-900 font-medium'
+                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <span className="font-mono text-xs font-semibold text-slate-500">
+                                    {OPTION_LETTERS[optIdx] ?? optIdx + 1}.
+                                  </span>
+                                  <span>{optText}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
-                      ) : (
-                        <div>
-                          <label
-                            htmlFor={`exam-short-${question.id}`}
-                            className="block text-xs font-medium text-slate-600 mb-1.5"
-                          >
-                            Your Short Answer
-                          </label>
-                          <textarea
-                            id={`exam-short-${question.id}`}
-                            rows={4}
-                            value={shortAnswers[question.id] ?? ''}
-                            onChange={(e) =>
-                              setShortAnswers((prev) => ({
-                                ...prev,
-                                [question.id]: e.target.value,
-                              }))
-                            }
-                            placeholder="Write your explanation clearly with key definitions, formulas, or examples…"
-                            className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
-                          />
-                        </div>
-                      )}
+                      ))}
                     </div>
-                  ))}
+                  )}
+
+                  {activeExamEssays.length > 0 && (
+                    <div className="space-y-4">
+                      <div className="border-l-4 border-amber-500 pl-3.5">
+                        <h3 className="font-display text-base font-semibold text-slate-900">
+                          Section B — Structured Essays &amp; Case Studies
+                        </h3>
+                        <p className="text-xs text-slate-600 tabular-nums">
+                          {answeredEssayCount} of {activeExamEssays.length} started · Rubric-aligned AI marking ·{' '}
+                          {activeExamMetrics?.shortAnswerMaxMarks ?? 0} marks total · Drafts auto-save locally
+                        </p>
+                      </div>
+
+                      {activeExamEssays.map((question, idx) => {
+                        const answerText = shortAnswers[question.id] ?? '';
+                        const wordCount = countEssayWords(answerText);
+                        const wordTarget = getEssayWordTarget(question.max_marks);
+                        const isExpanded = Boolean(expandedEssays[question.id]);
+                        const meetsMinTarget = wordCount >= wordTarget.min;
+
+                        return (
+                          <div
+                            key={question.id}
+                            className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4"
+                          >
+                            <div className="flex items-start justify-between gap-4">
+                              <div className="min-w-0 flex-1 space-y-1.5">
+                                <span className="text-xs font-mono font-semibold text-amber-800">
+                                  SECTION B · QUESTION {idx + 1}
+                                </span>
+                                <MarkdownContent
+                                  text={question.prompt}
+                                  className="text-sm sm:text-base font-medium text-slate-900 leading-relaxed whitespace-pre-line"
+                                />
+                              </div>
+                              <span className="inline-flex items-center rounded-md border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-mono font-semibold text-amber-900 tabular-nums shrink-0">
+                                {question.max_marks} {question.max_marks === 1 ? 'mark' : 'marks'}
+                              </span>
+                            </div>
+
+                            <div className="space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                <label
+                                  htmlFor={`exam-short-${question.id}`}
+                                  className="font-medium text-slate-700"
+                                >
+                                  Your Extended Response — label sub-parts (a), (b), (c)
+                                </label>
+                                <div className="flex items-center gap-3 tabular-nums">
+                                  <span
+                                    className={
+                                      meetsMinTarget
+                                        ? 'font-medium text-emerald-700'
+                                        : 'text-slate-500'
+                                    }
+                                  >
+                                    {wordCount} words · Target: {wordTarget.label}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedEssays((prev) => ({
+                                        ...prev,
+                                        [question.id]: !isExpanded,
+                                      }))
+                                    }
+                                    className="font-medium text-[#1E3A5F] hover:underline"
+                                  >
+                                    {isExpanded ? 'Compact' : 'Expand'}
+                                  </button>
+                                </div>
+                              </div>
+                              <textarea
+                                id={`exam-short-${question.id}`}
+                                rows={isExpanded ? 14 : question.max_marks >= 10 ? 7 : 4}
+                                value={answerText}
+                                onChange={(e) =>
+                                  setShortAnswers((prev) => ({
+                                    ...prev,
+                                    [question.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Structure your answer clearly by sub-part: (a) ... (b) ... (c) ... Include definitions, calculations, and real examples."
+                                className="w-full resize-y rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   <div className="rounded-lg border border-amber-200 bg-amber-50/75 px-3.5 py-2.5 text-xs text-amber-950 leading-relaxed">
                     {PRACTICE_EXAM_MARKING_DISCLAIMER}

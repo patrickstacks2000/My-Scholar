@@ -9,42 +9,46 @@ import {
 } from './shortCourseCatalog25';
 import {
   computeEnrollmentProgress,
+  countCourseSlides,
+  estimateSlideWordCount,
+  estimateUnitReadMinutes,
   filterShortCourses,
   FINAL_EXAM_MAX_ATTEMPTS,
   FINAL_EXAM_PASS_MARK_PERCENT,
   FINAL_EXAM_POLICY_BADGE,
+  hasStructuredSlideBlock,
   normalizeShortCourseModules,
 } from './shortCourses';
 
 const EXPECTED_SPECS = [
-  ['MCOO1', 'FIN-101', 'foundation', 2, 45, 3],
-  ['MCOO2', 'COM-102', 'foundation', 2, 45, 3],
-  ['MCOO3', 'AI-103', 'foundation', 2, 50, 3],
-  ['MCOO4', 'DAT-104', 'foundation', 3, 60, 4],
-  ['MCOO5', 'ACC-105', 'foundation', 3, 65, 4],
-  ['MCOO6', 'DAT-201', 'intermediate', 3, 75, 4],
-  ['MCOO7', 'OPS-202', 'intermediate', 3, 75, 4],
-  ['MCOO8', 'OPS-203', 'intermediate', 3, 80, 4],
-  ['MCOO9', 'MKT-204', 'intermediate', 3, 80, 4],
-  ['MCOO10', 'RES-205', 'intermediate', 4, 90, 5],
-  ['MCOO11', 'DAT-206', 'intermediate', 4, 95, 5],
-  ['MCOO12', 'FIN-301', 'advanced', 4, 105, 5],
-  ['MCOO13', 'POL-302', 'advanced', 4, 105, 5],
-  ['MCOO14', 'HLT-303', 'advanced', 4, 115, 5],
-  ['MCOO15', 'AGR-304', 'advanced', 4, 120, 5],
-  ['MCOO16', 'SYS-601', 'foundation', 6, 100, 6],
-  ['MCOO17', 'AI-602', 'foundation', 6, 115, 6],
-  ['MCOO18', 'AGR-603', 'intermediate', 6, 125, 6],
-  ['MCOO19', 'POL-604', 'intermediate', 6, 125, 6],
-  ['MCOO20', 'DAT-605', 'intermediate', 6, 130, 6],
-  ['MCOO21', 'ACC-606', 'intermediate', 6, 135, 6],
-  ['MCOO22', 'FIN-607', 'advanced', 6, 140, 6],
-  ['MCOO23', 'RES-608', 'advanced', 6, 145, 6],
-  ['MCOO24', 'DAT-609', 'advanced', 6, 145, 6],
-  ['MCOO25', 'HLT-610', 'advanced', 6, 149, 6],
+  ['MCOO1', 'FIN-101', 'foundation', 2, 45, 6],
+  ['MCOO2', 'COM-102', 'foundation', 2, 45, 6],
+  ['MCOO3', 'AI-103', 'foundation', 2, 50, 6],
+  ['MCOO4', 'DAT-104', 'foundation', 3, 60, 7],
+  ['MCOO5', 'ACC-105', 'foundation', 3, 65, 7],
+  ['MCOO6', 'DAT-201', 'intermediate', 3, 75, 7],
+  ['MCOO7', 'OPS-202', 'intermediate', 3, 75, 7],
+  ['MCOO8', 'OPS-203', 'intermediate', 3, 80, 7],
+  ['MCOO9', 'MKT-204', 'intermediate', 3, 80, 7],
+  ['MCOO10', 'RES-205', 'intermediate', 4, 90, 8],
+  ['MCOO11', 'DAT-206', 'intermediate', 4, 95, 8],
+  ['MCOO12', 'FIN-301', 'advanced', 4, 105, 8],
+  ['MCOO13', 'POL-302', 'advanced', 4, 105, 8],
+  ['MCOO14', 'HLT-303', 'advanced', 4, 115, 8],
+  ['MCOO15', 'AGR-304', 'advanced', 4, 120, 8],
+  ['MCOO16', 'SYS-601', 'foundation', 6, 100, 10],
+  ['MCOO17', 'AI-602', 'foundation', 6, 115, 10],
+  ['MCOO18', 'AGR-603', 'intermediate', 6, 125, 10],
+  ['MCOO19', 'POL-604', 'intermediate', 6, 125, 10],
+  ['MCOO20', 'DAT-605', 'intermediate', 6, 130, 10],
+  ['MCOO21', 'ACC-606', 'intermediate', 6, 135, 10],
+  ['MCOO22', 'FIN-607', 'advanced', 6, 140, 10],
+  ['MCOO23', 'RES-608', 'advanced', 6, 145, 10],
+  ['MCOO24', 'DAT-609', 'advanced', 6, 145, 10],
+  ['MCOO25', 'HLT-610', 'advanced', 6, 149, 10],
 ] as const;
 
-test('catalog contains all 25 courses matching uploaded PDF specs and strict ZMW guard', () => {
+test('catalog contains all 25 courses matching specs, 6-10 units, 5-8 slides/unit, and structured blocks', () => {
   assert.equal(CATALOG_25_SHORT_COURSES.length, 25);
   assert.equal(FINAL_EXAM_PASS_MARK_PERCENT, 75);
   assert.equal(FINAL_EXAM_MAX_ATTEMPTS, 1);
@@ -73,14 +77,17 @@ test('catalog contains all 25 courses matching uploaded PDF specs and strict ZMW
     slugs.add(course.slug!);
 
     const modules = normalizeShortCourseModules(course.modules_json);
-    assert.equal(modules.length, moduleCount, `${trackCode} expected ${moduleCount} modules`);
-    const minSlides = weeks >= 6 ? 15 : 12;
+    assert.equal(modules.length, moduleCount, `${trackCode} expected ${moduleCount} units`);
+    assert.ok(modules.length >= 6 && modules.length <= 10, `${trackCode} units outside 6-10`);
+    const totalSlides = countCourseSlides(course);
+    assert.ok(totalSlides >= 30 && totalSlides <= 80, `${trackCode} total slides ${totalSlides} outside 30-80`);
+
     modules.forEach((m) => {
       assert.ok(m.content.length >= 120, `${trackCode} ${m.title} content too short`);
       assert.ok(m.keyTakeaways.length >= 30, `${trackCode} ${m.title} missing takeaways`);
       assert.ok(
-        Array.isArray(m.slides) && m.slides.length >= minSlides && m.slides.length <= 24,
-        `${trackCode} ${m.title} expected >= ${minSlides} slides, got ${m.slides?.length ?? 0}`
+        Array.isArray(m.slides) && m.slides.length >= 5 && m.slides.length <= 8,
+        `${trackCode} ${m.title} expected 5-8 slides, got ${m.slides?.length ?? 0}`
       );
       assert.ok(
         Array.isArray(m.learningObjectives) && m.learningObjectives.length >= 3,
@@ -94,6 +101,7 @@ test('catalog contains all 25 courses matching uploaded PDF specs and strict ZMW
         typeof m.worksheetOutline === 'string' && m.worksheetOutline.length >= 100,
         `${trackCode} ${m.title} missing worksheetOutline`
       );
+      assert.ok(estimateUnitReadMinutes(m) >= 10, `${trackCode} ${m.title} read time too low`);
       m.slides.forEach((slide, slideIdx) => {
         assert.ok(slide.title.trim().length >= 5, `${trackCode} ${m.title} slide ${slideIdx + 1} missing title`);
         assert.ok(slide.body.trim().length >= 40, `${trackCode} ${m.title} slide ${slideIdx + 1} body too short`);
@@ -102,8 +110,16 @@ test('catalog contains all 25 courses matching uploaded PDF specs and strict ZMW
           `${trackCode} ${m.title} slide ${slideIdx + 1} missing speakerNotes`
         );
         assert.ok(
+          estimateSlideWordCount(slide) >= 280,
+          `${trackCode} ${m.title} slide ${slideIdx + 1} word count ${estimateSlideWordCount(slide)} too short`
+        );
+        assert.ok(
           Array.isArray(slide.keyPoints) && slide.keyPoints.length >= 2,
           `${trackCode} ${m.title} slide ${slideIdx + 1} missing keyPoints`
+        );
+        assert.ok(
+          hasStructuredSlideBlock(slide),
+          `${trackCode} ${m.title} slide ${slideIdx + 1} must include workedExample, checklist, comparisonTable, or practicePrompt`
         );
       });
     });

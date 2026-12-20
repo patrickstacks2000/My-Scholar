@@ -18,6 +18,7 @@ import {
   ShieldCheck,
   Sparkles,
   Upload,
+  UserCheck,
   UserCircle,
   Users,
   X,
@@ -51,6 +52,7 @@ export type WorkspaceSection =
   | 'teaching'
   | 'upload'
   | 'payments'
+  | 'lecturer_profile'
   | 'profile'
   | 'admin';
 
@@ -83,6 +85,7 @@ const SECTION_TITLES: Record<WorkspaceSection, string> = {
   teaching: 'Teaching & Ledger',
   upload: 'Upload Study Material',
   payments: 'Payments & Checkout',
+  lecturer_profile: 'Lecturer Profile',
   profile: 'Academic Profile',
   admin: 'Admin Portal',
 };
@@ -104,6 +107,8 @@ export function AppShell({
   const subState = computeSubscriptionState(profile);
   const allowUpload = canUploadResources(profile);
   const showTeachingTab = isApprovedLecturer(profile);
+  const isLecturerRole = profile.role === 'lecturer';
+  const isUnverifiedLecturer = isLecturerRole && !showTeachingTab;
   const isAdmin = profile.role === 'admin';
   const openLegal = (docId: LegalDocId) => {
     if (onOpenLegal) {
@@ -117,6 +122,7 @@ export function AppShell({
     id: WorkspaceSection;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
+    badgeDot?: boolean;
   }> = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'social', label: 'Social Hub', icon: Users },
@@ -138,6 +144,16 @@ export function AppShell({
       ? [{ id: 'upload' as const, label: 'Upload Resource', icon: Upload }]
       : []),
     { id: 'payments', label: 'Payments & Checkout', icon: CreditCard },
+    ...(isLecturerRole
+      ? [
+          {
+            id: 'lecturer_profile' as const,
+            label: 'Lecturer Profile',
+            icon: UserCheck,
+            badgeDot: isUnverifiedLecturer,
+          },
+        ]
+      : []),
     { id: 'profile', label: 'Academic Profile', icon: UserCircle },
     ...(isAdmin
       ? [{ id: 'admin' as const, label: 'Admin Portal', icon: ShieldCheck }]
@@ -194,7 +210,14 @@ export function AppShell({
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{item.label}</span>
+                <span className="truncate">{item.label}</span>
+                {item.badgeDot && (
+                  <span
+                    className="ml-auto h-2 w-2 rounded-full bg-amber-500 shrink-0"
+                    title="Verification pending"
+                    aria-label="Verification pending"
+                  />
+                )}
               </button>
             );
           })}
@@ -274,7 +297,14 @@ export function AppShell({
                     }`}
                   >
                     <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                    <span>{item.label}</span>
+                    <span className="truncate">{item.label}</span>
+                    {item.badgeDot && (
+                      <span
+                        className="ml-auto h-2 w-2 rounded-full bg-amber-500 shrink-0"
+                        title="Verification pending"
+                        aria-label="Verification pending"
+                      />
+                    )}
                   </button>
                 );
               })}

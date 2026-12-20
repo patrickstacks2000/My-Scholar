@@ -186,9 +186,8 @@ export function OnboardingWizard({
       return;
     }
 
-    const requireDoc = profile.role === 'lecturer';
     const step2Err = validateOnboardingStep2(values, profile.role, {
-      requireCredentialDoc: requireDoc,
+      requireCredentialDoc: false,
     });
     if (step2Err) {
       setErrorMessage(step2Err);
@@ -252,6 +251,8 @@ export function OnboardingWizard({
   const handleSignOut = async () => {
     try {
       await signOutUser();
+    } catch {
+      // Clear local onboarding view even if remote sign-out fails
     } finally {
       onSignedOut();
     }
@@ -722,7 +723,7 @@ export function OnboardingWizard({
                                     'Choose degree certificate or teaching CV…'}
                               </p>
                               <p className="text-xs text-slate-500">
-                                Accepted formats: .pdf, .jpg, .png (max 10 MB)
+                                Optional now · Accepted formats: .pdf, .jpg, .png, .webp, .doc, .docx (max 50 MB)
                               </p>
                             </div>
                           </div>
@@ -732,13 +733,13 @@ export function OnboardingWizard({
                           <input
                             id="onboard-credential-doc"
                             type="file"
-                            accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
+                            accept=".pdf,.jpg,.jpeg,.png,.webp,.doc,.docx,application/pdf,image/jpeg,image/png,image/webp"
                             onChange={handleCredentialFileChange}
                             className="sr-only"
                           />
                         </label>
                         <p className="mt-1.5 text-xs text-slate-500">
-                          Lecturer accounts require Administrator review before appearing in Lecturer Hub or unlocking teaching tools.
+                          After setup, complete your dedicated Lecturer Profile (100%) to submit for Admin verification and unlock paid tuition listings.
                         </p>
                       </div>
                     </>

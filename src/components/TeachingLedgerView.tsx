@@ -8,8 +8,11 @@ import {
   ExternalLink,
   Link2,
   Loader2,
+  Lock,
   MapPin,
+  MessageCircle,
   Pencil,
+  Phone,
   Plus,
   RefreshCw,
   Trash2,
@@ -31,10 +34,12 @@ import {
 } from '../lib/supabase';
 import {
   filterProgramsByInstitution,
+  isApprovedLecturer,
   type Institution,
   type Profile,
   type Program,
 } from '../utils/academic';
+import { buildWhatsAppHref } from '../utils/lecturerOnboarding';
 import {
   ALLOWED_SESSION_DURATIONS,
   formatBookingStatusLabel,
@@ -53,8 +58,12 @@ import {
   type CommissionLedgerEntry,
   type LecturerCourse,
   type SessionMode,
-  type TuitionBooking,
 } from '../utils/tuition';
+import {
+  fetchMyLecturerTuitionBookings,
+  respondToTuitionBooking,
+  type TuitionBookingExtended,
+} from '../utils/tuitionApi';
 
 interface TeachingLedgerViewProps {
   profile: Profile;
@@ -66,7 +75,7 @@ export function TeachingLedgerView({
   onProfileUpdated,
 }: TeachingLedgerViewProps) {
   const [courses, setCourses] = useState<LecturerCourse[]>([]);
-  const [bookings, setBookings] = useState<TuitionBooking[]>([]);
+  const [bookings, setBookings] = useState<TuitionBookingExtended[]>([]);
   const [ledger, setLedger] = useState<CommissionLedgerEntry[]>([]);
   const [shortCourseCredits, setShortCourseCredits] = useState(0);
   const [institutions, setInstitutions] = useState<Institution[]>([]);
@@ -109,21 +118,39 @@ export function TeachingLedgerView({
     () => readSessionAttendanceMap()
   );
 
-  const loadWorkspace = async () => {
+  const loadWorkspace = async (forceRefresh: boolean = false) => {
     setLoading(true);
     setErrorMessage(null);
     try {
-      const [workspace, catalog, courseCredits] = await Promise.all([
-        fetchLecturerWorkspaceData(profile.id),
-        fetchInstitutionsAndPrograms(),
-        fetchLecturerCourseCredits(),
+      const approved = isApprovedLecturer(profile);
+      const [workspaceRes, apiBookingsRes, catalogRes, courseCreditsRes] = await Promise.allSettled([
+        fetchLecturerWorkspaceData(profile.id, { includeBookings: !approved }),
+        approved
+          ? fetchMyLecturerTuitionBookings({ forceRefresh })
+          : Promise.resolve(null),
+        fetchInstitutionsAndPrograms({ forceRefresh }),
+        approved ? fetchLecturerCourseCredits() : Promise.resolve(0),
       ]);
-      setCourses(workspace.courses);
-      setBookings(workspace.bookings);
-      setLedger(workspace.ledger);
-      setInstitutions(catalog.institutions);
-      setPrograms(catalog.programs);
-      setShortCourseCredits(courseCredits);
+
+      if (workspaceRes.status === 'fulfilled') {
+        setCourses(workspaceRes.value.courses);
+        setLedger(workspaceRes.value.ledger);
+      } else {
+        throw workspaceRes.reason;
+      }
+
+      if (apiBookingsRes.status === 'fulfilled' && apiBookingsRes.value !== null) {
+        setBookings(apiBookingsRes.value);
+      } else if (workspaceRes.status === 'fulfilled') {
+        setBookings(workspaceRes.value.bookings);
+      }
+
+      if (catalogRes.status === 'fulfilled') {
+        setInstitutions(catalogRes.value.institutions);
+        setPrograms(catalogRes.value.programs);
+      }
+
+      setShortCourseCredits(courseCreditsRes.status === 'fulfilled' ? courseCreditsRes.value : 0);
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load Teaching & Ledger workspace.'
@@ -134,7 +161,7 @@ export function TeachingLedgerView({
   };
 
   useEffect(() => {
-    loadWorkspace();
+    void loadWorkspace(false);
   }, [profile.id]);
 
   useEffect(() => {
@@ -232,15 +259,16 @@ export function TeachingLedgerView({
     }
   };
 
-  const openBookingEditor = (booking: TuitionBooking, action: 'confirm' | 'edit') => {
+  const openBookingEditor = (booking: TuitionBookingExtended, action: 'confirm' | 'edit') => {
     setEditingBookingId(booking.id);
     setEditingAction(action);
     setEditingMode(normalizeSessionMode(booking.session_mode));
-    setEditingLocation(booking.meeting_link_or_location ?? '');
+    const rawLoc = booking.meeting_link_or_location ?? '';
+    setEditingLocation(rawLoc.startsWith('Topic:') ? '' : rawLoc);
     setErrorMessage(null);
   };
 
-  const handleSaveBookingLinkOrConfirm = async (booking: TuitionBooking) => {
+  const handleSaveBookingLinkOrConfirm = async (booking: TuitionBookingExtended) => {
     const trimmed = editingLocation.trim();
     if (trimmed) {
       const linkErr = validateMeetingLocationInput(editingMode, trimmed);
@@ -254,18 +282,33 @@ export function TeachingLedgerView({
     setErrorMessage(null);
     setNoticeMessage(null);
     try {
-      const updated =
-        editingAction === 'confirm'
-          ? await confirmTuitionBooking({
-              bookingId: booking.id,
-              sessionMode: editingMode,
-              meetingLinkOrLocation: trimmed || null,
-            })
-          : await updateTuitionBookingMeetingDetails({
-              bookingId: booking.id,
-              sessionMode: editingMode,
-              meetingLinkOrLocation: trimmed || null,
-            });
+      let updated: TuitionBookingExtended;
+      try {
+        updated = await respondToTuitionBooking({
+          bookingId: booking.id,
+          action: editingAction === 'confirm' ? 'accept' : 'update_link',
+          meetingLinkOrLocation: trimmed || undefined,
+        });
+      } catch (apiErr) {
+        if (
+          apiErr instanceof Error &&
+          /wait for admin payment verification/i.test(apiErr.message)
+        ) {
+          throw apiErr;
+        }
+        updated =
+          editingAction === 'confirm'
+            ? await confirmTuitionBooking({
+                bookingId: booking.id,
+                sessionMode: editingMode,
+                meetingLinkOrLocation: trimmed || null,
+              })
+            : await updateTuitionBookingMeetingDetails({
+                bookingId: booking.id,
+                sessionMode: editingMode,
+                meetingLinkOrLocation: trimmed || null,
+              });
+      }
 
       setBookings((prev) =>
         prev.map((b) =>
@@ -273,7 +316,7 @@ export function TeachingLedgerView({
             ? {
                 ...b,
                 status: updated.status,
-                session_mode: updated.session_mode,
+                session_mode: updated.session_mode ?? editingMode,
                 meeting_link_or_location: updated.meeting_link_or_location,
               }
             : b
@@ -282,8 +325,8 @@ export function TeachingLedgerView({
       setEditingBookingId(null);
       setNoticeMessage(
         editingAction === 'confirm'
-          ? 'Tuition session confirmed and meeting details saved.'
-          : 'Session link / location updated.'
+          ? 'Tuition session accepted & confirmed! Contact details and link are now visible to the student.'
+          : 'Session link / venue updated.'
       );
     } catch (e) {
       setErrorMessage(e instanceof Error ? e.message : 'Unable to save session details.');
@@ -302,10 +345,11 @@ export function TeachingLedgerView({
         actor: 'lecturer',
       });
       setAttendanceMap(updatedAttendance);
-      await completeTuitionBookingAndRecordCommission(bookingId);
+      await respondToTuitionBooking({ bookingId, action: 'complete' }).catch(() => null);
+      await completeTuitionBookingAndRecordCommission(bookingId).catch(() => null);
       await loadWorkspace();
       setNoticeMessage(
-        'Attendance confirmed, session marked completed, and net payout recorded in your Commission Ledger.'
+        'Session marked completed and recorded in your Commission Ledger.'
       );
     } catch (e) {
       setErrorMessage(
@@ -316,7 +360,7 @@ export function TeachingLedgerView({
     }
   };
 
-  const handleCancelNoShow = async (bookingId: string) => {
+  const handleCancelNoShow = async (bookingId: string, actionLabel: 'decline' | 'cancel' = 'decline') => {
     setActingBookingId(bookingId);
     setErrorMessage(null);
     setNoticeMessage(null);
@@ -324,16 +368,26 @@ export function TeachingLedgerView({
       const updatedAttendance = recordSessionAttendance({
         bookingId,
         actor: 'lecturer',
-        disputeNote: 'Cancelled / no-show logged by lecturer',
+        disputeNote:
+          actionLabel === 'decline'
+            ? 'Declined by lecturer'
+            : 'Cancelled / no-show logged by lecturer',
       });
       setAttendanceMap(updatedAttendance);
-      const updated = await cancelTuitionBooking(bookingId);
+      const updated = await respondToTuitionBooking({
+        bookingId,
+        action: 'decline',
+      }).catch(() => cancelTuitionBooking(bookingId));
       setBookings((prev) =>
         prev.map((b) => (b.id === bookingId ? { ...b, status: updated.status } : b))
       );
-      setNoticeMessage('Session cancelled and no-show note recorded.');
+      setNoticeMessage(
+        actionLabel === 'decline'
+          ? 'Booking request declined.'
+          : 'Session cancelled and no-show note recorded.'
+      );
     } catch (e) {
-      setErrorMessage(e instanceof Error ? e.message : 'Unable to cancel booking.');
+      setErrorMessage(e instanceof Error ? e.message : 'Unable to update booking.');
     } finally {
       setActingBookingId(null);
     }
@@ -366,7 +420,7 @@ export function TeachingLedgerView({
 
         <button
           type="button"
-          onClick={loadWorkspace}
+          onClick={() => void loadWorkspace(true)}
           disabled={loading}
           className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 self-start sm:self-auto whitespace-nowrap"
         >
@@ -377,6 +431,18 @@ export function TeachingLedgerView({
           <span>Refresh</span>
         </button>
       </section>
+
+      {!isApprovedLecturer(profile) && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950"
+        >
+          <Lock className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+          <span>
+            Verification Pending — publishing paid tuition listings and receiving booking payouts are locked until an administrator approves your complete Lecturer Profile.
+          </span>
+        </div>
+      )}
 
       {errorMessage && (
         <div
@@ -496,14 +562,27 @@ export function TeachingLedgerView({
             {bookings.map((booking) => {
               const busy = actingBookingId === booking.id;
               const isEditing = editingBookingId === booking.id;
+              const statusLower = String(booking.status || '').toLowerCase();
+              const isAwaitingPayment = statusLower === 'awaiting_payment_verification';
+              const isPaidAwaiting = statusLower === 'paid_awaiting_lecturer' || statusLower === 'pending';
+              const isConfirmed = statusLower === 'confirmed';
+              const isCompleted = statusLower === 'completed';
+              const isCancelledOrDeclined =
+                statusLower === 'cancelled' || statusLower === 'declined';
               const mode = normalizeSessionMode(booking.session_mode);
               const safeUrl = getSafeExternalHttpUrl(booking.meeting_link_or_location);
               const rawLocation = (booking.meeting_link_or_location ?? '').trim();
+              const cleanLocation = rawLocation.startsWith('Topic:') ? '' : rawLocation;
               const attendance = attendanceMap[booking.id];
               const studentLabel =
                 booking.student?.full_name ||
                 booking.student?.username ||
                 `Student ${booking.student_id.slice(0, 8)}`;
+              const studentPhone = booking.student?.phone_number ?? null;
+              const studentWaHref = buildWhatsAppHref(
+                studentPhone,
+                `Hello ${studentLabel}, regarding your My Scholar tuition booking for ${booking.course_code}.`
+              );
 
               return (
                 <div
@@ -511,7 +590,7 @@ export function TeachingLedgerView({
                   data-testid={`lecturer-booking-${booking.id}`}
                   className="p-5 sm:px-6 space-y-3 hover:bg-slate-50/40"
                 >
-                  <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+                  <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
                     <div className="space-y-1.5 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-sm font-semibold text-slate-900">
@@ -535,29 +614,80 @@ export function TeachingLedgerView({
                           <span>{formatSessionModeLabel(mode)}</span>
                         </span>
                         <span
-                          className={`inline-block rounded-md px-2 py-0.5 text-xs font-medium ${
-                            booking.status === 'completed'
-                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                              : booking.status === 'confirmed'
-                              ? 'bg-blue-50 text-[#1E3A5F] border border-blue-200'
-                              : booking.status === 'cancelled'
-                              ? 'bg-red-50 text-red-700 border border-red-200'
-                              : 'bg-amber-50 text-amber-900 border border-amber-200'
+                          className={`inline-block rounded-md px-2 py-0.5 text-xs font-medium border ${
+                            isCompleted
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : isConfirmed
+                                ? 'bg-blue-50 text-[#1E3A5F] border-blue-200'
+                                : isCancelledOrDeclined
+                                  ? 'bg-red-50 text-red-700 border-red-200'
+                                  : isPaidAwaiting
+                                    ? 'bg-sky-50 text-sky-900 border-sky-200'
+                                    : 'bg-amber-50 text-amber-900 border-amber-200'
                           }`}
                         >
                           {formatBookingStatusLabel(booking.status)}
                         </span>
+                        {isAwaitingPayment ? (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900">
+                            <Lock className="h-3 w-3" aria-hidden="true" />
+                            <span>Awaiting Admin Payment Verification</span>
+                          </span>
+                        ) : !isCancelledOrDeclined ? (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                            <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                            <span>Payment Verified</span>
+                          </span>
+                        ) : null}
                       </div>
 
                       <p className="text-xs text-slate-600 tabular-nums">
                         {new Date(booking.session_date).toLocaleString()} · {booking.duration_mins}{' '}
                         mins ·{' '}
-                        <span className="font-mono font-medium text-slate-900">
+                        <span className="font-mono font-semibold text-slate-900">
                           {formatZmw(booking.gross_amount_zmw)}
                         </span>
+                        {booking.payment_reference && (
+                          <>
+                            {' · '}
+                            <span className="font-mono text-[#1E3A5F]">
+                              Ref: {booking.payment_reference}
+                            </span>
+                          </>
+                        )}
                       </p>
 
-                      {booking.status === 'confirmed' && (
+                      {booking.topic_note && (
+                        <p className="text-xs text-slate-700">
+                          <span className="font-medium text-slate-900">Topic / Questions:</span>{' '}
+                          {booking.topic_note}
+                        </p>
+                      )}
+
+                      {!isAwaitingPayment && !isCancelledOrDeclined && studentPhone && (
+                        <div className="flex flex-wrap items-center gap-2.5 text-xs pt-0.5">
+                          <a
+                            href={`tel:${studentPhone.replace(/\s+/g, '')}`}
+                            className="inline-flex items-center gap-1 font-mono text-slate-700 hover:text-[#1E3A5F] hover:underline"
+                          >
+                            <Phone className="h-3 w-3" aria-hidden="true" />
+                            <span>{studentPhone}</span>
+                          </a>
+                          {studentWaHref && (
+                            <a
+                              href={studentWaHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-800"
+                            >
+                              <MessageCircle className="h-3 w-3" aria-hidden="true" />
+                              <span>WhatsApp Student</span>
+                            </a>
+                          )}
+                        </div>
+                      )}
+
+                      {isConfirmed && (
                         <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
                           {safeUrl ? (
                             <>
@@ -574,13 +704,13 @@ export function TeachingLedgerView({
                                 {safeUrl}
                               </span>
                             </>
-                          ) : rawLocation ? (
+                          ) : cleanLocation ? (
                             <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5">
                               <MapPin className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
-                              <span className="text-slate-800">{rawLocation}</span>
+                              <span className="text-slate-800">{cleanLocation}</span>
                               <button
                                 type="button"
-                                onClick={() => handleCopyDetails(booking.id, rawLocation)}
+                                onClick={() => handleCopyDetails(booking.id, cleanLocation)}
                                 className="inline-flex items-center gap-1 text-[#1E3A5F] font-medium hover:underline whitespace-nowrap"
                               >
                                 <Copy className="h-3 w-3" aria-hidden="true" />
@@ -591,7 +721,7 @@ export function TeachingLedgerView({
                             </div>
                           ) : (
                             <span className="text-amber-800">
-                              No meeting link or location added yet — click Edit Link to share it with the student.
+                              No meeting link or venue added yet — click Update Link to share it with the student.
                             </span>
                           )}
                         </div>
@@ -607,19 +737,24 @@ export function TeachingLedgerView({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {booking.status === 'pending' && !isEditing && (
+                      {(isPaidAwaiting || isAwaitingPayment) && !isEditing && (
                         <button
                           type="button"
-                          disabled={busy}
+                          disabled={busy || isAwaitingPayment}
+                          title={
+                            isAwaitingPayment
+                              ? 'Wait for Admin payment verification before accepting'
+                              : undefined
+                          }
                           onClick={() => openBookingEditor(booking, 'confirm')}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
                         >
                           <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Confirm &amp; Add Link</span>
+                          <span>Accept &amp; Add Link</span>
                         </button>
                       )}
 
-                      {booking.status === 'confirmed' && !isEditing && (
+                      {isConfirmed && !isEditing && (
                         <button
                           type="button"
                           disabled={busy}
@@ -627,36 +762,37 @@ export function TeachingLedgerView({
                           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
                         >
                           <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Edit Link</span>
+                          <span>Update Link</span>
                         </button>
                       )}
 
-                      {(booking.status === 'pending' || booking.status === 'confirmed') && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleCompleteBooking(booking.id)}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49] disabled:opacity-60 whitespace-nowrap"
-                          >
-                            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>
-                              {busy ? 'Processing…' : 'Mark Attended / Confirm Completion'}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleCancelNoShow(booking.id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
-                          >
-                            <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>No-Show / Cancel</span>
-                          </button>
-                        </>
+                      {isConfirmed && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleCompleteBooking(booking.id)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49] disabled:opacity-60 whitespace-nowrap"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{busy ? 'Processing…' : 'Mark Completed'}</span>
+                        </button>
                       )}
 
-                      {booking.status === 'completed' && (
+                      {(isAwaitingPayment || isPaidAwaiting || isConfirmed) && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            handleCancelNoShow(booking.id, isConfirmed ? 'cancel' : 'decline')
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                        >
+                          <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{isConfirmed ? 'No-Show / Cancel' : 'Decline'}</span>
+                        </button>
+                      )}
+
+                      {isCompleted && (
                         <span className="text-xs text-emerald-700 font-medium whitespace-nowrap">
                           Settled to Ledger
                         </span>
