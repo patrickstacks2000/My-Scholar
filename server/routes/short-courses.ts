@@ -62,7 +62,7 @@ async function lecturerIdentity(req: Request): Promise<UserIdentity | null> {
 
 function isValidPrice(value: unknown): value is number {
   const price = Number(value);
-  return Number.isFinite(price) && price > 30 && price < 150;
+  return Number.isFinite(price) && price >= 0;
 }
 
 function normalizeSlug(value: string): string {
@@ -379,7 +379,7 @@ router.post('/api/lecturer/courses', async (req, res) => {
   const institutionCode = typeof body.institution_code === 'string' ? body.institution_code.trim().toUpperCase() : '';
   const previewLimit = Number(body.preview_slide_limit);
   if (title.length < 4 || !slug || !isValidInstitutionCode(institutionCode) || !isValidPrice(body.price_zmw)) {
-    return fail(res, 400, 'Enter a course title, valid slug and institution code, and a price strictly between ZMW 30 and ZMW 150.');
+    return fail(res, 400, 'Enter a course title, valid slug and institution code, and a valid course price in ZMW.');
   }
   if (!Number.isInteger(previewLimit) || previewLimit < 0 || previewLimit > 50) {
     return fail(res, 400, 'Preview slide limit must be a whole number between 0 and 50.');
@@ -424,7 +424,7 @@ router.patch('/api/lecturer/courses/:courseId', async (req, res) => {
     patch.institution_code = code;
   }
   if (body.price_zmw !== undefined) {
-    if (!isValidPrice(body.price_zmw)) return fail(res, 400, 'Course price must be strictly between ZMW 30 and ZMW 150.');
+    if (!isValidPrice(body.price_zmw)) return fail(res, 400, 'Course price must be a valid positive amount in ZMW.');
     patch.price_zmw = Number(body.price_zmw);
   }
   if (body.preview_slide_limit !== undefined) {

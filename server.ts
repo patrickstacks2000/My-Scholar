@@ -1700,8 +1700,7 @@ async function startServer() {
         const paymentAmount = Number(pendingPayment.amount_zmw);
         if (
           !Number.isFinite(paymentAmount) ||
-          paymentAmount <= 30 ||
-          paymentAmount >= 150 ||
+          paymentAmount < 0 ||
           Math.abs(paymentAmount - Number(course.price_zmw)) >= 0.01
         ) {
           res.status(400).json({ error: 'Payment amount must exactly match the short-course price.' });
@@ -1894,8 +1893,7 @@ async function startServer() {
 
             if (
               course &&
-              amountZmw > 30 &&
-              amountZmw < 150 &&
+              amountZmw >= 0 &&
               Math.abs(amountZmw - (Number(course.price_zmw) || 0)) < 0.01
             ) {
               const { error: activationError } = await supabaseAdmin.rpc(
