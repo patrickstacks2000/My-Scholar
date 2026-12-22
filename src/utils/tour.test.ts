@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  getTourDismissed,
   getTourStepsForRole,
   getTourStorageKey,
-  setTourDismissed,
+  hasDismissedTourLocally,
+  isForcedTourPreview,
+  setTourDismissedLocally,
+  shouldAutoOpenTour,
   TOUR_STEPS,
+  TOUR_VERSION,
 } from '../components/FirstTimeTourModal';
 
 function createMemoryStorage() {
@@ -23,23 +26,54 @@ function createMemoryStorage() {
   };
 }
 
-test('FirstTimeTourModal localStorage dismissal persists per userId and honors Never show again toggle', () => {
+test('FirstTimeTourModal uses single-source-of-truth key and persists dismissal per userId', () => {
   const originalWindow = (globalThis as Record<string, unknown>).window;
+  const storage = createMemoryStorage();
   (globalThis as Record<string, unknown>).window = {
-    localStorage: createMemoryStorage(),
+    localStorage: storage,
+    location: { search: '' },
   };
 
   try {
-    assert.equal(getTourStorageKey('user-abc'), 'my_scholar_tour_dismissed_v1:user-abc');
-    assert.equal(getTourStorageKey(), 'my_scholar_tour_dismissed_v1:guest');
+    assert.equal(TOUR_VERSION, 'v1');
+    assert.equal(getTourStorageKey('user-abc'), 'myscholar:startup_tour:v1:user-abc');
+    assert.equal(getTourStorageKey(null), 'myscholar:startup_tour:v1:anon');
+    assert.equal(getTourStorageKey(), 'myscholar:startup_tour:v1:anon');
 
-    assert.equal(getTourDismissed('user-abc'), false);
-    setTourDismissed(true, 'user-abc');
-    assert.equal(getTourDismissed('user-abc'), true);
-    assert.equal(getTourDismissed('user-xyz'), false);
+    assert.equal(hasDismissedTourLocally('user-abc'), false);
+    setTourDismissedLocally('user-abc');
+    assert.equal(storage.getItem('myscholar:startup_tour:v1:user-abc'), '1');
+    assert.equal(hasDismissedTourLocally('user-abc'), true);
+    assert.equal(hasDismissedTourLocally('user-xyz'), false);
 
-    setTourDismissed(false, 'user-abc');
-    assert.equal(getTourDismissed('user-abc'), false);
+    assert.equal(shouldAutoOpenTour({ userId: 'user-xyz', search: '' }), true);
+    assert.equal(shouldAutoOpenTour({ userId: 'user-abc', search: '' }), false);
+    assert.equal(
+      shouldAutoOpenTour({
+        userId: 'user-xyz',
+        startupTourDismissedAt: '2026-12-22T00:00:00.000Z',
+        search: '',
+      }),
+      false
+    );
+    assert.equal(
+      shouldAutoOpenTour({
+        userId: 'user-xyz',
+        legacyTourDismissed: true,
+        search: '',
+      }),
+      false
+    );
+    assert.equal(
+      shouldAutoOpenTour({
+        userId: 'user-xyz',
+        dismissedInSession: true,
+        search: '',
+      }),
+      false
+    );
+    assert.equal(isForcedTourPreview('?tour=1'), true);
+    assert.equal(shouldAutoOpenTour({ userId: 'user-xyz', search: '?tour=1' }), false);
   } finally {
     if (originalWindow === undefined) {
       delete (globalThis as Record<string, unknown>).window;

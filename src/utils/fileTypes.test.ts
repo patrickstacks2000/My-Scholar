@@ -1,0 +1,121 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  derivePeerRelationshipStatus,
+  formatStorageUploadError,
+  isNonAdminDirectoryProfile,
+  resolveBucketForHubType,
+  resolveUploadContentType,
+} from './fileTypes.ts';
+
+test('resolveUploadContentType maps .docx and .mp4 when browser omits MIME type', () => {
+  assert.equal(
+    resolveUploadContentType({ name: 'notes.docx', type: '' }),
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  );
+  assert.equal(
+    resolveUploadContentType({ name: 'lecture.MP4', type: 'application/octet-stream' }),
+    'video/mp4'
+  );
+  assert.equal(
+    resolveUploadContentType({ name: 'slides.pptx', type: null }),
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+  );
+  assert.equal(
+    resolveUploadContentType({ name: 'clip.webm', type: '' }),
+    'video/webm'
+  );
+  assert.equal(
+    resolveUploadContentType({ name: 'paper.pdf', type: 'application/pdf' }),
+    'application/pdf'
+  );
+  assert.equal(
+    resolveUploadContentType({ name: 'archive.bin', type: '' }),
+    'application/octet-stream'
+  );
+});
+
+test('formatStorageUploadError includes bucket name and error detail', () => {
+  assert.equal(
+    formatStorageUploadError('scholar-files', 'mime type not supported'),
+    'Storage upload to "scholar-files" failed: mime type not supported'
+  );
+  assert.equal(
+    formatStorageUploadError('social-hub-files', ''),
+    'Storage upload to "social-hub-files" failed: Unknown storage error'
+  );
+});
+
+test('isNonAdminDirectoryProfile excludes current user and admins, keeps students and lecturers', () => {
+  assert.equal(isNonAdminDirectoryProfile({ id: 'me', role: 'student' }, 'me'), false);
+  assert.equal(isNonAdminDirectoryProfile({ id: 'a1', role: 'admin' }, 'me'), false);
+  assert.equal(isNonAdminDirectoryProfile({ id: 'a2', role: 'student', is_admin: true }, 'me'), false);
+  assert.equal(isNonAdminDirectoryProfile({ id: 's1', role: 'student', is_admin: false }, 'me'), true);
+  assert.equal(isNonAdminDirectoryProfile({ id: 'l1', role: 'lecturer' }, 'me'), true);
+});
+
+test('resolveBucketForHubType routes file uploads to scholar-files and video uploads to social-hub-files', () => {
+  assert.equal(resolveBucketForHubType('file'), 'scholar-files');
+  assert.equal(resolveBucketForHubType('video'), 'social-hub-files');
+});
+
+test('formatStorageUploadError includes bucket, path, contentType, and message when details are provided', () => {
+  assert.equal(
+    formatStorageUploadError('social-hub-files', 'bad mime', {
+      path: 'videos/a.mp4',
+      contentType: 'video/mp4',
+    }),
+    'Storage upload failed { bucket: "social-hub-files", path: "videos/a.mp4", contentType: "video/mp4", message: "bad mime" }'
+  );
+});
+
+test('derivePeerRelationshipStatus returns none, pending_sent, pending_received, and accepted accurately', () => {
+  const me = 'u-me';
+  const target = 'u-peer';
+
+  assert.equal(derivePeerRelationshipStatus([], me, target), 'none');
+  assert.equal(
+    derivePeerRelationshipStatus(
+      [{ requester_id: me, recipient_id: target, status: 'declined' }],
+      me,
+      target
+    ),
+    'none'
+  );
+  assert.equal(
+    derivePeerRelationshipStatus(
+      [{ requester_id: me, recipient_id: target, status: 'pending' }],
+      me,
+      target
+    ),
+    'pending_sent'
+  );
+  assert.equal(
+    derivePeerRelationshipStatus(
+      [{ requester_id: target, recipient_id: me, status: 'pending' }],
+      me,
+      target
+    ),
+    'pending_received'
+  );
+  assert.equal(
+    derivePeerRelationshipStatus(
+      [{ requester_id: target, recipient_id: me, status: 'accepted' }],
+      me,
+      target
+    ),
+    'accepted'
+  );
+  assert.equal(
+    derivePeerRelationshipStatus(
+      [
+        { requester_id: me, recipient_id: target, status: 'pending' },
+        { requester_id: target, recipient_id: me, status: 'accepted' },
+      ],
+      me,
+      target
+    ),
+    'accepted'
+  );
+  assert.equal(derivePeerRelationshipStatus([], me, me), 'none');
+});

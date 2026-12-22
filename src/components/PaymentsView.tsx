@@ -8,8 +8,9 @@ import {
   RefreshCw,
   XCircle,
 } from 'lucide-react';
-import { fetchMyPaymentRequests, fetchProfile } from '../lib/supabase';
+import { fetchActiveUserEntitlements, fetchMyPaymentRequests, fetchProfile } from '../lib/supabase';
 import type { Profile } from '../utils/academic';
+import type { UserEntitlement } from '../utils/entitlements';
 import {
   computeSubscriptionState,
   type GeneralPaymentRequest,
@@ -18,16 +19,25 @@ import { GeneralPaymentRequestForm } from './GeneralPaymentRequestForm';
 
 interface PaymentsViewProps {
   profile: Profile;
+  entitlements?: ReadonlyArray<UserEntitlement> | null;
+  onEntitlementsRefreshed?: (next: UserEntitlement[] | null) => void;
   onProfileRefreshed?: (updated: Profile) => void;
 }
 
-export function PaymentsView({ profile, onProfileRefreshed }: PaymentsViewProps) {
+export function PaymentsView({
+  profile,
+  entitlements,
+  onEntitlementsRefreshed,
+  onProfileRefreshed,
+}: PaymentsViewProps) {
   const [requests, setRequests] = useState<GeneralPaymentRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshingStatus, setRefreshingStatus] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const subState = computeSubscriptionState(profile);
+  const [pendingNotice, setPendingNotice] = useState<string | null>(null);
+
+  const subState = computeSubscriptionState(profile, Date.now(), entitlements);
 
   const loadRequests = async () => {
     setLoading(true);
@@ -48,13 +58,31 @@ export function PaymentsView({ profile, onProfileRefreshed }: PaymentsViewProps)
     void loadRequests();
   }, [profile.id]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePaymentUpdated = () => {
+      void loadRequests();
+    };
+    window.addEventListener('myscholar:payment-updated', handlePaymentUpdated);
+    window.addEventListener('myscholar:entitlement-unlocked', handlePaymentUpdated);
+    return () => {
+      window.removeEventListener('myscholar:payment-updated', handlePaymentUpdated);
+      window.removeEventListener('myscholar:entitlement-unlocked', handlePaymentUpdated);
+    };
+  }, [profile.id]);
+
   const handleRefreshAccess = async () => {
     setRefreshingStatus(true);
     try {
-      const [, updated] = await Promise.all([loadRequests(), fetchProfile(profile.id)]);
+      const [, updated, nextEntitlements] = await Promise.all([
+        loadRequests(),
+        fetchProfile(profile.id),
+        fetchActiveUserEntitlements(profile.id),
+      ]);
       if (updated) {
         onProfileRefreshed?.(updated);
       }
+      onEntitlementsRefreshed?.(nextEntitlements);
     } catch {
       // ignore transient errors during refresh
     } finally {
@@ -97,6 +125,17 @@ export function PaymentsView({ profile, onProfileRefreshed }: PaymentsViewProps)
         </div>
       </section>
 
+      {pendingNotice && (
+        <div
+          role="status"
+          data-testid="renewal-pending-banner"
+          className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs sm:text-sm text-amber-950"
+        >
+          <Clock className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+          <span>{pendingNotice}</span>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-6 items-start">
         {/* New Payment Request Form */}
         <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
@@ -113,10 +152,14 @@ export function PaymentsView({ profile, onProfileRefreshed }: PaymentsViewProps)
             defaultAmountZmw={30}
             defaultCategory="subscription"
             defaultPurpose="MyScholar Monthly Subscription"
+            planHint="subscription"
             defaultPhone={profile.phone_number}
             idPrefix="checkout-tab"
             onSubmitted={(created) => {
               setRequests((prev) => [created, ...prev.filter((r) => r.id !== created.id)]);
+              setPendingNotice(
+                `Pending Manual Verification — Ref ${created.reference_code ?? created.payment_reference ?? 'submitted'}. Access unlocks automatically once approved.`
+              );
             }}
           />
         </section>
@@ -157,11 +200,23 @@ export function PaymentsView({ profile, onProfileRefreshed }: PaymentsViewProps)
                 const verStatus = String(
                   reqItem.verification_status || reqItem.status || 'pending_verification'
                 ).toLowerCase();
+                const payStatus = String(reqItem.status || '').toLowerCase();
+                const isRevoked =
+                  payStatus === 'refunded' ||
+                  payStatus === 'cancelled' ||
+                  payStatus === 'chargeback' ||
+                  verStatus === 'refunded' ||
+                  verStatus === 'cancelled' ||
+                  verStatus === 'chargeback';
+                const isRejected = !isRevoked && (verStatus === 'rejected' || payStatus === 'rejected');
                 const isVerified =
-                  verStatus === 'verified' ||
-                  verStatus === 'approved' ||
-                  verStatus === 'completed';
-                const isRejected = verStatus === 'rejected';
+                  !isRevoked &&
+                  !isRejected &&
+                  (verStatus === 'verified' ||
+                    verStatus === 'approved' ||
+                    verStatus === 'completed' ||
+                    payStatus === 'approved' ||
+                    payStatus === 'completed');
                 const refDisplay = reqItem.reference_code ?? reqItem.payment_reference;
 
                 return (
@@ -174,24 +229,26 @@ export function PaymentsView({ profile, onProfileRefreshed }: PaymentsViewProps)
                         className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
                           isVerified
                             ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                            : isRejected
+                            : isRejected || isRevoked
                               ? 'border-red-200 bg-red-50 text-red-700'
                               : 'border-amber-300 bg-amber-50 text-amber-900'
                         }`}
                       >
                         {isVerified ? (
                           <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-                        ) : isRejected ? (
+                        ) : isRejected || isRevoked ? (
                           <XCircle className="h-3 w-3" aria-hidden="true" />
                         ) : (
                           <Clock className="h-3 w-3" aria-hidden="true" />
                         )}
-                        <span>
-                          {isVerified
-                            ? 'Verified'
-                            : isRejected
-                              ? 'Rejected'
-                              : 'Pending Admin Verification'}
+                        <span className="capitalize">
+                          {isRevoked
+                            ? payStatus || verStatus
+                            : isVerified
+                              ? 'Verified'
+                              : isRejected
+                                ? 'Rejected'
+                                : 'Pending Admin Verification'}
                         </span>
                       </span>
                     </div>

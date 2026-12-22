@@ -25,9 +25,23 @@ import {
   type SubscriptionPlanId,
 } from '../utils/subscription';
 import {
+  deriveUserAccessState,
+  getActiveEntitlements,
+  normalizeUserAccessState,
+  type UserAccessState,
+  type UserEntitlement,
+} from '../utils/entitlements';
+import {
   buildAccountDeletionMailtoUrl,
   setStoredMarketingOptIn,
 } from '../utils/legalDocs';
+import {
+  derivePeerRelationshipStatus,
+  formatStorageUploadError,
+  isNonAdminDirectoryProfile,
+  resolveUploadContentType,
+  type PeerRelationshipStatus,
+} from '../utils/fileTypes';
 import type {
   CommissionLedgerEntry,
   LecturerCourse,
@@ -922,15 +936,27 @@ export async function uploadLecturerCredentialDoc(params: {
   file: File;
 }): Promise<{ docUrl: string; docName: string }> {
   const storagePath = buildLecturerCredentialPath(params.userId, params.file.name);
+  const contentType = resolveUploadContentType(params.file);
   const { error: uploadError } = await supabase.storage
     .from('lecturer-credentials')
     .upload(storagePath, params.file, {
-      contentType: params.file.type || 'application/octet-stream',
+      contentType,
       upsert: true,
     });
 
   if (uploadError) {
-    throw new Error(`Qualification document upload failed: ${uploadError.message}`);
+    console.error('[storage.upload] failed', {
+      bucket: 'lecturer-credentials',
+      path: storagePath,
+      contentType,
+      error: uploadError.message,
+    });
+    throw new Error(
+      formatStorageUploadError('lecturer-credentials', uploadError.message, {
+        path: storagePath,
+        contentType,
+      })
+    );
   }
 
   const { data } = supabase.storage
@@ -1092,29 +1118,47 @@ export async function updateCourseProfileFields(params: {
   return data as Profile;
 }
 
+const syncedTourKeysThisSession = new Set<string>();
+
 export async function persistTourDismissed(
   userId: string,
-  dismissed: boolean
+  dismissedAt: string = new Date().toISOString()
 ): Promise<void> {
   if (!userId || userId === ADMIN_SESSION_PROFILE_ID) return;
+  const sessionKey = `${userId}:dismissed`;
+  if (syncedTourKeysThisSession.has(sessionKey)) return;
+  syncedTourKeysThisSession.add(sessionKey);
   try {
     const {
       data: { session },
     } = await supabase.auth.getSession();
     const token = session?.access_token;
-    if (!token) return;
-    await fetch('/api/profile/tour', {
+    if (!token) {
+      syncedTourKeysThisSession.delete(sessionKey);
+      return;
+    }
+    const resp = await fetch('/api/profile/tour', {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ tour_dismissed: dismissed }),
+      body: JSON.stringify({
+        startup_tour_dismissed_at: dismissedAt,
+        tour_dismissed: true,
+      }),
     });
+    if (!resp.ok) {
+      syncedTourKeysThisSession.delete(sessionKey);
+    }
   } catch {
     // Best-effort profile sync; localStorage persists client state
+    syncedTourKeysThisSession.delete(sessionKey);
   }
 }
+
+const RESOURCE_SELECT_MINIMAL =
+  'id, title, hub_type, category, course_code, academic_year, media_url, external_url, attachments_json, approval_status, program_id, institution_id, created_at';
 
 const RESOURCE_SELECT_LEGACY =
   'id, title, hub_type, category, course_code, academic_year, media_url, video_url, playlist_items_json, thumbnail_url, duration_seconds, extracted_text, attachments_json, external_url, institution_tag, uploaded_by, contributor_id, origin_scope, approval_status, is_demo, program_id, institution_id, created_at';
@@ -1133,6 +1177,7 @@ function isMissingResourceTrackingColumnError(err: { code?: string; message?: st
   if (err.code === '42703' || err.code === 'PGRST204') return true;
   const msg = (err.message ?? '').toLowerCase();
   return (
+    msg.includes('column') ||
     msg.includes('submitted_by_user_id') ||
     msg.includes('submitted_by_role') ||
     msg.includes('reward_granted') ||
@@ -1142,40 +1187,86 @@ function isMissingResourceTrackingColumnError(err: { code?: string; message?: st
     msg.includes('is_paid') ||
     msg.includes('price_zmw') ||
     msg.includes('institution_tag') ||
+    msg.includes('is_demo') ||
     msg.includes('schema cache')
   );
 }
 
-export async function fetchHubResources(hubType: HubType): Promise<Resource[]> {
-  let { data, error } = await supabase
-    .from('resources')
-    .select(RESOURCE_SELECT_FULL)
-    .eq('hub_type', hubType)
-    .or('is_demo.is.null,is_demo.eq.false')
-    .order('created_at', { ascending: false });
+// Memoized schema tiers so PostgREST never repeats 400s for absent optional columns
+let resourceFullSchemaTier: 0 | 1 | 2 = 0;
+let resourceDashboardSchemaTier: 0 | 1 | 2 = 0;
 
-  if (error && isMissingResourceTrackingColumnError(error)) {
-    const fallback = await supabase
-      .from('resources')
-      .select(RESOURCE_SELECT_LEGACY)
-      .eq('hub_type', hubType)
-      .or('is_demo.is.null,is_demo.eq.false')
-      .order('created_at', { ascending: false });
-    data = fallback.data as typeof data;
-    error = fallback.error;
+async function runResourceSelectQuery(params: {
+  hubType?: HubType;
+  dashboard?: boolean;
+  limit?: number;
+}): Promise<Resource[]> {
+  const isDash = Boolean(params.dashboard);
+  const currentTier = isDash ? resourceDashboardSchemaTier : resourceFullSchemaTier;
+
+  const tiers: Array<{ tier: 0 | 1 | 2; select: string; filterIsDemo: boolean }> = isDash
+    ? [
+        { tier: 0, select: RESOURCE_SELECT_DASHBOARD_FULL, filterIsDemo: true },
+        { tier: 1, select: RESOURCE_SELECT_DASHBOARD_LEGACY, filterIsDemo: true },
+        { tier: 2, select: RESOURCE_SELECT_MINIMAL, filterIsDemo: false },
+      ]
+    : [
+        { tier: 0, select: RESOURCE_SELECT_FULL, filterIsDemo: true },
+        { tier: 1, select: RESOURCE_SELECT_LEGACY, filterIsDemo: true },
+        { tier: 2, select: RESOURCE_SELECT_MINIMAL, filterIsDemo: false },
+      ];
+
+  let lastData: unknown[] | null = null;
+  let lastError: { code?: string; message?: string } | null = null;
+
+  for (const candidate of tiers) {
+    if (candidate.tier < currentTier) continue;
+    let query = supabase.from('resources').select(candidate.select);
+    if (params.hubType) {
+      query = query.eq('hub_type', params.hubType);
+    }
+    if (candidate.filterIsDemo) {
+      query = query.or('is_demo.is.null,is_demo.eq.false');
+    }
+    query = query.order('created_at', { ascending: false });
+    if (typeof params.limit === 'number') {
+      query = query.limit(params.limit);
+    }
+
+    const res = await query;
+    if (!res.error) {
+      if (isDash) resourceDashboardSchemaTier = candidate.tier;
+      else resourceFullSchemaTier = candidate.tier;
+      lastData = (res.data ?? []) as unknown[];
+      lastError = null;
+      break;
+    }
+
+    lastError = res.error;
+    if (!isMissingResourceTrackingColumnError(res.error)) {
+      break;
+    }
   }
 
-  if (error) {
-    logSupabaseError('resources', `select_${hubType}`, error);
-    throw new Error(error.message);
+  if (lastError) {
+    logSupabaseError(
+      'resources',
+      params.hubType ? `select_${params.hubType}` : isDash ? 'select_dashboard' : 'select_all',
+      lastError
+    );
+    throw new Error(lastError.message || 'Unable to load study resources.');
   }
 
-  return ((data ?? []) as Resource[]).filter(
+  return ((lastData ?? []) as unknown as Resource[]).filter(
     (r) =>
       r.is_demo !== true &&
       r.approval_status !== 'pending' &&
       r.approval_status !== 'rejected'
   );
+}
+
+export async function fetchHubResources(hubType: HubType): Promise<Resource[]> {
+  return runResourceSelectQuery({ hubType });
 }
 
 export async function fetchDashboardResources(options?: {
@@ -1184,37 +1275,7 @@ export async function fetchDashboardResources(options?: {
   return cachedAsync(
     'resources:dashboard',
     2 * 60_000,
-    async () => {
-      let { data, error } = await supabase
-        .from('resources')
-        .select(RESOURCE_SELECT_DASHBOARD_FULL)
-        .or('is_demo.is.null,is_demo.eq.false')
-        .order('created_at', { ascending: false })
-        .limit(250);
-
-      if (error && isMissingResourceTrackingColumnError(error)) {
-        const fallback = await supabase
-          .from('resources')
-          .select(RESOURCE_SELECT_DASHBOARD_LEGACY)
-          .or('is_demo.is.null,is_demo.eq.false')
-          .order('created_at', { ascending: false })
-          .limit(250);
-        data = fallback.data as typeof data;
-        error = fallback.error;
-      }
-
-      if (error) {
-        logSupabaseError('resources', 'select_dashboard', error);
-        throw new Error(error.message);
-      }
-
-      return ((data ?? []) as Resource[]).filter(
-        (r) =>
-          r.is_demo !== true &&
-          r.approval_status !== 'pending' &&
-          r.approval_status !== 'rejected'
-      );
-    },
+    async () => runResourceSelectQuery({ dashboard: true, limit: 250 }),
     options
   );
 }
@@ -1225,35 +1286,7 @@ export async function fetchAllAccessibleResources(options?: {
   return cachedAsync(
     'resources:all_accessible',
     2 * 60_000,
-    async () => {
-      let { data, error } = await supabase
-        .from('resources')
-        .select(RESOURCE_SELECT_FULL)
-        .or('is_demo.is.null,is_demo.eq.false')
-        .order('created_at', { ascending: false });
-
-      if (error && isMissingResourceTrackingColumnError(error)) {
-        const fallback = await supabase
-          .from('resources')
-          .select(RESOURCE_SELECT_LEGACY)
-          .or('is_demo.is.null,is_demo.eq.false')
-          .order('created_at', { ascending: false });
-        data = fallback.data as typeof data;
-        error = fallback.error;
-      }
-
-      if (error) {
-        logSupabaseError('resources', 'select_all_accessible', error);
-        throw new Error(error.message);
-      }
-
-      return ((data ?? []) as Resource[]).filter(
-        (r) =>
-          r.is_demo !== true &&
-          r.approval_status !== 'pending' &&
-          r.approval_status !== 'rejected'
-      );
-    },
+    async () => runResourceSelectQuery({}),
     options
   );
 }
@@ -1392,27 +1425,87 @@ export async function uploadFileToScholarFiles(params: {
   institutionShortCode: string | null | undefined;
   courseCode: string;
 }): Promise<ResourceAttachment> {
+  const bucket = 'scholar-files';
   const storagePath = buildScholarStoragePath(
     params.institutionShortCode,
     params.courseCode,
     params.file.name
   );
 
-  const contentType = params.file.type || 'application/octet-stream';
+  const contentType = resolveUploadContentType(params.file);
   const { error: uploadError } = await supabase.storage
-    .from('scholar-files')
+    .from(bucket)
     .upload(storagePath, params.file, {
       contentType,
       upsert: false,
     });
 
   if (uploadError) {
-    throw new Error(`Storage upload failed: ${uploadError.message}`);
+    console.error('[storage.upload] failed', {
+      bucket,
+      path: storagePath,
+      contentType,
+      error: uploadError.message,
+    });
+    throw new Error(
+      formatStorageUploadError(bucket, uploadError.message, {
+        path: storagePath,
+        contentType,
+      })
+    );
   }
 
-  const { data } = supabase.storage.from('scholar-files').getPublicUrl(storagePath);
+  const { data } = supabase.storage.from(bucket).getPublicUrl(storagePath);
   if (!data?.publicUrl) {
-    throw new Error('Uploaded file, but could not generate public URL.');
+    throw new Error(`Uploaded file to "${bucket}", but could not generate public URL.`);
+  }
+
+  return {
+    name: params.file.name,
+    url: data.publicUrl,
+    type: contentType,
+    size_bytes: params.file.size,
+  };
+}
+
+export async function uploadVideoToSocialHubFiles(params: {
+  file: File;
+  institutionShortCode: string | null | undefined;
+  courseCode: string;
+}): Promise<ResourceAttachment> {
+  const bucket = 'social-hub-files';
+  const storagePath = `videos/${buildScholarStoragePath(
+    params.institutionShortCode,
+    params.courseCode,
+    params.file.name
+  )}`;
+
+  const contentType = resolveUploadContentType(params.file);
+  const { error: uploadError } = await supabase.storage
+    .from(bucket)
+    .upload(storagePath, params.file, {
+      contentType,
+      upsert: false,
+    });
+
+  if (uploadError) {
+    console.error('[storage.upload] failed', {
+      bucket,
+      path: storagePath,
+      contentType,
+      error: uploadError.message,
+    });
+    throw new Error(
+      formatStorageUploadError(bucket, uploadError.message, {
+        path: storagePath,
+        contentType,
+      })
+    );
+  }
+
+  const { data } = supabase.storage.from(bucket).getPublicUrl(storagePath);
+  if (!data?.publicUrl) {
+    throw new Error(`Uploaded video to "${bucket}", but could not generate public URL.`);
   }
 
   return {
@@ -2135,11 +2228,16 @@ export async function submitGeneralPaymentRequest(params: {
   amountZmw: number;
   paymentPurpose: string;
   paymentCategory?: PaymentCategory;
+  paymentType?: PaymentCategory;
   referenceCode?: string;
   plan?: string;
   payerPhone?: string;
   resourceId?: string | null;
+  resourceType?: string | null;
   courseId?: string | null;
+  enrollmentId?: string | null;
+  lecturerId?: string | null;
+  targetTitle?: string | null;
 }): Promise<GeneralPaymentRequest> {
   const token = await getSupabaseAccessToken();
   if (!token) {
@@ -2151,6 +2249,15 @@ export async function submitGeneralPaymentRequest(params: {
     throw new Error('Reference / SMS Code is mandatory.');
   }
 
+  const resolvedCategory = params.paymentType ?? params.paymentCategory ?? 'general';
+  const resolvedPlan =
+    resolvedCategory === 'short_course'
+      ? 'short_course'
+      : resolvedCategory === 'paid_material'
+        ? 'paid_material'
+        : params.plan?.trim() ||
+          (resolvedCategory === 'subscription' ? 'subscription' : resolvedCategory);
+
   const res = await fetch('/api/payments/request', {
     method: 'POST',
     headers: {
@@ -2160,21 +2267,29 @@ export async function submitGeneralPaymentRequest(params: {
     body: JSON.stringify({
       amount_zmw: Number(params.amountZmw),
       payment_purpose: params.paymentPurpose.trim(),
-      payment_category: params.paymentCategory ?? 'general',
+      payment_category: resolvedCategory,
+      payment_type: resolvedCategory,
       reference_code: cleanRef,
-      plan: params.plan?.trim() || undefined,
+      plan: resolvedPlan,
       payer_phone: params.payerPhone?.trim() || undefined,
+      resource_type: params.resourceType?.trim() || undefined,
       resource_id: params.resourceId?.trim() || undefined,
       course_id: params.courseId?.trim() || undefined,
+      enrollment_id: params.enrollmentId?.trim() || undefined,
+      lecturer_id: params.lecturerId?.trim() || undefined,
+      target_title: params.targetTitle?.trim() || undefined,
     }),
   });
 
   const data = (await res.json().catch(() => ({}))) as {
     request?: GeneralPaymentRequest;
     error?: string;
+    detail?: string;
+    code?: string;
   };
   if (!res.ok || !data.request) {
-    throw new Error(data.error || 'Unable to submit payment request.');
+    const detail = data.error || data.detail || `Unable to submit payment request (HTTP ${res.status}).`;
+    throw new Error(detail);
   }
   return data.request;
 }
@@ -2665,31 +2780,61 @@ export async function generatePracticeExam(params: {
   return sanitizeAndValidatePracticeExam(data.exam);
 }
 
+const PRACTICE_EXAM_SELECT_FULL =
+  'id, title, course_code, academic_year, duration_mins, difficulty, program_id, institution_id, questions_json, created_at';
+const PRACTICE_EXAM_SELECT_NO_DIFF =
+  'id, title, course_code, academic_year, duration_mins, program_id, institution_id, questions_json, created_at';
+const PRACTICE_EXAM_SELECT_BASE =
+  'id, title, course_code, academic_year, duration_mins, questions_json, created_at';
+
+let practiceExamSchemaTier: 0 | 1 | 2 = 0;
+
 export async function fetchPracticeExams(): Promise<PracticeExam[]> {
-  const initialRes = await supabase
-    .from('practice_exams')
-    .select(
-      'id, title, course_code, academic_year, duration_mins, difficulty, program_id, institution_id, questions_json, created_at'
-    )
-    .order('created_at', { ascending: false });
+  const tiers: Array<{ tier: 0 | 1 | 2; select: string }> = [
+    { tier: 0, select: PRACTICE_EXAM_SELECT_FULL },
+    { tier: 1, select: PRACTICE_EXAM_SELECT_NO_DIFF },
+    { tier: 2, select: PRACTICE_EXAM_SELECT_BASE },
+  ];
 
   let examRows: PracticeExam[] = [];
-  let examError = initialRes.error;
+  let examError: { code?: string; message?: string } | null = null;
 
-  if (examError && /difficulty|42703|PGRST204/i.test(examError.message || '')) {
-    const fallbackRes = await supabase
+  for (const candidate of tiers) {
+    if (candidate.tier < practiceExamSchemaTier) continue;
+    const res = await supabase
       .from('practice_exams')
-      .select(
-        'id, title, course_code, academic_year, duration_mins, program_id, institution_id, questions_json, created_at'
-      )
+      .select(candidate.select)
       .order('created_at', { ascending: false });
-    examError = fallbackRes.error;
-    examRows = (fallbackRes.data ?? []).map((row) => ({
-      ...(row as unknown as PracticeExam),
-      difficulty: null,
-    }));
-  } else if (!examError) {
-    examRows = (initialRes.data ?? []) as unknown as PracticeExam[];
+
+    if (!res.error) {
+      practiceExamSchemaTier = candidate.tier;
+      examError = null;
+      examRows = (res.data ?? []).map((row) => ({
+        ...(row as unknown as PracticeExam),
+        difficulty:
+          candidate.tier === 0
+            ? (row as unknown as PracticeExam).difficulty ?? null
+            : null,
+        program_id:
+          candidate.tier < 2
+            ? (row as unknown as PracticeExam).program_id ?? null
+            : null,
+        institution_id:
+          candidate.tier < 2
+            ? (row as unknown as PracticeExam).institution_id ?? null
+            : null,
+      }));
+      break;
+    }
+
+    examError = res.error;
+    const isMissingColumn =
+      res.error.code === '42703' ||
+      res.error.code === 'PGRST204' ||
+      /difficulty|program_id|institution_id|schema cache/i.test(res.error.message || '');
+    if (!isMissingColumn) {
+      break;
+    }
   }
 
   if (examError) {
@@ -3067,16 +3212,28 @@ export async function fetchShortCourses(options?: {
   );
 }
 
+let shortEnrollmentSupportsExtended: boolean | null = null;
+
 export async function fetchMyShortCourseEnrollments(
   userId: string
 ): Promise<ShortCourseEnrollment[]> {
+  const selectClause =
+    shortEnrollmentSupportsExtended === false
+      ? SHORT_ENROLLMENT_SELECT
+      : SHORT_ENROLLMENT_SELECT_EXTENDED;
+
   let { data, error } = await supabase
     .from('short_course_enrollments')
-    .select(SHORT_ENROLLMENT_SELECT_EXTENDED)
+    .select(selectClause)
     .eq('user_id', userId)
     .order('enrolled_at', { ascending: false });
 
-  if (error && (error.code === '42703' || error.code === 'PGRST204')) {
+  if (
+    error &&
+    selectClause === SHORT_ENROLLMENT_SELECT_EXTENDED &&
+    (error.code === '42703' || error.code === 'PGRST204')
+  ) {
+    shortEnrollmentSupportsExtended = false;
     const fallback = await supabase
       .from('short_course_enrollments')
       .select(SHORT_ENROLLMENT_SELECT)
@@ -3084,6 +3241,8 @@ export async function fetchMyShortCourseEnrollments(
       .order('enrolled_at', { ascending: false });
     data = fallback.data as typeof data;
     error = fallback.error;
+  } else if (!error && selectClause === SHORT_ENROLLMENT_SELECT_EXTENDED) {
+    shortEnrollmentSupportsExtended = true;
   }
 
   if (error) {
@@ -3091,13 +3250,18 @@ export async function fetchMyShortCourseEnrollments(
     throw new Error(`Failed to load short course enrollments: ${error.message}`);
   }
 
-  const rows = (data ?? []) as Array<
+  const rows = (data ?? []) as unknown as Array<
     ShortCourseEnrollment & { status?: string | null; payment_verified?: boolean | null }
   >;
 
   return rows.filter((row) => {
     const status = String(row.status ?? '').toLowerCase();
-    if (status === 'pending' || status === 'rejected' || status === 'revoked') {
+    if (
+      status === 'pending' ||
+      status === 'pending_payment' ||
+      status === 'rejected' ||
+      status === 'revoked'
+    ) {
       return false;
     }
     if (row.payment_verified === false) {
@@ -3105,6 +3269,99 @@ export async function fetchMyShortCourseEnrollments(
     }
     return true;
   });
+}
+
+/**
+ * Ensures a short_course_enrollments row exists with status = 'pending_payment'
+ * before opening the checkout modal so payment records always link to both
+ * course_id and enrollment_id.
+ */
+export async function ensurePendingShortCourseEnrollment(params: {
+  userId: string;
+  courseId: string;
+  amountZmw: number;
+}): Promise<{ id: string; status: string } | null> {
+  const cleanUserId = String(params.userId ?? '').trim();
+  const cleanCourseId = String(params.courseId ?? '').trim();
+  if (!cleanUserId || !cleanCourseId) return null;
+
+  const { data: existing } = await supabase
+    .from('short_course_enrollments')
+    .select('id, status')
+    .eq('user_id', cleanUserId)
+    .eq('course_id', cleanCourseId)
+    .maybeSingle();
+
+  if (existing?.id) {
+    return {
+      id: String(existing.id),
+      status: String((existing as { status?: string | null }).status ?? 'pending_payment'),
+    };
+  }
+
+  let { data: upserted, error: upsertError } = await supabase
+    .from('short_course_enrollments')
+    .upsert(
+      {
+        user_id: cleanUserId,
+        course_id: cleanCourseId,
+        amount_paid_zmw: Number(params.amountZmw) || 0,
+        completed_modules: [],
+        completed_at: null,
+        status: 'pending_payment',
+        payment_verified: false,
+      },
+      { onConflict: 'user_id,course_id' }
+    )
+    .select('id, status')
+    .maybeSingle();
+
+  if (
+    upsertError &&
+    (upsertError.code === '42703' || upsertError.code === 'PGRST204')
+  ) {
+    const legacyRes = await supabase
+      .from('short_course_enrollments')
+      .upsert(
+        {
+          user_id: cleanUserId,
+          course_id: cleanCourseId,
+          amount_paid_zmw: Number(params.amountZmw) || 0,
+          completed_modules: [],
+          completed_at: null,
+        },
+        { onConflict: 'user_id,course_id' }
+      )
+      .select('id')
+      .maybeSingle();
+    upserted = legacyRes.data as typeof upserted;
+    upsertError = legacyRes.error;
+  }
+
+  if (upsertError) {
+    if (upsertError.code === '23505') {
+      const { data: retryExisting } = await supabase
+        .from('short_course_enrollments')
+        .select('id')
+        .eq('user_id', cleanUserId)
+        .eq('course_id', cleanCourseId)
+        .maybeSingle();
+      if (retryExisting?.id) {
+        return { id: String(retryExisting.id), status: 'pending_payment' };
+      }
+    }
+    logSupabaseError('short_course_enrollments', 'upsert_pending_payment', upsertError);
+    throw new Error(
+      `Unable to prepare short course enrollment: ${upsertError.message}${upsertError.code ? ` (${upsertError.code})` : ''}`
+    );
+  }
+
+  return upserted?.id
+    ? {
+        id: String(upserted.id),
+        status: String((upserted as { status?: string | null }).status ?? 'pending_payment'),
+      }
+    : null;
 }
 
 export async function enrollInShortCourse(params: {
@@ -3294,7 +3551,16 @@ export interface AdminPaymentRecord {
   payment_reference?: string | null;
   payment_purpose?: string | null;
   payment_category?: string | null;
+  payment_type?: string | null;
+  course_id?: string | null;
+  enrollment_id?: string | null;
+  lecturer_id?: string | null;
+  resource_type?: string | null;
+  resource_id?: string | null;
+  target_title?: string | null;
+  target_label?: string | null;
   reference_code?: string | null;
+  metadata?: Record<string, unknown> | null;
   status: 'pending' | 'approved' | 'completed' | 'rejected' | string;
   verification_status?: 'pending_verification' | 'verified' | 'rejected' | string | null;
   verified_by?: string | null;
@@ -3324,8 +3590,17 @@ export interface AdminOverviewPayload {
     totalShortCourses: number;
     totalResources: number;
     totalSocialPosts?: number;
+    totalMarketplacePlayers?: number;
+    totalPeerConnections?: number;
+    pendingPeerRequestsCount?: number;
   };
-  profiles: Profile[];
+  profiles: Array<
+    Profile & {
+      is_marketplace_player?: boolean;
+      peer_count?: number;
+      pending_peer_requests_count?: number;
+    }
+  >;
   pendingLecturers: Profile[];
   resources?: AdminResourceRow[];
   socialPosts?: SocialPost[];
@@ -3640,7 +3915,7 @@ export async function markCommissionPaidOut(
 export async function decidePaymentByAdmin(
   adminToken: string,
   paymentId: string,
-  decision: 'approve' | 'reject'
+  decision: 'approve' | 'reject' | 'refund' | 'cancel' | 'chargeback'
 ): Promise<{ payment: AdminPaymentRecord; updatedProfile: Profile | null }> {
   const res = await fetch(`/api/admin/payments/${encodeURIComponent(paymentId)}/decision`, {
     method: 'POST',
@@ -3667,7 +3942,7 @@ export async function decidePaymentByAdmin(
 export async function verifyPaymentRequestByAdmin(
   adminToken: string,
   paymentId: string,
-  action: 'verify' | 'reject'
+  action: 'verify' | 'reject' | 'refund' | 'cancel' | 'chargeback'
 ): Promise<{ payment: AdminPaymentRecord; updatedProfile: Profile | null }> {
   const res = await fetch(`/api/payments/${encodeURIComponent(paymentId)}/verify`, {
     method: 'POST',
@@ -4042,28 +4317,41 @@ export async function uploadSocialHubFile(
   file: File,
   userId: string
 ): Promise<{ url: string; name: string; type: string }> {
+  const bucket = 'social-hub-files';
   const sanitizedName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_');
   const storagePath = `${userId}/${Date.now()}_${sanitizedName}`;
+  const contentType = resolveUploadContentType(file);
   const { error: uploadError } = await supabase.storage
-    .from('social-hub-files')
+    .from(bucket)
     .upload(storagePath, file, {
-      contentType: file.type || 'application/octet-stream',
+      contentType,
       upsert: false,
     });
 
   if (uploadError) {
-    throw new Error(`Social file upload failed: ${uploadError.message}`);
+    console.error('[storage.upload] failed', {
+      bucket,
+      path: storagePath,
+      contentType,
+      error: uploadError.message,
+    });
+    throw new Error(
+      formatStorageUploadError(bucket, uploadError.message, {
+        path: storagePath,
+        contentType,
+      })
+    );
   }
 
-  const { data } = supabase.storage.from('social-hub-files').getPublicUrl(storagePath);
+  const { data } = supabase.storage.from(bucket).getPublicUrl(storagePath);
   if (!data?.publicUrl) {
-    throw new Error('File uploaded, but could not retrieve public URL.');
+    throw new Error(`File uploaded to "${bucket}", but could not retrieve public URL.`);
   }
 
   return {
     url: data.publicUrl,
     name: file.name,
-    type: file.type || 'application/octet-stream',
+    type: contentType,
   };
 }
 
@@ -4672,5 +4960,516 @@ export async function unblockDmUser(targetUserId: string): Promise<void> {
     throw new Error(data.error || 'Failed to unblock user.');
   }
 }
+
+/**
+ * Fetch the signed-in user's active entitlements from public.active_user_entitlements
+ * (falling back to public.user_entitlements with status='active' and expiry filtering).
+ * Returns null ONLY if the user_entitlements migration has not been applied yet.
+ */
+export async function fetchActiveUserEntitlements(
+  userId: string
+): Promise<UserEntitlement[] | null> {
+  const cleanUserId = String(userId ?? '').trim();
+  if (!cleanUserId) return [];
+
+  const viewRes = await supabase
+    .from('active_user_entitlements')
+    .select(
+      'id, user_id, entitlement_type, resource_id, source_payment_id, status, starts_at, expires_at, revoked_at, revoked_reason, metadata, created_at, updated_at'
+    )
+    .eq('user_id', cleanUserId);
+
+  if (!viewRes.error) {
+    return getActiveEntitlements((viewRes.data ?? []) as UserEntitlement[]);
+  }
+
+  const isMissingTable =
+    viewRes.error.code === '42P01' ||
+    viewRes.error.code === 'PGRST205' ||
+    String(viewRes.error.message ?? '').toLowerCase().includes('does not exist');
+
+  if (!isMissingTable) {
+    logSupabaseError('active_user_entitlements', 'select', viewRes.error);
+  }
+
+  const tableRes = await supabase
+    .from('user_entitlements')
+    .select(
+      'id, user_id, entitlement_type, resource_id, source_payment_id, status, starts_at, expires_at, revoked_at, revoked_reason, metadata, created_at, updated_at'
+    )
+    .eq('user_id', cleanUserId)
+    .eq('status', 'active');
+
+  if (tableRes.error) {
+    const tableMissing =
+      tableRes.error.code === '42P01' ||
+      tableRes.error.code === 'PGRST205' ||
+      String(tableRes.error.message ?? '').toLowerCase().includes('does not exist');
+    if (tableMissing) {
+      return null;
+    }
+    logSupabaseError('user_entitlements', 'select', tableRes.error);
+    return [];
+  }
+
+  return getActiveEntitlements((tableRes.data ?? []) as UserEntitlement[]);
+}
+
+/**
+ * Subscribe to Realtime changes on public.user_entitlements for a user
+ * so payment approvals, renewals, and refund revocations apply immediately.
+ */
+export function subscribeToUserEntitlements(
+  userId: string,
+  onChange: () => void
+): () => void {
+  const cleanUserId = String(userId ?? '').trim();
+  if (!cleanUserId) return () => undefined;
+
+  const channel = supabase
+    .channel(`user-entitlements-${cleanUserId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'user_entitlements',
+        filter: `user_id=eq.${cleanUserId}`,
+      },
+      () => {
+        onChange();
+      }
+    )
+    .subscribe();
+
+  return () => {
+    void supabase.removeChannel(channel);
+  };
+}
+
+/**
+ * Call the authoritative Supabase RPC get_user_access_state for the signed-in user.
+ * Falls back cleanly to active_user_entitlements + strict profile timestamp check
+ * if the RPC migration has not been executed yet.
+ */
+export async function fetchUserAccessState(
+  profile: Pick<
+    Profile,
+    'id' | 'role' | 'subscription_tier' | 'subscription_ends_at' | 'trial_ends_at'
+  > & { subscription_status?: Profile['subscription_status'] }
+): Promise<UserAccessState> {
+  const cleanUserId = String(profile.id ?? '').trim();
+  const isAdmin = profile.role === 'admin';
+  if (!cleanUserId || isAdmin) {
+    return deriveUserAccessState({
+      role: profile.role,
+      subscription_tier: profile.subscription_tier,
+      subscription_status: profile.subscription_status,
+      subscription_ends_at: profile.subscription_ends_at,
+      trial_ends_at: profile.trial_ends_at,
+    });
+  }
+
+  const rpcRes = await supabase.rpc('get_user_access_state', {
+    p_user_id: cleanUserId,
+  });
+
+  if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+    return normalizeUserAccessState(rpcRes.data, { isAdmin: false });
+  }
+
+  // Fallback when RPC hasn't been deployed yet
+  const isMissingRpc =
+    rpcRes.error?.code === 'PGRST202' ||
+    rpcRes.error?.code === '42883' ||
+    String(rpcRes.error?.message ?? '').toLowerCase().includes('get_user_access_state');
+  if (rpcRes.error && !isMissingRpc) {
+    logSupabaseError('get_user_access_state', 'rpc', rpcRes.error);
+  }
+
+  const entitlements = await fetchActiveUserEntitlements(cleanUserId);
+  return deriveUserAccessState({
+    role: profile.role,
+    subscription_tier: profile.subscription_tier,
+    subscription_status: profile.subscription_status,
+    subscription_ends_at: profile.subscription_ends_at,
+    trial_ends_at: profile.trial_ends_at,
+    entitlements,
+  });
+}
+
+export interface AccessStateRealtimePayload {
+  table: 'user_entitlements' | 'payments' | 'short_course_enrollments';
+  eventType: string;
+  newRow: Record<string, unknown> | null;
+}
+
+/**
+ * Subscribe to Realtime postgres_changes on user_entitlements, payments, and
+ * short_course_enrollments filtered by user_id = currentUser.id so approvals,
+ * renewals, and one-time unlocks apply immediately without a page reload.
+ */
+export function subscribeToAccessStateChanges(
+  userId: string,
+  onChange: (payload: AccessStateRealtimePayload) => void
+): () => void {
+  const cleanUserId = String(userId ?? '').trim();
+  if (!cleanUserId) return () => undefined;
+
+  const channel = supabase
+    .channel(`access-state-${cleanUserId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'user_entitlements',
+        filter: `user_id=eq.${cleanUserId}`,
+      },
+      (payload) => {
+        onChange({
+          table: 'user_entitlements',
+          eventType: String(payload.eventType ?? ''),
+          newRow:
+            payload.new && typeof payload.new === 'object'
+              ? (payload.new as Record<string, unknown>)
+              : null,
+        });
+      }
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'payments',
+        filter: `user_id=eq.${cleanUserId}`,
+      },
+      (payload) => {
+        onChange({
+          table: 'payments',
+          eventType: String(payload.eventType ?? ''),
+          newRow:
+            payload.new && typeof payload.new === 'object'
+              ? (payload.new as Record<string, unknown>)
+              : null,
+        });
+      }
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'short_course_enrollments',
+        filter: `user_id=eq.${cleanUserId}`,
+      },
+      (payload) => {
+        onChange({
+          table: 'short_course_enrollments',
+          eventType: String(payload.eventType ?? ''),
+          newRow:
+            payload.new && typeof payload.new === 'object'
+              ? (payload.new as Record<string, unknown>)
+              : null,
+        });
+      }
+    )
+    .subscribe();
+
+  return () => {
+    void supabase.removeChannel(channel);
+  };
+}
+
+// =============================================================================
+// Social Hub: Live Peer & Lecturer Directory (no admins), Peer Connections, Study Rooms
+// =============================================================================
+
+function isMissingTableError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  if (err.code === '42P01' || err.code === 'PGRST205') return true;
+  const msg = (err.message ?? '').toLowerCase();
+  return msg.includes('does not exist') || msg.includes('could not find the table');
+}
+
+export interface DirectoryProfile extends Profile {
+  is_admin?: boolean | null;
+  is_marketplace_player?: boolean | null;
+}
+
+let directorySupportsExtendedFlags: boolean | null = null;
+
+export async function fetchDirectoryProfiles(currentUserId: string): Promise<DirectoryProfile[]> {
+  const baseCols =
+    'id, username, full_name, role, institution_id, institution_name, program_id, program_name, year_of_study, qualifications, lecturer_verified, verification_status';
+  const selectCols =
+    directorySupportsExtendedFlags === false
+      ? baseCols
+      : `${baseCols}, is_admin, is_marketplace_player`;
+
+  let { data, error } = await supabase
+    .from('profiles')
+    .select(selectCols)
+    .neq('role', 'admin')
+    .order('full_name', { ascending: true });
+
+  if (
+    error &&
+    selectCols !== baseCols &&
+    (error.code === '42703' ||
+      error.code === 'PGRST204' ||
+      /is_admin|is_marketplace_player/i.test(error.message ?? ''))
+  ) {
+    directorySupportsExtendedFlags = false;
+    const fallback = await supabase
+      .from('profiles')
+      .select(baseCols)
+      .neq('role', 'admin')
+      .order('full_name', { ascending: true });
+    data = fallback.data as typeof data;
+    error = fallback.error;
+  } else if (!error && selectCols !== baseCols) {
+    directorySupportsExtendedFlags = true;
+  }
+
+  if (error) {
+    logSupabaseError('profiles', 'fetchDirectoryProfiles', error);
+    throw new Error(`Unable to load directory: ${error.message}`);
+  }
+
+  // Also sync marketplace_profiles table (if present) so marketplace players stay in sync
+  const marketplaceUserIds = new Set<string>();
+  const { data: mpRows, error: mpError } = await supabase
+    .from('marketplace_profiles')
+    .select('user_id, is_active')
+    .eq('is_active', true);
+  if (!mpError && mpRows) {
+    for (const row of mpRows as Array<{ user_id: string }>) {
+      if (row.user_id) marketplaceUserIds.add(String(row.user_id));
+    }
+  }
+
+  return ((data ?? []) as unknown as DirectoryProfile[])
+    .filter((row) => isNonAdminDirectoryProfile(row, currentUserId))
+    .map((row) => ({
+      ...row,
+      is_marketplace_player:
+        row.is_marketplace_player === true || marketplaceUserIds.has(row.id),
+    }));
+}
+
+export async function arePeers(
+  currentUserId: string,
+  targetUserId: string
+): Promise<boolean> {
+  if (!currentUserId || !targetUserId || currentUserId === targetUserId) return false;
+  try {
+    const { data, error } = await supabase.rpc('are_peers', {
+      p_user_a: currentUserId,
+      p_user_b: targetUserId,
+    });
+    if (!error && typeof data === 'boolean') return data;
+  } catch {
+    // Fallback to querying peer_connections directly
+  }
+  const connections = await fetchPeerConnections(currentUserId);
+  return derivePeerRelationshipStatus(connections, currentUserId, targetUserId) === 'accepted';
+}
+
+export type { PeerRelationshipStatus };
+
+export type PeerConnectionStatus = 'pending' | 'accepted' | 'declined';
+
+export interface PeerConnection {
+  id: string;
+  requester_id: string;
+  recipient_id: string;
+  status: PeerConnectionStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function fetchPeerConnections(userId: string): Promise<PeerConnection[]> {
+  if (!userId || userId === ADMIN_SESSION_PROFILE_ID) return [];
+  const { data, error } = await supabase
+    .from('peer_connections')
+    .select('id, requester_id, recipient_id, status, created_at, updated_at')
+    .or(`requester_id.eq.${userId},recipient_id.eq.${userId}`)
+    .order('updated_at', { ascending: false });
+
+  if (error) {
+    if (isMissingTableError(error)) return [];
+    logSupabaseError('peer_connections', 'select', error);
+    return [];
+  }
+  return (data ?? []) as PeerConnection[];
+}
+
+export async function sendPeerRequest(
+  requesterId: string,
+  recipientId: string
+): Promise<PeerConnection> {
+  const { data, error } = await supabase
+    .from('peer_connections')
+    .insert({
+      requester_id: requesterId,
+      recipient_id: recipientId,
+      status: 'pending',
+    })
+    .select('id, requester_id, recipient_id, status, created_at, updated_at')
+    .single();
+
+  if (error) {
+    logSupabaseError('peer_connections', 'insert', error);
+    if (isMissingTableError(error)) {
+      throw new Error('Peer requests are not yet enabled in the database. Run the latest migration first.');
+    }
+    throw new Error(error.message || 'Unable to send peer request.');
+  }
+  return data as PeerConnection;
+}
+
+export async function respondToPeerRequest(
+  connectionId: string,
+  status: 'accepted' | 'declined'
+): Promise<PeerConnection> {
+  const { data, error } = await supabase
+    .from('peer_connections')
+    .update({ status, updated_at: new Date().toISOString() })
+    .eq('id', connectionId)
+    .select('id, requester_id, recipient_id, status, created_at, updated_at')
+    .single();
+
+  if (error) {
+    logSupabaseError('peer_connections', 'update', error);
+    throw new Error(error.message || 'Unable to update peer request.');
+  }
+  return data as PeerConnection;
+}
+
+export interface LiveStudyRoom {
+  id: string;
+  host_id: string;
+  host_name: string;
+  room_name: string;
+  topic: string;
+  participants_count: number;
+  max_participants: number;
+  status: 'live' | 'scheduled' | 'ended';
+  scheduled_time: string | null;
+  created_at: string;
+}
+
+export async function fetchStudyRooms(): Promise<{
+  rooms: LiveStudyRoom[];
+  tableReady: boolean;
+}> {
+  const { data, error } = await supabase
+    .from('study_rooms')
+    .select(
+      'id, host_id, room_name, topic, participants_count, max_participants, status, scheduled_time, created_at'
+    )
+    .in('status', ['live', 'scheduled'])
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    if (isMissingTableError(error)) {
+      return { rooms: [], tableReady: false };
+    }
+    logSupabaseError('study_rooms', 'select', error);
+    throw new Error(`Unable to load study rooms: ${error.message}`);
+  }
+
+  const rawRooms = (data ?? []) as Array<{
+    id: string;
+    host_id: string;
+    room_name: string;
+    topic: string;
+    participants_count: number;
+    max_participants: number;
+    status: 'live' | 'scheduled' | 'ended';
+    scheduled_time: string | null;
+    created_at: string;
+  }>;
+
+  if (rawRooms.length === 0) {
+    return { rooms: [], tableReady: true };
+  }
+
+  const hostIds = Array.from(new Set(rawRooms.map((r) => r.host_id).filter(Boolean)));
+  const hostMap = new Map<string, string>();
+  if (hostIds.length > 0) {
+    const { data: hostProfiles } = await supabase
+      .from('profiles')
+      .select('id, full_name, username')
+      .in('id', hostIds);
+    for (const h of (hostProfiles ?? []) as Array<{
+      id: string;
+      full_name: string | null;
+      username: string | null;
+    }>) {
+      hostMap.set(h.id, h.full_name || h.username || 'My Scholar Member');
+    }
+  }
+
+  return {
+    tableReady: true,
+    rooms: rawRooms.map((r) => ({
+      ...r,
+      host_name: hostMap.get(r.host_id) || 'My Scholar Member',
+    })),
+  };
+}
+
+export async function createStudyRoom(params: {
+  hostId: string;
+  hostName: string;
+  roomName: string;
+  topic: string;
+  maxParticipants?: number;
+  status?: 'live' | 'scheduled';
+  scheduledTime?: string | null;
+}): Promise<LiveStudyRoom> {
+  const { data, error } = await supabase
+    .from('study_rooms')
+    .insert({
+      host_id: params.hostId,
+      room_name: params.roomName.trim(),
+      topic: params.topic.trim() || 'General Studies',
+      max_participants: Math.min(100, Math.max(2, params.maxParticipants ?? 10)),
+      participants_count: 1,
+      status: params.status ?? 'live',
+      scheduled_time: params.scheduledTime?.trim() || null,
+    })
+    .select(
+      'id, host_id, room_name, topic, participants_count, max_participants, status, scheduled_time, created_at'
+    )
+    .single();
+
+  if (error) {
+    logSupabaseError('study_rooms', 'insert', error);
+    if (isMissingTableError(error)) {
+      throw new Error('Study rooms are not yet enabled in the database. Run the latest migration first.');
+    }
+    throw new Error(error.message || 'Unable to create study room.');
+  }
+
+  return {
+    ...(data as Omit<LiveStudyRoom, 'host_name'>),
+    host_name: params.hostName || 'You',
+  };
+}
+
+export async function deleteStudyRoom(roomId: string): Promise<void> {
+  const { error } = await supabase.from('study_rooms').delete().eq('id', roomId);
+  if (error) {
+    logSupabaseError('study_rooms', 'delete', error);
+    throw new Error(error.message || 'Unable to close study room.');
+  }
+}
+
+
+
 
 

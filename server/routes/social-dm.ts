@@ -47,6 +47,35 @@ async function hasEitherUserBlocked(userId: string, peerId: string): Promise<boo
   return (data?.length ?? 0) > 0;
 }
 
+async function areUsersPeers(userId: string, peerId: string): Promise<boolean> {
+  if (!userId || !peerId || userId === peerId) return false;
+  try {
+    const { data, error } = await supabaseAdmin.rpc('are_peers', {
+      p_user_a: userId,
+      p_user_b: peerId,
+    });
+    if (!error && typeof data === 'boolean') return data;
+  } catch {
+    // Fall back to direct peer_connections check if RPC not yet migrated
+  }
+  const { data: rows, error: pcError } = await supabaseAdmin
+    .from('peer_connections')
+    .select('id')
+    .eq('status', 'accepted')
+    .or(
+      `and(requester_id.eq.${userId},recipient_id.eq.${peerId}),and(requester_id.eq.${peerId},recipient_id.eq.${userId})`
+    )
+    .limit(1);
+  if (pcError) {
+    if (pcError.code === '42P01' || pcError.code === 'PGRST205') {
+      // Fail closed for DMs until peer_connections migration is applied
+      return false;
+    }
+    throw pcError;
+  }
+  return (rows?.length ?? 0) > 0;
+}
+
 function applyRateLimitHeaders(res: Response, retryAfterSeconds: number): void {
   res.setHeader('Retry-After', String(retryAfterSeconds));
 }
@@ -79,10 +108,46 @@ async function checkRateLimit(
   return false;
 }
 
+function isUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+function isMissingRelationOrColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return (
+    err.code === '42P01' ||
+    err.code === '42703' ||
+    err.code === 'PGRST204' ||
+    err.code === 'PGRST205'
+  );
+}
+
+function logSocialDmError(
+  route: string,
+  table: string,
+  err: { code?: string; message?: string; details?: string; hint?: string } | unknown,
+  authPresent: boolean
+): void {
+  const e = (err ?? {}) as { code?: string; message?: string; details?: string; hint?: string };
+  console.error(`[social-dm] ${route} (${table}) error`, {
+    code: e.code ?? null,
+    message: e.message ?? (err instanceof Error ? err.message : String(err)),
+    details: e.details ?? null,
+    hint: e.hint ?? null,
+    authPresent,
+  });
+}
+
 router.get('/api/social/dm/threads', async (req: Request, res: Response): Promise<void> => {
+  const authPresent = Boolean(req.headers.authorization?.startsWith('Bearer '));
   const userId = await getAuthUserId(req);
   if (!userId) {
     res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  if (!isUuid(userId)) {
+    res.json({ totalUnread: 0, threads: [] });
     return;
   }
 
@@ -92,7 +157,21 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
       .select('id, user_a, user_b, last_message_text, last_message_at, updated_at')
       .or(`user_a.eq.${userId},user_b.eq.${userId}`)
       .order('updated_at', { ascending: false });
-    if (threadsError) throw threadsError;
+
+    if (threadsError) {
+      logSocialDmError('GET /api/social/dm/threads', 'dm_threads', threadsError, authPresent);
+      if (isMissingRelationOrColumnError(threadsError)) {
+        res.json({ totalUnread: 0, threads: [] });
+        return;
+      }
+      res.status(500).json({
+        error: 'Unable to load direct-message threads.',
+        ...(process.env.NODE_ENV !== 'production'
+          ? { code: threadsError.code, detail: threadsError.message }
+          : {}),
+      });
+      return;
+    }
 
     const threadList = threadRows ?? [];
     if (!threadList.length) {
@@ -102,42 +181,63 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
 
     const peerIds = Array.from(
       new Set(threadList.map((thread) => otherParticipant(thread, userId)))
-    );
-    const threadIds = threadList.map((thread) => thread.id);
+    ).filter(Boolean);
+    const threadIds = threadList.map((thread) => thread.id).filter(Boolean);
 
-    const [
-      { data: profileRows, error: profilesError },
-      { data: unreadRows, error: unreadError },
-      { data: blockRows, error: blocksError },
-    ] = await Promise.all([
-      supabaseAdmin
-        .from('profiles')
-        .select('id, full_name, role')
-        .in('id', peerIds),
-      supabaseAdmin
-        .from('dm_messages')
-        .select('thread_id')
-        .in('thread_id', threadIds)
-        .eq('recipient_id', userId)
-        .is('read_at', null),
+    const [profilesRes, unreadRes, blocksRes, peersRes] = await Promise.all([
+      peerIds.length > 0
+        ? supabaseAdmin.from('profiles').select('id, full_name, role').in('id', peerIds)
+        : Promise.resolve({ data: [], error: null }),
+      threadIds.length > 0
+        ? supabaseAdmin
+            .from('dm_messages')
+            .select('thread_id')
+            .in('thread_id', threadIds)
+            .eq('recipient_id', userId)
+            .is('read_at', null)
+        : Promise.resolve({ data: [], error: null }),
       supabaseAdmin
         .from('dm_blocks')
         .select('blocker_id, blocked_id')
         .or(`blocker_id.eq.${userId},blocked_id.eq.${userId}`),
+      supabaseAdmin
+        .from('peer_connections')
+        .select('requester_id, recipient_id')
+        .eq('status', 'accepted')
+        .or(`requester_id.eq.${userId},recipient_id.eq.${userId}`),
     ]);
-    if (profilesError) throw profilesError;
-    if (unreadError) throw unreadError;
-    if (blocksError) throw blocksError;
 
-    const profiles = new Map((profileRows ?? []).map((profile) => [profile.id, profile]));
+    if (profilesRes.error) {
+      logSocialDmError('GET /api/social/dm/threads', 'profiles', profilesRes.error, authPresent);
+    }
+    if (unreadRes.error) {
+      logSocialDmError('GET /api/social/dm/threads', 'dm_messages', unreadRes.error, authPresent);
+    }
+    if (blocksRes.error) {
+      logSocialDmError('GET /api/social/dm/threads', 'dm_blocks', blocksRes.error, authPresent);
+    }
+    if (peersRes.error && !isMissingRelationOrColumnError(peersRes.error)) {
+      logSocialDmError('GET /api/social/dm/threads', 'peer_connections', peersRes.error, authPresent);
+    }
+
+    const acceptedPeerIds = new Set<string>();
+    for (const row of (peersRes.data ?? []) as Array<{ requester_id: string; recipient_id: string }>) {
+      acceptedPeerIds.add(row.requester_id === userId ? row.recipient_id : row.requester_id);
+    }
+
+    const profiles = new Map(
+      ((profilesRes.data ?? []) as Array<{ id: string; full_name: string | null; role: string }>).map(
+        (profile) => [profile.id, profile]
+      )
+    );
     const unreadByThread = new Map<string, number>();
-    for (const row of unreadRows ?? []) {
+    for (const row of (unreadRes.data ?? []) as Array<{ thread_id: string }>) {
       unreadByThread.set(row.thread_id, (unreadByThread.get(row.thread_id) ?? 0) + 1);
     }
 
     const blockedByMe = new Set<string>();
     const blockedYou = new Set<string>();
-    for (const block of blockRows ?? []) {
+    for (const block of (blocksRes.data ?? []) as Array<{ blocker_id: string; blocked_id: string }>) {
       if (block.blocker_id === userId) blockedByMe.add(block.blocked_id);
       else blockedYou.add(block.blocker_id);
     }
@@ -153,6 +253,7 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
           role: peer?.role || 'student',
           avatarUrl: null as string | null,
         },
+        isPeer: acceptedPeerIds.has(peerId),
         isBlocked: blockedByMe.has(peerId) || blockedYou.has(peerId),
         blockedByMe: blockedByMe.has(peerId),
         blockedYou: blockedYou.has(peerId),
@@ -169,9 +270,12 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
       threads,
     });
   } catch (error) {
+    logSocialDmError('GET /api/social/dm/threads', 'exception', error, authPresent);
     res.status(500).json({
       error: 'Unable to load direct-message threads.',
-      message: error instanceof Error ? error.message : String(error),
+      ...(process.env.NODE_ENV !== 'production'
+        ? { message: error instanceof Error ? error.message : String(error) }
+        : {}),
     });
   }
 });
@@ -285,6 +389,13 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
         res.status(403).json({ error: 'This conversation is blocked. Unblock the user to send messages.' });
         return;
       }
+      if (!(await areUsersPeers(userId, recipientId))) {
+        res.status(403).json({
+          error: 'Send a peer request and wait for acceptance before sending direct messages.',
+          code: 'NOT_PEERS',
+        });
+        return;
+      }
 
       const [userA, userB] = userId < recipientId ? [userId, recipientId] : [recipientId, userId];
       const { data: existing, error: existingError } = await supabaseAdmin
@@ -330,6 +441,13 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
       res.status(403).json({ error: 'This conversation is blocked. Unblock the user to send messages.' });
       return;
     }
+    if (!(await areUsersPeers(userId, peerId))) {
+      res.status(403).json({
+        error: 'Send a peer request and wait for acceptance before sending direct messages.',
+        code: 'NOT_PEERS',
+      });
+      return;
+    }
 
     const now = new Date().toISOString();
     const { data: message, error: messageError } = await supabaseAdmin
@@ -343,7 +461,16 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
       })
       .select('id, thread_id, sender_id, recipient_id, body, read_at, created_at')
       .single();
-    if (messageError) throw messageError;
+    if (messageError) {
+      if (messageError.code === '42501') {
+        res.status(403).json({
+          error: 'Direct messaging is restricted to accepted peers (blocked by security policy).',
+          code: 'RLS_DENIED',
+        });
+        return;
+      }
+      throw messageError;
+    }
 
     const isUserA = thread.user_a === userId;
     const snippet = body.length > 80 ? `${body.slice(0, 77)}...` : body;
@@ -360,6 +487,14 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
 
     res.status(201).json({ message, threadId: thread.id });
   } catch (error) {
+    const e = error as { code?: string; message?: string };
+    if (e?.code === '42501') {
+      res.status(403).json({
+        error: 'Direct messaging is restricted to accepted peers (blocked by security policy).',
+        code: 'RLS_DENIED',
+      });
+      return;
+    }
     res.status(500).json({
       error: 'Unable to send direct message.',
       message: error instanceof Error ? error.message : String(error),

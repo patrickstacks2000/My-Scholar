@@ -10,8 +10,9 @@ import { ExamFolderView } from './components/ExamFolderView';
 import { FileHubView } from './components/FileHubView';
 import {
   FirstTimeTourModal,
-  getTourDismissed,
-  setTourDismissed,
+  isForcedTourPreview,
+  setTourDismissedLocally,
+  shouldAutoOpenTour,
 } from './components/FirstTimeTourModal';
 import { KuzipaView } from './components/KuzipaView';
 import { LecturerHubView } from './components/LecturerHubView';
@@ -41,6 +42,7 @@ import {
   supabase,
   syncCachedSessionToken,
 } from './lib/supabase';
+import { useAccessState } from './hooks/useAccessState';
 import { sanitizeHttpErrorMessage } from './utils/resilientFetch';
 import {
   canUploadResources,
@@ -48,6 +50,7 @@ import {
   isApprovedLecturer,
   type Profile,
 } from './utils/academic';
+import type { UserEntitlement } from './utils/entitlements';
 import {
   computeSubscriptionState,
   formatPaymentSubmittedBanner,
@@ -76,14 +79,17 @@ function normalizeProfileForSession(p: Profile): Profile {
 export default function App() {
   const [initializing, setInitializing] = useState(true);
   const [profile, setProfile] = useState<Profile | null>(null);
+  const [userEntitlements, setUserEntitlements] = useState<UserEntitlement[] | null>(null);
   const [section, setSection] = useState<WorkspaceSection>(() =>
     typeof window === 'undefined'
       ? 'dashboard'
-      : window.location.pathname.startsWith('/lecturer/courses')
-        ? 'studio'
-        : /^\/courses\/[^/]+\/?$/.test(window.location.pathname)
-          ? 'courses'
-          : 'dashboard'
+      : window.location.pathname === '/payments' || window.location.pathname === '/payments/'
+        ? 'payments'
+        : window.location.pathname.startsWith('/lecturer/courses')
+          ? 'studio'
+          : /^\/courses\/[^/]+\/?$/.test(window.location.pathname)
+            ? 'courses'
+            : 'dashboard'
   );
   const [courseRoute, setCourseRoute] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -106,6 +112,8 @@ export default function App() {
   const [legalModalDoc, setLegalModalDoc] = useState<LegalDocId | null>(null);
   const [tourOpen, setTourOpen] = useState(false);
   const tourCheckedForUserRef = useRef<string | null>(null);
+  const tourDismissedSessionRef = useRef<Set<string>>(new Set());
+  const tourPreviewOpenedRef = useRef(false);
   const profileRef = useRef<Profile | null>(null);
   profileRef.current = profile;
 
@@ -136,7 +144,9 @@ export default function App() {
       setActiveLegalRoute(parseLegalDocFromPathname(window.location.pathname));
       const courseMatch = window.location.pathname.match(/^\/courses\/([^/]+)\/?$/);
       setCourseRoute(courseMatch ? decodeURIComponent(courseMatch[1]) : null);
-      if (window.location.pathname.startsWith('/lecturer/courses')) {
+      if (window.location.pathname === '/payments' || window.location.pathname === '/payments/') {
+        setSection('payments');
+      } else if (window.location.pathname.startsWith('/lecturer/courses')) {
         setSection('studio');
       } else if (courseMatch) {
         setSection('courses');
@@ -337,6 +347,46 @@ export default function App() {
     };
   }, []);
 
+  const access = useAccessState(profile, {
+    onProfileRefreshed: (updated) => setProfile(normalizeProfileForSession(updated)),
+    onSubscriptionExpired: () => {
+      setCourseRoute(null);
+      setSection('payments');
+      setUpgradeModalOpen(false);
+    },
+    onUnlocked: (evt) => {
+      setSubscriptionBanner(evt.label);
+      if (evt.type === 'subscription') {
+        setUpgradeModalOpen(false);
+      }
+    },
+  });
+
+  // Sync userEntitlements mirror for downstream props
+  useEffect(() => {
+    setUserEntitlements(access.entitlements);
+  }, [access.entitlements]);
+
+  // Enforce payments_only routing: keep user on /payments unless viewing an already-purchased short course
+  useEffect(() => {
+    if (!profile || profile.role === 'admin') return;
+    if (isAccountSuspended(profile) || !profile.onboarding_completed) return;
+    if (access.accessMode !== 'payments_only') return;
+
+    const viewingCourse = Boolean(courseRoute);
+    if (viewingCourse) {
+      // CoursePlayerView itself verifies whether this course is unlocked in activeShortCourseIds
+      return;
+    }
+
+    if (section !== 'payments') {
+      setSection('payments');
+    }
+    if (typeof window !== 'undefined' && window.location.pathname !== '/payments') {
+      window.history.replaceState({ section: 'payments' }, '', '/payments');
+    }
+  }, [profile, access.accessMode, section, courseRoute]);
+
   useEffect(() => {
     if (!profile) {
       tourCheckedForUserRef.current = null;
@@ -350,23 +400,38 @@ export default function App() {
 
     if (!canEnterWorkspace) return;
 
-    const subState = computeSubscriptionState(profile);
+    const subState = computeSubscriptionState(profile, Date.now(), userEntitlements);
     const paywallBlocked = profile.role !== 'admin' && subState.isAccessExpired;
     if (paywallBlocked) return;
 
-    if (profile.tour_dismissed === true) {
-      setTourDismissed(true, profile.id);
+    if (profile.startup_tour_dismissed_at || profile.tour_dismissed === true) {
+      setTourDismissedLocally(profile.id);
+      tourDismissedSessionRef.current.add(profile.id);
     }
 
+    if (tourDismissedSessionRef.current.has(profile.id)) return;
     if (tourCheckedForUserRef.current === profile.id) return;
     tourCheckedForUserRef.current = profile.id;
 
-    const alreadyDismissed =
-      profile.tour_dismissed === true || getTourDismissed(profile.id);
-    if (!alreadyDismissed) {
+    if (isForcedTourPreview()) {
+      if (!tourPreviewOpenedRef.current) {
+        tourPreviewOpenedRef.current = true;
+        setTourOpen(true);
+      }
+      return;
+    }
+
+    if (
+      shouldAutoOpenTour({
+        userId: profile.id,
+        startupTourDismissedAt: profile.startup_tour_dismissed_at,
+        legacyTourDismissed: profile.tour_dismissed,
+        dismissedInSession: tourDismissedSessionRef.current.has(profile.id),
+      })
+    ) {
       setTourOpen(true);
     }
-  }, [profile]);
+  }, [profile, userEntitlements]);
 
   const handleSignOut = async () => {
     try {
@@ -376,12 +441,15 @@ export default function App() {
     } finally {
       applyAdminToken(null);
       setProfile(null);
+      setUserEntitlements(null);
       setSection('dashboard');
       setUpgradeModalOpen(false);
       setSubscriptionBanner(null);
       setAdminPortalOpen(false);
       setTourOpen(false);
       tourCheckedForUserRef.current = null;
+      tourDismissedSessionRef.current.clear();
+      tourPreviewOpenedRef.current = false;
     }
   };
 
@@ -590,34 +658,51 @@ export default function App() {
     );
   }
 
-  const effectiveSection: WorkspaceSection =
-    (section === 'upload' && !canUploadResources(profile)) ||
-    (section === 'teaching' && !isApprovedLecturer(profile)) ||
-    (section === 'studio' && !isApprovedLecturer(profile)) ||
-    (section === 'lecturer_profile' && profile.role !== 'lecturer') ||
-    (section === 'admin' && profile.role !== 'admin')
+  const subscriptionState = computeSubscriptionState(profile, Date.now(), userEntitlements);
+  const isPaymentsOnly =
+    profile.role !== 'admin' &&
+    (access.accessMode === 'payments_only' || subscriptionState.isAccessExpired);
+
+  const effectiveSection: WorkspaceSection = isPaymentsOnly
+    ? 'payments'
+    : (section === 'upload' && !canUploadResources(profile)) ||
+        (section === 'teaching' && !isApprovedLecturer(profile)) ||
+        (section === 'studio' && !isApprovedLecturer(profile)) ||
+        (section === 'lecturer_profile' && profile.role !== 'lecturer') ||
+        (section === 'admin' && profile.role !== 'admin')
       ? 'dashboard'
       : section;
 
-  const subscriptionState = computeSubscriptionState(profile);
-  const paywallForced = profile.role !== 'admin' && subscriptionState.isAccessExpired;
-  const isPaywallOpen = paywallForced || upgradeModalOpen;
+  const isPaywallOpen = upgradeModalOpen;
 
   const handleOpenUpgrade = (preferredPlan: SubscriptionPlanId = 'tier_2') => {
+    if (isPaymentsOnly) {
+      setCourseRoute(null);
+      setSection('payments');
+      if (typeof window !== 'undefined' && window.location.pathname !== '/payments') {
+        window.history.pushState({ section: 'payments' }, '', '/payments');
+      }
+      return;
+    }
     setUpgradeDefaultPlan(preferredPlan);
     setUpgradeModalOpen(true);
   };
 
   const handlePaymentSubmitted = (paymentReference: string) => {
     setSubscriptionBanner(formatPaymentSubmittedBanner(paymentReference));
-    if (!paywallForced) {
-      setUpgradeModalOpen(false);
-    }
+    setUpgradeModalOpen(false);
   };
 
-  const handleUpgraded = (updatedProfile: Profile, planId: SubscriptionPlanId) => {
+  const handleUpgraded = (
+    updatedProfile: Profile,
+    planId: SubscriptionPlanId,
+    nextEntitlements?: UserEntitlement[] | null
+  ) => {
     const planOption = getPlanOption(planId);
     setProfile(normalizeProfileForSession(updatedProfile));
+    if (nextEntitlements !== undefined) {
+      setUserEntitlements(nextEntitlements);
+    }
     setUpgradeModalOpen(false);
     setSubscriptionBanner(
       `Subscription activated! ${planOption.name} (${planOption.billingLabel}) is now active for 30 days.`
@@ -629,6 +714,11 @@ export default function App() {
       <AppShell
         activeSection={effectiveSection}
         onSelectSection={(nextSection) => {
+          if (isPaymentsOnly && nextSection !== 'payments') {
+            setCourseRoute(null);
+            setSection('payments');
+            return;
+          }
           setCourseRoute(null);
           setSection(nextSection);
         }}
@@ -638,18 +728,38 @@ export default function App() {
         onOpenAdminPortal={() => setAdminPortalOpen(true)}
         onOpenLegal={(docId) => setLegalModalDoc(docId)}
         onReplayTour={() => setTourOpen(true)}
+        entitlements={userEntitlements}
+        accessMode={isPaymentsOnly ? 'payments_only' : 'full'}
         subscriptionBanner={subscriptionBanner}
         onDismissBanner={() => setSubscriptionBanner(null)}
       >
         {courseRoute ? (
-          <CoursePlayerView slug={courseRoute} profile={profile} />
+          <CoursePlayerView
+            slug={courseRoute}
+            profile={profile}
+            paymentsOnly={isPaymentsOnly}
+            activeShortCourseIds={access.activeShortCourseIds}
+            onReturnToPayments={() => {
+              setCourseRoute(null);
+              setSection('payments');
+              if (typeof window !== 'undefined') {
+                window.history.replaceState({ section: 'payments' }, '', '/payments');
+              }
+            }}
+          />
         ) : effectiveSection === 'studio' && isApprovedLecturer(profile) ? (
           <LecturerCourseStudio profile={profile} />
         ) : effectiveSection === 'dashboard' && (
-          <DashboardView profile={profile} onNavigate={setSection} />
+          <DashboardView
+            profile={profile}
+            entitlements={userEntitlements}
+            onNavigate={setSection}
+          />
         )}
         {effectiveSection === 'social' && <SocialHubView profile={profile} />}
-        {effectiveSection === 'kuzipa' && <KuzipaView profile={profile} />}
+        {effectiveSection === 'kuzipa' && (
+          <KuzipaView profile={profile} entitlements={userEntitlements} />
+        )}
         {effectiveSection === 'files' && <FileHubView profile={profile} />}
         {effectiveSection === 'videos' && <VideoHubView profile={profile} />}
         {!courseRoute && effectiveSection === 'courses' && <ShortCoursesView profile={profile} />}
@@ -685,6 +795,11 @@ export default function App() {
         {effectiveSection === 'payments' && (
           <PaymentsView
             profile={profile}
+            entitlements={userEntitlements}
+            onEntitlementsRefreshed={(nextEnts) => {
+              setUserEntitlements(nextEnts);
+              void access.refresh();
+            }}
             onProfileRefreshed={(updated) => setProfile(normalizeProfileForSession(updated))}
           />
         )}
@@ -697,6 +812,7 @@ export default function App() {
         {effectiveSection === 'profile' && (
           <ProfileView
             profile={profile}
+            entitlements={userEntitlements}
             onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
             onAccountDeleted={handleSignOut}
             onReplayTour={() => setTourOpen(true)}
@@ -720,13 +836,12 @@ export default function App() {
 
       <UpgradePaywallModal
         open={isPaywallOpen}
-        forced={paywallForced}
+        forced={false}
         profile={profile}
+        entitlements={userEntitlements}
         defaultPlan={upgradeDefaultPlan}
         onClose={() => {
-          if (!paywallForced) {
-            setUpgradeModalOpen(false);
-          }
+          setUpgradeModalOpen(false);
         }}
         onPaymentSubmitted={handlePaymentSubmitted}
         onUpgraded={handleUpgraded}
@@ -736,17 +851,29 @@ export default function App() {
       <FirstTimeTourModal
         userId={profile.id}
         role={profile.role === 'lecturer' ? 'lecturer' : 'student'}
-        isOpen={tourOpen && !isPaywallOpen}
+        isOpen={tourOpen && !isPaywallOpen && !isPaymentsOnly}
         onClose={() => setTourOpen(false)}
         onNavigate={(tabKey) => {
           setCourseRoute(null);
           setSection(tabKey as WorkspaceSection);
         }}
-        onPersistDismiss={async (neverShowAgain) => {
+        onPersistDismiss={() => {
+          const dismissedAt = new Date().toISOString();
+          setTourDismissedLocally(profile.id);
+          tourDismissedSessionRef.current.add(profile.id);
           setProfile((current) =>
-            current ? { ...current, tour_dismissed: neverShowAgain } : current
+            current
+              ? {
+                  ...current,
+                  startup_tour_dismissed_at:
+                    current.startup_tour_dismissed_at || dismissedAt,
+                  tour_dismissed: true,
+                }
+              : current
           );
-          await persistTourDismissed(profile.id, neverShowAgain);
+          if (!profile.startup_tour_dismissed_at || profile.tour_dismissed !== true) {
+            void persistTourDismissed(profile.id, dismissedAt);
+          }
         }}
       />
 

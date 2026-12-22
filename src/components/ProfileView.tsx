@@ -42,9 +42,11 @@ import {
   getStoredMarketingOptIn,
 } from '../utils/legalDocs';
 import { computeSubscriptionState } from '../utils/subscription';
+import type { UserEntitlement } from '../utils/entitlements';
 
 interface ProfileViewProps {
   profile: Profile;
+  entitlements?: ReadonlyArray<UserEntitlement> | null;
   onProfileUpdated: (updated: Profile) => void;
   onAccountDeleted?: () => void;
   onReplayTour?: () => void;
@@ -52,6 +54,7 @@ interface ProfileViewProps {
 
 export function ProfileView({
   profile,
+  entitlements,
   onProfileUpdated,
   onAccountDeleted,
   onReplayTour,
@@ -149,7 +152,7 @@ export function ProfileView({
   }, [profile.institution_id, profile.institution_name]);
 
   const availablePrograms = filterProgramsByInstitution(programs, values.institutionId);
-  const subState = computeSubscriptionState(profile);
+  const subState = computeSubscriptionState(profile, Date.now(), entitlements);
   const approvedLecturer = isApprovedLecturer(profile);
 
   const handleInstitutionTextChange = (rawText: string) => {

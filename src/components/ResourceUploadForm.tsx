@@ -19,6 +19,7 @@ import {
   createStudyResource,
   fetchInstitutionsAndPrograms,
   uploadFileToScholarFiles,
+  uploadVideoToSocialHubFiles,
 } from '../lib/supabase';
 import {
   FILE_HUB_CATEGORIES,
@@ -454,7 +455,7 @@ export function ResourceUploadForm({
         if (videoSourceMode === 'uploaded_file') {
           const vf = activeVideoFiles[0];
           setUploadProgress(`Uploading video file (${formatFileSize(vf.size)}): ${vf.name}…`);
-          const uploadedVideo = await uploadFileToScholarFiles({
+          const uploadedVideo = await uploadVideoToSocialHubFiles({
             file: vf,
             institutionShortCode: shortCode,
             courseCode,

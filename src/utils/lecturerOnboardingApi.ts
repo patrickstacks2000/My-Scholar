@@ -12,6 +12,7 @@ import {
 } from './lecturerOnboarding';
 import { cachedAsync, invalidateClientCache, setClientCacheValue } from './clientCache';
 import { resilientFetch, toFriendlyFetchError } from './resilientFetch';
+import { formatStorageUploadError, resolveUploadContentType } from './fileTypes';
 
 async function getAccessToken(): Promise<string> {
   const token = await getSupabaseAccessToken();
@@ -287,16 +288,17 @@ export async function uploadLecturerProofFile(params: {
   const safeName = params.file.name.replace(/[^A-Za-z0-9._-]/g, '_');
   const objectPath = `${params.userId}/${Date.now()}_${safeName}`;
   try {
+    const contentType = resolveUploadContentType(params.file);
     const { error } = await supabase.storage
       .from('lecturer-credentials')
       .upload(objectPath, params.file, {
         cacheControl: '3600',
         upsert: true,
-        contentType: params.file.type || 'application/pdf',
+        contentType,
       });
 
     if (error) {
-      throw new Error(error.message || 'Unable to upload proof document. You can also paste an external https:// link.');
+      throw new Error(formatStorageUploadError('lecturer-credentials', error.message));
     }
     return { path: objectPath, name: params.file.name };
   } catch (uploadErr) {

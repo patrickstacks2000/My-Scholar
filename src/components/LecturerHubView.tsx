@@ -157,6 +157,19 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
     loadHub();
   }, [profile.id, profile.institution_id, profile.program_id]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleUnlocked = (event: Event) => {
+      const detail = (event as CustomEvent<{ entitlement_type?: string }>).detail;
+      if (String(detail?.entitlement_type ?? '').toLowerCase() === 'tuition') {
+        void loadHub();
+        setBookingBanner('Tuition payment verified! Your booking is now unlocked.');
+      }
+    };
+    window.addEventListener('myscholar:entitlement-unlocked', handleUnlocked);
+    return () => window.removeEventListener('myscholar:entitlement-unlocked', handleUnlocked);
+  }, [profile.id]);
+
   const rankedLecturers = useMemo(
     () =>
       rankLecturersForStudent({

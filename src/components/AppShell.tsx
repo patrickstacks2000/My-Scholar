@@ -32,6 +32,11 @@ import {
   computeSubscriptionState,
   type SubscriptionPlanId,
 } from '../utils/subscription';
+import {
+  SUBSCRIPTION_EXPIRED_BANNER,
+  type AccessMode,
+  type UserEntitlement,
+} from '../utils/entitlements';
 import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
 import { BrandLogo } from './BrandLogo';
 import { InitialsAvatar } from './InitialsAvatar';
@@ -65,6 +70,8 @@ interface AppShellProps {
   onOpenAdminPortal?: () => void;
   onOpenLegal?: (docId: LegalDocId) => void;
   onReplayTour?: () => void;
+  entitlements?: ReadonlyArray<UserEntitlement> | null;
+  accessMode?: AccessMode;
   subscriptionBanner?: string | null;
   onDismissBanner?: () => void;
   children: React.ReactNode;
@@ -84,7 +91,7 @@ const SECTION_TITLES: Record<WorkspaceSection, string> = {
   lecturers: 'Lecturer Marketplace',
   teaching: 'Teaching & Ledger',
   upload: 'Upload Study Material',
-  payments: 'Payments & Checkout',
+  payments: 'Payments & Manual Verification',
   lecturer_profile: 'Lecturer Profile',
   profile: 'Academic Profile',
   admin: 'Admin Portal',
@@ -99,17 +106,20 @@ export function AppShell({
   onOpenAdminPortal,
   onOpenLegal,
   onReplayTour,
+  entitlements,
+  accessMode,
   subscriptionBanner,
   onDismissBanner,
   children,
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const subState = computeSubscriptionState(profile);
+  const subState = computeSubscriptionState(profile, Date.now(), entitlements);
   const allowUpload = canUploadResources(profile);
   const showTeachingTab = isApprovedLecturer(profile);
   const isLecturerRole = profile.role === 'lecturer';
   const isUnverifiedLecturer = isLecturerRole && !showTeachingTab;
   const isAdmin = profile.role === 'admin';
+  const isPaymentsOnly = !isAdmin && (accessMode === 'payments_only' || subState.isAccessExpired);
   const openLegal = (docId: LegalDocId) => {
     if (onOpenLegal) {
       onOpenLegal(docId);
@@ -118,7 +128,7 @@ export function AppShell({
     }
   };
 
-  const navItems: Array<{
+  const fullNavItems: Array<{
     id: WorkspaceSection;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
@@ -143,7 +153,7 @@ export function AppShell({
     ...(allowUpload
       ? [{ id: 'upload' as const, label: 'Upload Resource', icon: Upload }]
       : []),
-    { id: 'payments', label: 'Payments & Checkout', icon: CreditCard },
+    { id: 'payments', label: 'Payments & Manual Verification', icon: CreditCard },
     ...(isLecturerRole
       ? [
           {
@@ -160,7 +170,22 @@ export function AppShell({
       : []),
   ];
 
+  // When access_mode === 'payments_only', hide all other workspace tabs except Payments & Manual Verification
+  const navItems: Array<{
+    id: WorkspaceSection;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badgeDot?: boolean;
+  }> = isPaymentsOnly
+    ? [{ id: 'payments', label: 'Payments & Manual Verification', icon: CreditCard }]
+    : fullNavItems;
+
   const handleNavClick = (section: WorkspaceSection) => {
+    if (isPaymentsOnly && section !== 'payments') {
+      onSelectSection('payments');
+      setMobileMenuOpen(false);
+      return;
+    }
     if (section === 'admin' && !isAdmin && onOpenAdminPortal) {
       onOpenAdminPortal();
       setMobileMenuOpen(false);
@@ -239,7 +264,7 @@ export function AppShell({
               </p>
             </div>
           </div>
-          {onReplayTour && (
+          {onReplayTour && !isPaymentsOnly && (
             <button
               type="button"
               onClick={onReplayTour}
@@ -323,7 +348,7 @@ export function AppShell({
                   <p className="truncate text-xs text-slate-500">{roleLabel}</p>
                 </div>
               </div>
-              {onReplayTour && (
+              {onReplayTour && !isPaymentsOnly && (
                 <button
                   type="button"
                   onClick={() => {
@@ -418,27 +443,29 @@ export function AppShell({
                     className="inline-flex items-center gap-1.5 rounded-md border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-medium text-red-800 whitespace-nowrap shrink-0"
                   >
                     <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>Trial Ended</span>
+                    <span>{subState.topBarBadgeLabel}</span>
                   </span>
                   <button
                     type="button"
                     onClick={() => onOpenUpgrade('tier_2')}
                     className="rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
                   >
-                    Subscribe · ZMW 30/mo
+                    {subState.hasExpiredSubscription ? 'Renew · ZMW 30/mo' : 'Subscribe · ZMW 30/mo'}
                   </button>
                 </>
               )}
 
-              <button
-                type="button"
-                onClick={() =>
-                  handleNavClick(activeSection === 'files' ? 'videos' : 'files')
-                }
-                className="hidden md:inline-flex rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
-              >
-                {activeSection === 'files' ? 'Browse Video Hub' : 'Browse File Hub'}
-              </button>
+              {!isPaymentsOnly && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleNavClick(activeSection === 'files' ? 'videos' : 'files')
+                  }
+                  className="hidden md:inline-flex rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+                >
+                  {activeSection === 'files' ? 'Browse Video Hub' : 'Browse File Hub'}
+                </button>
+              )}
             </div>
           </div>
         </header>
@@ -457,6 +484,19 @@ export function AppShell({
                 : 'max-w-6xl mx-auto space-y-6'
             }
           >
+            {isPaymentsOnly && (
+              <div
+                role="alert"
+                data-testid="payments-only-banner"
+                className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs sm:text-sm font-medium text-amber-950"
+              >
+                <AlertCircle
+                  className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <span>{SUBSCRIPTION_EXPIRED_BANNER}</span>
+              </div>
+            )}
             {subscriptionBanner && (
               <div
                 role="status"

@@ -9,24 +9,33 @@ import {
   MessageCircle,
   Smartphone,
 } from 'lucide-react';
-import { submitGeneralPaymentRequest } from '../lib/supabase';
+import {
+  ensurePendingShortCourseEnrollment,
+  submitGeneralPaymentRequest,
+  supabase,
+} from '../lib/supabase';
 import {
   formatPendingVerificationReceipt,
   PAYMENT_CATEGORIES,
   PAYMENT_METHODS,
   validateGeneralPaymentRequest,
   WHATSAPP_PAYMENT_SUPPORT_NUMBER,
+  type CheckoutContext,
   type GeneralPaymentRequest,
   type PaymentCategory,
 } from '../utils/subscription';
 
 interface GeneralPaymentRequestFormProps {
+  checkoutContext?: CheckoutContext;
   defaultAmountZmw?: number;
   defaultCategory?: PaymentCategory;
   defaultPurpose?: string;
   planHint?: string;
   resourceIdHint?: string;
+  resourceTypeHint?: string;
   courseIdHint?: string;
+  enrollmentIdHint?: string;
+  lecturerIdHint?: string;
   defaultPhone?: string | null;
   submitLabel?: string;
   idPrefix?: string;
@@ -36,12 +45,16 @@ interface GeneralPaymentRequestFormProps {
 }
 
 export function GeneralPaymentRequestForm({
+  checkoutContext,
   defaultAmountZmw = 30,
   defaultCategory = 'general',
   defaultPurpose = '',
   planHint,
   resourceIdHint,
+  resourceTypeHint,
   courseIdHint,
+  enrollmentIdHint,
+  lecturerIdHint,
   defaultPhone,
   submitLabel = 'Submit Payment Request',
   idPrefix = 'general-pay',
@@ -50,12 +63,18 @@ export function GeneralPaymentRequestForm({
   onCancel,
 }: GeneralPaymentRequestFormProps) {
   const airtel = PAYMENT_METHODS.airtel_money;
+  const isContextLocked = Boolean(checkoutContext);
+  const resolvedDefaultAmount = checkoutContext ? checkoutContext.amount_zmw : defaultAmountZmw;
+  const resolvedDefaultCategory: PaymentCategory = checkoutContext
+    ? checkoutContext.payment_type
+    : defaultCategory;
+  const resolvedDefaultPurpose = checkoutContext ? checkoutContext.title : defaultPurpose;
 
   const [amountInput, setAmountInput] = useState<string>(
-    defaultAmountZmw > 0 ? String(defaultAmountZmw) : '30'
+    resolvedDefaultAmount > 0 ? String(resolvedDefaultAmount) : '30'
   );
-  const [paymentCategory, setPaymentCategory] = useState<PaymentCategory>(defaultCategory);
-  const [paymentPurpose, setPaymentPurpose] = useState<string>(defaultPurpose);
+  const [paymentCategory, setPaymentCategory] = useState<PaymentCategory>(resolvedDefaultCategory);
+  const [paymentPurpose, setPaymentPurpose] = useState<string>(resolvedDefaultPurpose);
   const [referenceCode, setReferenceCode] = useState<string>('');
   const [payerPhone, setPayerPhone] = useState<string>(defaultPhone ?? '');
   const [copiedNumber, setCopiedNumber] = useState(false);
@@ -64,16 +83,16 @@ export function GeneralPaymentRequestForm({
   const [submittedRequest, setSubmittedRequest] = useState<GeneralPaymentRequest | null>(null);
 
   useEffect(() => {
-    setAmountInput(defaultAmountZmw > 0 ? String(defaultAmountZmw) : '30');
-  }, [defaultAmountZmw]);
+    setAmountInput(resolvedDefaultAmount > 0 ? String(resolvedDefaultAmount) : '30');
+  }, [resolvedDefaultAmount]);
 
   useEffect(() => {
-    setPaymentCategory(defaultCategory);
-  }, [defaultCategory]);
+    setPaymentCategory(resolvedDefaultCategory);
+  }, [resolvedDefaultCategory]);
 
   useEffect(() => {
-    setPaymentPurpose(defaultPurpose);
-  }, [defaultPurpose]);
+    setPaymentPurpose(resolvedDefaultPurpose);
+  }, [resolvedDefaultPurpose]);
 
   const handleCopyNumber = async () => {
     try {
@@ -88,10 +107,16 @@ export function GeneralPaymentRequestForm({
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     const trimmedRef = referenceCode.trim();
+    const effectiveAmount = checkoutContext ? checkoutContext.amount_zmw : Number(amountInput);
+    const effectiveCategory: PaymentCategory = checkoutContext
+      ? checkoutContext.payment_type
+      : paymentCategory;
+    const effectivePurpose = checkoutContext ? checkoutContext.title : paymentPurpose;
+
     const validationErr = validateGeneralPaymentRequest({
-      amountZmw: amountInput,
-      paymentPurpose,
-      paymentCategory,
+      amountZmw: effectiveAmount,
+      paymentPurpose: effectivePurpose,
+      paymentCategory: effectiveCategory,
       referenceCode: trimmedRef,
     });
     if (validationErr) {
@@ -99,17 +124,50 @@ export function GeneralPaymentRequestForm({
       return;
     }
 
+    const effectivePlan =
+      effectiveCategory === 'short_course'
+        ? 'short_course'
+        : effectiveCategory === 'paid_material'
+          ? 'paid_material'
+          : checkoutContext?.plan ??
+            planHint ??
+            (effectiveCategory === 'subscription' ? 'subscription' : effectiveCategory);
+
     setSubmitting(true);
     setErrorMessage(null);
     try {
+      const targetCourseId = checkoutContext?.course_id ?? courseIdHint;
+      let resolvedEnrollmentId = checkoutContext?.enrollment_id ?? enrollmentIdHint ?? undefined;
+
+      if (effectiveCategory === 'short_course' && targetCourseId && !resolvedEnrollmentId) {
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+        if (user?.id) {
+          const pending = await ensurePendingShortCourseEnrollment({
+            userId: user.id,
+            courseId: targetCourseId,
+            amountZmw: effectiveAmount,
+          });
+          if (pending?.id) {
+            resolvedEnrollmentId = pending.id;
+          }
+        }
+      }
+
       const request = await submitGeneralPaymentRequest({
-        amountZmw: Number(amountInput),
-        paymentPurpose,
-        paymentCategory,
+        amountZmw: effectiveAmount,
+        paymentPurpose: effectivePurpose,
+        paymentCategory: effectiveCategory,
+        paymentType: effectiveCategory,
         referenceCode: trimmedRef,
-        plan: planHint,
-        resourceId: resourceIdHint,
-        courseId: courseIdHint,
+        plan: effectivePlan,
+        resourceType: checkoutContext?.resource_type ?? resourceTypeHint,
+        resourceId: checkoutContext?.resource_id ?? resourceIdHint,
+        courseId: targetCourseId,
+        enrollmentId: resolvedEnrollmentId,
+        lecturerId: checkoutContext?.lecturer_id ?? lecturerIdHint,
+        targetTitle: checkoutContext?.title ?? effectivePurpose,
         payerPhone: payerPhone.trim() || undefined,
       });
       setSubmittedRequest(request);
@@ -247,6 +305,16 @@ export function GeneralPaymentRequestForm({
         </p>
       </div>
 
+      {isContextLocked && checkoutContext && (
+        <div
+          data-testid={`${idPrefix}-locked-context`}
+          className="rounded-lg border border-[#1E3A5F]/20 bg-[#1E3A5F]/5 px-3.5 py-2.5 text-xs text-[#1E3A5F]"
+        >
+          <span className="font-semibold">Locked checkout target:</span>{' '}
+          <span>{checkoutContext.title}</span>
+        </div>
+      )}
+
       {/* General Payment Request Fields */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
@@ -262,11 +330,12 @@ export function GeneralPaymentRequestForm({
             min="0.01"
             step="0.01"
             required
-            disabled={submitting}
+            disabled={submitting || isContextLocked}
+            readOnly={isContextLocked}
             value={amountInput}
             onChange={(e) => setAmountInput(e.target.value)}
             placeholder="e.g. 30"
-            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono tabular-nums text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono tabular-nums text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20 disabled:bg-slate-50"
           />
         </div>
 
@@ -279,7 +348,7 @@ export function GeneralPaymentRequestForm({
           </label>
           <select
             id={`${idPrefix}-category`}
-            disabled={submitting || lockCategory}
+            disabled={submitting || lockCategory || isContextLocked}
             value={paymentCategory}
             onChange={(e) => setPaymentCategory(e.target.value as PaymentCategory)}
             className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20 disabled:bg-slate-50"
@@ -304,11 +373,12 @@ export function GeneralPaymentRequestForm({
           id={`${idPrefix}-purpose`}
           type="text"
           required
-          disabled={submitting}
+          disabled={submitting || isContextLocked}
+          readOnly={isContextLocked}
           value={paymentPurpose}
           onChange={(e) => setPaymentPurpose(e.target.value)}
           placeholder="e.g. MyScholar Monthly Subscription, FIN-101 Short Course, or Custom Support"
-          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20 disabled:bg-slate-50"
         />
       </div>
 

@@ -25,6 +25,7 @@ import {
 import {
   askKuzipa,
   createLecturerShortCourse,
+  ensurePendingShortCourseEnrollment,
   fetchMyShortCourseEnrollments,
   fetchShortCourses,
   generateShortCourseSlides,
@@ -68,7 +69,7 @@ import {
 import { downloadProtectedWorkbookPdf } from '../utils/courseStudioApi';
 import { hasRealWorkbookContent } from '../utils/workbookPdf';
 import { CatalogAssessmentsPanel } from './CatalogAssessmentsPanel';
-import { formatPendingVerificationReceipt } from '../utils/subscription';
+import { formatPendingVerificationReceipt, type CheckoutContext } from '../utils/subscription';
 import { formatZmw } from '../utils/tuition';
 import {
   KUZIPA_AI_MICRO_NOTICE,
@@ -123,6 +124,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
 
   // Enrollment modal
   const [enrollTarget, setEnrollTarget] = useState<ShortCourse | null>(null);
+  const [enrollContext, setEnrollContext] = useState<CheckoutContext | null>(null);
 
   // Classroom / Slide Deck view
   const [activeCourseId, setActiveCourseId] = useState<string | null>(null);
@@ -198,6 +200,38 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
     loadData();
   }, [profile.id]);
 
+  // Auto-unlock short course immediately when Realtime entitlement or enrollment arrives
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleUnlock = (event: Event) => {
+      const detail = (event as CustomEvent<{ entitlement_type?: string; target_id?: string }>).detail;
+      if (event.type === 'myscholar:entitlement-unlocked') {
+        if (String(detail?.entitlement_type ?? '').toLowerCase() !== 'short_course') {
+          return;
+        }
+      }
+      void fetchMyShortCourseEnrollments(profile.id)
+        .then((nextRows) => {
+          setEnrollments(nextRows);
+          if (detail?.target_id && enrollTarget?.id === detail.target_id) {
+            setEnrollTarget(null);
+            setEnrollContext(null);
+            setActiveCourseId(detail.target_id);
+            setNoticeMessage('Payment verified! Your short course is now unlocked.');
+          }
+        })
+        .catch(() => {
+          // ignore transient reload failure
+        });
+    };
+    window.addEventListener('myscholar:entitlement-unlocked', handleUnlock);
+    window.addEventListener('myscholar:enrollment-updated', handleUnlock);
+    return () => {
+      window.removeEventListener('myscholar:entitlement-unlocked', handleUnlock);
+      window.removeEventListener('myscholar:enrollment-updated', handleUnlock);
+    };
+  }, [profile.id, enrollTarget]);
+
   const enrollmentByCourseId = useMemo(() => {
     return new Map(enrollments.map((e) => [e.course_id, e]));
   }, [enrollments]);
@@ -253,7 +287,38 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
   const handleOpenEnrollment = (course: ShortCourse) => {
     setErrorMessage(null);
     setNoticeMessage(null);
+    const baseContext: CheckoutContext = {
+      payment_type: 'short_course',
+      plan: 'short_course',
+      course_id: course.id,
+      enrollment_id: null,
+      lecturer_id: course.lecturer_id ?? null,
+      title: `Short Course Enrollment: ${course.title}`,
+      amount_zmw: Number(course.price_zmw),
+    };
     setEnrollTarget(course);
+    setEnrollContext(baseContext);
+    void ensurePendingShortCourseEnrollment({
+      userId: profile.id,
+      courseId: course.id,
+      amountZmw: Number(course.price_zmw),
+    })
+      .then((pending) => {
+        if (pending?.id) {
+          setEnrollContext((current) =>
+            current && current.course_id === course.id
+              ? { ...current, enrollment_id: pending.id }
+              : current
+          );
+        }
+      })
+      .catch((err) => {
+        setErrorMessage(
+          err instanceof Error
+            ? err.message
+            : 'Unable to prepare short course enrollment.'
+        );
+      });
   };
 
   const handleToggleModuleComplete = async (mod: ShortCourseModule) => {
@@ -1774,7 +1839,10 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
               <button
                 type="button"
                 aria-label="Close enrollment dialog"
-                onClick={() => setEnrollTarget(null)}
+                onClick={() => {
+                  setEnrollTarget(null);
+                  setEnrollContext(null);
+                }}
                 className="p-2 rounded-lg text-slate-500 hover:bg-slate-100"
               >
                 <X className="h-4 w-4" />
@@ -1790,14 +1858,23 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
               </div>
 
               <GeneralPaymentRequestForm
-                defaultAmountZmw={Number(enrollTarget.price_zmw)}
-                defaultCategory="short_course"
-                defaultPurpose={`Short Course Enrollment: ${enrollTarget.title}`}
-                planHint={`short_course:${enrollTarget.id}`}
+                checkoutContext={
+                  enrollContext ?? {
+                    payment_type: 'short_course',
+                    plan: 'short_course',
+                    course_id: enrollTarget.id,
+                    lecturer_id: enrollTarget.lecturer_id ?? null,
+                    title: `Short Course Enrollment: ${enrollTarget.title}`,
+                    amount_zmw: Number(enrollTarget.price_zmw),
+                  }
+                }
                 defaultPhone={profile.phone_number}
                 submitLabel={`Submit Payment (${formatZmw(enrollTarget.price_zmw)})`}
                 idPrefix="enroll"
-                onCancel={() => setEnrollTarget(null)}
+                onCancel={() => {
+                  setEnrollTarget(null);
+                  setEnrollContext(null);
+                }}
                 onSubmitted={(submitted) => {
                   setNoticeMessage(
                     formatPendingVerificationReceipt(

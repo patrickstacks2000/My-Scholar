@@ -107,6 +107,24 @@ export function FileHubView({ profile }: FileHubViewProps) {
   const [viewerResource, setViewerResource] = useState<Resource | null>(null);
   const [activeAttachmentIndex, setActiveAttachmentIndex] = useState(0);
   const [unlockModalResource, setUnlockModalResource] = useState<Resource | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleUnlocked = (event: Event) => {
+      const detail = (event as CustomEvent<{ entitlement_type?: string; target_id?: string }>).detail;
+      const kind = String(detail?.entitlement_type ?? '').toLowerCase();
+      const targetId = String(detail?.target_id ?? '').trim();
+      if ((kind === 'paid_material' || kind === 'material') && targetId) {
+        if (unlockModalResource?.id === targetId) {
+          const unlockedTitle = unlockModalResource.title;
+          setUnlockModalResource(null);
+          setAccessNotice(`"${unlockedTitle}" is now unlocked! Click to open immediately.`);
+        }
+      }
+    };
+    window.addEventListener('myscholar:entitlement-unlocked', handleUnlocked);
+    return () => window.removeEventListener('myscholar:entitlement-unlocked', handleUnlocked);
+  }, [unlockModalResource]);
   const [checkingAccessId, setCheckingAccessId] = useState<string | null>(null);
   const [accessNotice, setAccessNotice] = useState<string | null>(null);
 
@@ -1194,15 +1212,18 @@ export function FileHubView({ profile }: FileHubViewProps) {
             </div>
             <div className="p-5 max-h-[82vh] overflow-y-auto">
               <GeneralPaymentRequestForm
-                defaultCategory="paid_material"
-                lockCategory={true}
-                defaultAmountZmw={Number(unlockModalResource.price_zmw ?? 0)}
-                defaultPurpose={`Paid Material Unlock: ${unlockModalResource.title}`}
-                resourceIdHint={unlockModalResource.id}
+                checkoutContext={{
+                  payment_type: 'paid_material',
+                  plan: `paid_material:${unlockModalResource.id}`,
+                  resource_type: 'file',
+                  resource_id: unlockModalResource.id,
+                  title: `Paid Material Unlock: ${unlockModalResource.title}`,
+                  amount_zmw: Number(unlockModalResource.price_zmw ?? 0),
+                }}
                 onSubmitted={() => {
                   setUnlockModalResource(null);
                   setAccessNotice(
-                    `Payment submitted for "${unlockModalResource.title}". Access unlocks once Admin verifies your Reference / SMS Code.`
+                    `Pending Manual Verification — Payment submitted for "${unlockModalResource.title}". Access unlocks automatically once verified.`
                   );
                 }}
               />

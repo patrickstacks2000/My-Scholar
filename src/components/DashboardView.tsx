@@ -64,15 +64,17 @@ import {
   type WeeklyStudyTopic,
 } from '../utils/studyCalendar';
 import { computeSubscriptionState } from '../utils/subscription';
+import type { UserEntitlement } from '../utils/entitlements';
 import type { WorkspaceSection } from './AppShell';
 import { UploadResourceModal } from './UploadResourceModal';
 
 interface DashboardViewProps {
   profile: Profile;
+  entitlements?: ReadonlyArray<UserEntitlement> | null;
   onNavigate: (section: WorkspaceSection) => void;
 }
 
-export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
+export function DashboardView({ profile, entitlements, onNavigate }: DashboardViewProps) {
   const [resources, setResources] = useState<Resource[]>([]);
   const [allInstitutions, setAllInstitutions] = useState<Institution[]>([]);
   const [institution, setInstitution] = useState<Institution | null>(null);
@@ -165,7 +167,7 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
   }, [resources, allInstitutions, profile, savedCourses]);
   const fileResources = realResources.filter((r) => r.hub_type === 'file');
   const videoResources = realResources.filter((r) => r.hub_type === 'video');
-  const subState = computeSubscriptionState(profile);
+  const subState = computeSubscriptionState(profile, Date.now(), entitlements);
 
   const analytics = useMemo(
     () =>

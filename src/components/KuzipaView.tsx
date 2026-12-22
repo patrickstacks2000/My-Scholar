@@ -56,6 +56,7 @@ import {
 } from '../utils/kuzipa';
 import { stripMarkdownForSpeech } from '../utils/kuzipaVoice';
 import { computeSubscriptionState } from '../utils/subscription';
+import type { UserEntitlement } from '../utils/entitlements';
 import { extractPdfText } from '../utils/pdfExtractor';
 import type { GroundingSource } from '../utils/grounding';
 import { useAiCooldown } from '../utils/rateLimit';
@@ -64,6 +65,7 @@ import { MarkdownContent } from './MarkdownContent';
 
 interface KuzipaViewProps {
   profile: Profile;
+  entitlements?: ReadonlyArray<UserEntitlement> | null;
 }
 
 interface PendingAttachment extends KuzipaAttachmentPayload {
@@ -149,7 +151,7 @@ function fileToBase64(file: File): Promise<{ dataUrl: string; base64: string }> 
   });
 }
 
-export function KuzipaView({ profile }: KuzipaViewProps) {
+export function KuzipaView({ profile, entitlements }: KuzipaViewProps) {
   const [mode, setMode] = useState<KuzipaMode>('study_router');
   const [activeTab, setActiveTab] = useState<KuzipaActiveTab>('study_router');
   const [useGoogleSearch, setUseGoogleSearch] = useState(false);
@@ -273,7 +275,7 @@ export function KuzipaView({ profile }: KuzipaViewProps) {
   }, [input]);
 
   const { isCoolingDown, cooldownSeconds, startCooldown } = useAiCooldown(3000);
-  const subState = computeSubscriptionState(profile);
+  const subState = computeSubscriptionState(profile, Date.now(), entitlements);
   const speechRecognitionSupported = Boolean(getSpeechRecognitionCtor());
   const speechSynthesisSupported =
     typeof window !== 'undefined' && 'speechSynthesis' in window;

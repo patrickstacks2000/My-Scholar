@@ -49,6 +49,7 @@ export interface Profile {
   enrolled_courses?: ProfileCourseEntry[] | null;
   teachable_courses?: ProfileCourseEntry[] | null;
   subscription_tier: string | null;
+  subscription_status?: 'active' | 'trial' | 'expired' | 'revoked' | 'none' | string | null;
   trial_ends_at?: string | null;
   subscription_ends_at?: string | null;
   qualifications: string | null;
@@ -81,6 +82,7 @@ export interface Profile {
   marketing_opt_in?: boolean | null;
   whatsapp_reminders_opt_in?: boolean | null;
   tour_dismissed?: boolean | null;
+  startup_tour_dismissed_at?: string | null;
   created_at?: string | null;
 }
 

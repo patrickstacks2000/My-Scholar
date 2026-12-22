@@ -29,16 +29,25 @@ import {
   createStudyGroup,
   deleteSocialComment,
   toggleSocialPostReaction,
-  fetchLecturerDirectoryData,
+  fetchDirectoryProfiles,
+  fetchPeerConnections,
   fetchSocialComments,
   fetchSocialPosts,
   fetchStudyGroups,
   joinStudyGroup,
   leaveStudyGroup,
   reportFlaggedSocialPost,
+  respondToPeerRequest,
+  sendPeerRequest,
   uploadSocialHubFile,
   supabase,
+  type DirectoryProfile,
+  type PeerConnection,
 } from '../lib/supabase';
+import {
+  derivePeerRelationshipStatus,
+  type PeerRelationshipStatus,
+} from '../utils/fileTypes';
 import type { Profile } from '../utils/academic';
 import {
   validateSocialPostForm,
@@ -72,7 +81,12 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
   const [targetPeerIdForDm, setTargetPeerIdForDm] = useState<string | null>(null);
   const [posts, setPosts] = useState<SocialPost[]>([]);
   const [studyGroups, setStudyGroups] = useState<StudyGroup[]>([]);
-  const [peers, setPeers] = useState<Profile[]>([]);
+  const [studyRoomCount, setStudyRoomCount] = useState<number | null>(null);
+  const [peers, setPeers] = useState<DirectoryProfile[]>([]);
+  const [peerConnections, setPeerConnections] = useState<PeerConnection[]>([]);
+  const [directorySubTab, setDirectorySubTab] = useState<'friends' | 'find'>('friends');
+  const [directorySearch, setDirectorySearch] = useState('');
+  const [peerActionId, setPeerActionId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
@@ -119,14 +133,16 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
     setLoading(true);
     setErrorMessage(null);
     try {
-      const [postRows, groupRows, lectDirectory] = await Promise.all([
+      const [postRows, groupRows, directoryRows, connectionRows] = await Promise.all([
         fetchSocialPosts().catch(() => []),
         fetchStudyGroups(profile.id).catch(() => []),
-        fetchLecturerDirectoryData().catch(() => ({ lecturers: [], courses: [] })),
+        fetchDirectoryProfiles(profile.id).catch(() => []),
+        fetchPeerConnections(profile.id).catch(() => []),
       ]);
       setPosts(postRows);
       setStudyGroups(groupRows);
-      setPeers(lectDirectory.lecturers.filter((l) => l.id !== profile.id));
+      setPeers(directoryRows);
+      setPeerConnections(connectionRows);
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load Social Hub data.'
@@ -158,6 +174,96 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
       return true;
     });
   }, [studyGroups]);
+
+  const connectionByPeerId = useMemo(() => {
+    const map = new Map<string, PeerConnection>();
+    for (const conn of peerConnections) {
+      const otherId = conn.requester_id === profile.id ? conn.recipient_id : conn.requester_id;
+      if (!otherId || conn.status === 'declined') continue;
+      map.set(otherId, conn);
+    }
+    return map;
+  }, [peerConnections, profile.id]);
+
+  const peerStatusByUserId = useMemo(() => {
+    const statusMap: Record<string, PeerRelationshipStatus> = {};
+    for (const peer of peers) {
+      statusMap[peer.id] = derivePeerRelationshipStatus(peerConnections, profile.id, peer.id);
+    }
+    for (const conn of peerConnections) {
+      const otherId = conn.requester_id === profile.id ? conn.recipient_id : conn.requester_id;
+      if (!otherId || statusMap[otherId]) continue;
+      statusMap[otherId] = derivePeerRelationshipStatus(peerConnections, profile.id, otherId);
+    }
+    return statusMap;
+  }, [peers, peerConnections, profile.id]);
+
+  const acceptedPeers = useMemo(() => {
+    return peers.filter((peer) => peerStatusByUserId[peer.id] === 'accepted');
+  }, [peers, peerStatusByUserId]);
+
+  const incomingRequests = useMemo(() => {
+    return peers
+      .map((peer) => {
+        const conn = connectionByPeerId.get(peer.id);
+        if (!conn || conn.status !== 'pending' || conn.recipient_id !== profile.id) {
+          return null;
+        }
+        return { peer, connection: conn };
+      })
+      .filter((entry): entry is { peer: DirectoryProfile; connection: PeerConnection } => Boolean(entry));
+  }, [peers, connectionByPeerId, profile.id]);
+
+  const filteredFindPeers = useMemo(() => {
+    const q = directorySearch.trim().toLowerCase();
+    if (!q) return peers;
+    return peers.filter((peer) => {
+      const haystack = [
+        peer.full_name ?? '',
+        peer.username ?? '',
+        peer.institution_name ?? '',
+        peer.program_name ?? '',
+        peer.role ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [peers, directorySearch]);
+
+  const handleSendPeerRequest = async (peerId: string) => {
+    setPeerActionId(peerId);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const created = await sendPeerRequest(profile.id, peerId);
+      setPeerConnections((prev) => [created, ...prev]);
+      setNoticeMessage('Peer request sent.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to send peer request.');
+    } finally {
+      setPeerActionId(null);
+    }
+  };
+
+  const handleRespondPeerRequest = async (
+    connectionId: string,
+    peerId: string,
+    status: 'accepted' | 'declined'
+  ) => {
+    setPeerActionId(peerId);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const updated = await respondToPeerRequest(connectionId, status);
+      setPeerConnections((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      setNoticeMessage(status === 'accepted' ? 'Peer request accepted.' : 'Peer request declined.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to update peer request.');
+    } finally {
+      setPeerActionId(null);
+    }
+  };
 
   const handleSelectFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -485,7 +591,7 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
               : 'border-transparent text-slate-500 hover:text-slate-900'
           }`}
         >
-          Study Rooms &amp; Battles
+          Study Rooms &amp; Battles{studyRoomCount !== null ? ` (${studyRoomCount})` : ''}
         </button>
         <button
           type="button"
@@ -517,7 +623,13 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
         </button>
       </div>
 
-      {subTab === 'study_rooms' && <PeerStudyRoomsView />}
+      {subTab === 'study_rooms' && (
+        <PeerStudyRoomsView
+          currentUserId={profile.id}
+          currentUserName={profile.full_name || profile.username || 'You'}
+          onRoomCountChange={setStudyRoomCount}
+        />
+      )}
 
       {/* Sub-Tab 1: Feed & Shared Links */}
       {subTab === 'feed' && (
@@ -993,28 +1105,230 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
       {/* Sub-Tab 3: Peer & Lecturer Directory */}
       {subTab === 'directory' && (
         <div className="space-y-4">
-          <div className="bg-white border border-slate-200 rounded-xl p-4">
-            <h2 className="font-display text-base font-semibold text-slate-900">
-              Course-Matched Peers &amp; Lecturers
-            </h2>
-            <p className="text-xs text-slate-600">
-              Connect with fellow students and verified faculty in your institution and degree program.
-            </p>
+          <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900">
+                  Peer &amp; Lecturer Directory
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Connect with registered students and lecturers across My Scholar (admins excluded).
+                </p>
+              </div>
+
+              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1">
+                <button
+                  type="button"
+                  onClick={() => setDirectorySubTab('friends')}
+                  className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    directorySubTab === 'friends'
+                      ? 'bg-white text-[#1E3A5F] shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Friends / Peers ({acceptedPeers.length + incomingRequests.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDirectorySubTab('find')}
+                  className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    directorySubTab === 'find'
+                      ? 'bg-white text-[#1E3A5F] shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Find Friends ({peers.length})
+                </button>
+              </div>
+            </div>
+
+            {directorySubTab === 'find' && (
+              <div className="relative">
+                <Search
+                  className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={directorySearch}
+                  onChange={(e) => setDirectorySearch(e.target.value)}
+                  placeholder="Search students or lecturers by name, @username, institution, or program…"
+                  className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-2 text-xs text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                />
+              </div>
+            )}
           </div>
 
-          {peers.length === 0 ? (
+          {directorySubTab === 'friends' ? (
+            <div className="space-y-4">
+              {incomingRequests.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                    Incoming Peer Requests ({incomingRequests.length})
+                  </h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {incomingRequests.map(({ peer, connection }) => {
+                      const displayName = peer.full_name || peer.username;
+                      const isLect = peer.role === 'lecturer';
+                      const busy = peerActionId === peer.id;
+                      return (
+                        <div
+                          key={connection.id}
+                          className="bg-amber-50/60 border border-amber-200 rounded-xl p-4 flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h4 className="font-display text-sm font-semibold text-slate-900 truncate">
+                                {displayName}
+                              </h4>
+                              <span className="inline-flex items-center rounded-md bg-white border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700 shrink-0">
+                                {isLect ? 'Lecturer' : 'Student'}
+                              </span>
+                              {peer.is_marketplace_player && (
+                                <span className="inline-flex items-center rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-medium text-blue-800 shrink-0">
+                                  Marketplace Player
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 text-xs text-slate-600 truncate">
+                              @{peer.username}
+                              {peer.institution_name ? ` · ${peer.institution_name}` : ''}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleRespondPeerRequest(connection.id, peer.id, 'accepted')}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                            >
+                              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                              <span>Accept</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleRespondPeerRequest(connection.id, peer.id, 'declined')}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                            >
+                              <span>Decline</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {acceptedPeers.length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
+                  <Users className="h-8 w-8 text-slate-300 mx-auto mb-2" aria-hidden="true" />
+                  <h3 className="text-sm font-medium text-slate-900">
+                    {incomingRequests.length > 0
+                      ? 'No accepted peers yet'
+                      : 'No connected friends or peers yet'}
+                  </h3>
+                  <p className="mt-1 text-xs text-slate-600">
+                    Switch to Find Friends to browse registered students and lecturers and send peer requests.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setDirectorySubTab('find')}
+                    className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-semibold text-white hover:bg-[#162C49]"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Find Friends</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {acceptedPeers.map((peer) => {
+                    const displayName = peer.full_name || peer.username;
+                    const isLect = peer.role === 'lecturer';
+                    return (
+                      <div
+                        key={peer.id}
+                        className="bg-white border border-slate-200 rounded-xl p-5 flex items-center justify-between gap-4 shadow-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h3 className="font-display text-base font-semibold text-slate-900 truncate">
+                              {displayName}
+                            </h3>
+                            {isLect ? (
+                              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs font-medium text-emerald-800 shrink-0">
+                                <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                                <span>{peer.lecturer_verified ? 'Verified Lecturer' : 'Lecturer'}</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200 px-2 py-0.5 text-xs font-medium text-slate-700 shrink-0">
+                                Student
+                              </span>
+                            )}
+                            {peer.is_marketplace_player && (
+                              <span className="inline-flex items-center rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-xs font-medium text-blue-800 shrink-0">
+                                Marketplace Player
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-1 text-xs text-slate-600 truncate">
+                            <span className="font-mono">@{peer.username}</span>
+                            {peer.institution_name ? ` · ${peer.institution_name}` : ''}
+                            {peer.qualifications ? ` · ${peer.qualifications}` : ''}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTargetPeerIdForDm(peer.id);
+                              setSubTab('inbox');
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-600 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 whitespace-nowrap"
+                          >
+                            <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Message</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => prefillPostWithPeer(peer)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+                          >
+                            <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Share</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : filteredFindPeers.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
               <Users className="h-8 w-8 text-slate-300 mx-auto mb-2" aria-hidden="true" />
-              <h3 className="text-sm font-medium text-slate-900">No other peers listed yet</h3>
+              <h3 className="text-sm font-medium text-slate-900">
+                {directorySearch.trim()
+                  ? 'No members match your search'
+                  : 'No other non-admin members found yet'}
+              </h3>
               <p className="mt-1 text-xs text-slate-600">
-                Active students and lecturers on My Scholar appear here automatically.
+                Registered students and lecturers on My Scholar appear here automatically.
               </p>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {peers.map((peer) => {
+              {filteredFindPeers.map((peer) => {
                 const displayName = peer.full_name || peer.username;
                 const isLect = peer.role === 'lecturer';
+                const conn = connectionByPeerId.get(peer.id);
+                const status = peerStatusByUserId[peer.id] ?? 'none';
+                const isAccepted = status === 'accepted';
+                const isOutgoingPending = status === 'pending_sent';
+                const isIncomingPending = status === 'pending_received';
+                const busy = peerActionId === peer.id;
 
                 return (
                   <div
@@ -1022,48 +1336,91 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                     className="bg-white border border-slate-200 rounded-xl p-5 flex items-center justify-between gap-4 shadow-xs"
                   >
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <h3 className="font-display text-base font-semibold text-slate-900 truncate">
                           {displayName}
                         </h3>
                         {isLect ? (
                           <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs font-medium text-emerald-800 shrink-0">
                             <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                            <span>Verified Lecturer</span>
+                            <span>{peer.lecturer_verified ? 'Verified Lecturer' : 'Lecturer'}</span>
                           </span>
                         ) : (
                           <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200 px-2 py-0.5 text-xs font-medium text-slate-700 shrink-0">
                             Student
                           </span>
                         )}
+                        {peer.is_marketplace_player && (
+                          <span className="inline-flex items-center rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-xs font-medium text-blue-800 shrink-0">
+                            Marketplace Player
+                          </span>
+                        )}
                       </div>
-                      <p className="mt-1 text-xs text-slate-600">
+                      <p className="mt-1 text-xs text-slate-600 truncate">
                         <span className="font-mono">@{peer.username}</span>
                         {peer.institution_name ? ` · ${peer.institution_name}` : ''}
+                        {peer.program_name ? ` · ${peer.program_name}` : ''}
                         {peer.qualifications ? ` · ${peer.qualifications}` : ''}
                       </p>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTargetPeerIdForDm(peer.id);
-                          setSubTab('inbox');
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-blue-600 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 whitespace-nowrap"
-                      >
-                        <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Message</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => prefillPostWithPeer(peer)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
-                      >
-                        <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Share in Feed</span>
-                      </button>
+                    <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+                      {isAccepted ? (
+                        <>
+                          <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-xs font-medium text-emerald-800">
+                            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Peer</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTargetPeerIdForDm(peer.id);
+                              setSubTab('inbox');
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-600 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 whitespace-nowrap"
+                          >
+                            <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Message</span>
+                          </button>
+                        </>
+                      ) : isOutgoingPending ? (
+                        <span className="inline-flex items-center rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-xs font-medium text-amber-800">
+                          Pending Sent
+                        </span>
+                      ) : isIncomingPending && conn ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleRespondPeerRequest(conn.id, peer.id, 'accepted')}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                          >
+                            <span>Accept</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleRespondPeerRequest(conn.id, peer.id, 'declined')}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                          >
+                            <span>Decline</span>
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleSendPeerRequest(peer.id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#1E3A5F] px-3 py-2 text-xs font-semibold text-white hover:bg-[#162C49] disabled:opacity-60 whitespace-nowrap"
+                        >
+                          {busy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>Add Peer</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -1079,6 +1436,8 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
           currentUserId={profile.id}
           getAccessToken={getSocialHubAccessToken}
           initialRecipientId={targetPeerIdForDm ?? undefined}
+          peerStatusByUserId={peerStatusByUserId}
+          onSendPeerRequest={handleSendPeerRequest}
           onUnreadChange={setDmUnreadCount}
         />
       )}

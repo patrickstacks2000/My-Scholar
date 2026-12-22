@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock3, Download, Lock, Send, Sparkles } from 'lucide-react';
-import { askKuzipa as askKuzipaService } from '../lib/supabase';
+import { askKuzipa as askKuzipaService, ensurePendingShortCourseEnrollment } from '../lib/supabase';
 import type { Profile } from '../utils/academic';
 import {
   courseApi,
@@ -56,8 +56,21 @@ interface ActiveAttempt {
   assessment: StudioAssessment & { questions: StudioQuestion[] };
 }
 
-export function CoursePlayerView({ slug, profile }: { slug: string; profile: Profile }) {
+export function CoursePlayerView({
+  slug,
+  profile,
+  paymentsOnly = false,
+  activeShortCourseIds = [],
+  onReturnToPayments,
+}: {
+  slug: string;
+  profile: Profile;
+  paymentsOnly?: boolean;
+  activeShortCourseIds?: string[];
+  onReturnToPayments?: () => void;
+}) {
   const [course, setCourse] = useState<PlayerCourse | null>(null);
+  const [pendingEnrollmentId, setPendingEnrollmentId] = useState<string | null>(null);
   const [activeModule, setActiveModule] = useState(0);
   const [activeSlideIndex, setActiveSlideIndex] = useState(0);
   const [showSpeakerNotes, setShowSpeakerNotes] = useState(false);
@@ -82,8 +95,28 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
       const { course: found } = await courseApi<{ course: PlayerCourse }>(
         `/api/short-courses?slug=${encodeURIComponent(slug)}`,
       );
+      if (
+        paymentsOnly &&
+        profile.role !== 'admin' &&
+        !found.enrolled &&
+        !activeShortCourseIds.includes(found.id)
+      ) {
+        onReturnToPayments?.();
+        return;
+      }
       setCourse(found);
       setActiveModule((current) => Math.min(current, Math.max(0, found.modules.length - 1)));
+      if (!found.enrolled) {
+        void ensurePendingShortCourseEnrollment({
+          userId: profile.id,
+          courseId: found.id,
+          amountZmw: Number(found.price_zmw),
+        }).then((pending) => {
+          if (pending?.id) {
+            setPendingEnrollmentId(pending.id);
+          }
+        });
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Unable to load course.');
     } finally {
@@ -94,6 +127,26 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
   useEffect(() => {
     void loadCourse();
   }, [slug, profile.id]);
+
+  // Immediately unlock course when Realtime entitlement or enrollment updates arrive
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleUnlocked = (event: Event) => {
+      const detail = (event as CustomEvent<{ entitlement_type?: string; target_id?: string }>).detail;
+      if (event.type === 'myscholar:entitlement-unlocked') {
+        if (String(detail?.entitlement_type ?? '').toLowerCase() !== 'short_course') return;
+        if (detail?.target_id && course?.id && detail.target_id !== course.id) return;
+      }
+      void loadCourse();
+      setNotice('Short course payment verified! All modules are now unlocked.');
+    };
+    window.addEventListener('myscholar:entitlement-unlocked', handleUnlocked);
+    window.addEventListener('myscholar:enrollment-updated', handleUnlocked);
+    return () => {
+      window.removeEventListener('myscholar:entitlement-unlocked', handleUnlocked);
+      window.removeEventListener('myscholar:enrollment-updated', handleUnlocked);
+    };
+  }, [course?.id, slug, profile.id]);
 
   const currentModule = course?.modules[activeModule] ?? null;
   const currentSlides = currentModule?.slides ?? [];
@@ -411,10 +464,14 @@ export function CoursePlayerView({ slug, profile }: { slug: string; profile: Pro
                 <p className="mx-auto mt-2 max-w-lg text-sm text-slate-600">Enroll for ZMW {course.price_zmw} to access the remaining course materials and assessments. Monthly ZMW 30 subscriptions do not unlock paid short courses.</p>
                 <div className="mx-auto mt-5 max-w-lg text-left">
                   <GeneralPaymentRequestForm
-                    defaultAmountZmw={Number(course.price_zmw)}
-                    defaultCategory="short_course"
-                    defaultPurpose={`Short Course Enrollment: ${course.title}`}
-                    planHint={`short_course:${course.id}`}
+                    checkoutContext={{
+                      payment_type: 'short_course',
+                      plan: 'short_course',
+                      course_id: course.id,
+                      enrollment_id: pendingEnrollmentId,
+                      title: `Short Course Enrollment: ${course.title}`,
+                      amount_zmw: Number(course.price_zmw),
+                    }}
                     defaultPhone={profile.phone_number}
                     submitLabel="Submit Payment for Verification"
                     idPrefix="player-enroll"

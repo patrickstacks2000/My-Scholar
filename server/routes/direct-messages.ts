@@ -49,23 +49,93 @@ function sanitizeProfile(row: Record<string, unknown> | null | undefined): Sanit
   };
 }
 
+function isUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+function isMissingRelationOrColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return (
+    err.code === '42P01' ||
+    err.code === '42703' ||
+    err.code === 'PGRST204' ||
+    err.code === 'PGRST205'
+  );
+}
+
+function logDmError(
+  route: string,
+  table: string,
+  err: { code?: string; message?: string; details?: string; hint?: string } | unknown,
+  authPresent: boolean
+): void {
+  const e = (err ?? {}) as { code?: string; message?: string; details?: string; hint?: string };
+  console.error(`[dm] ${route} (${table}) error`, {
+    code: e.code ?? null,
+    message: e.message ?? (err instanceof Error ? err.message : String(err)),
+    details: e.details ?? null,
+    hint: e.hint ?? null,
+    authPresent,
+  });
+}
+
+async function areUsersPeers(userId: string, peerId: string): Promise<boolean> {
+  if (!userId || !peerId || userId === peerId) return false;
+  try {
+    const { data, error } = await supabaseAdmin.rpc('are_peers', {
+      p_user_a: userId,
+      p_user_b: peerId,
+    });
+    if (!error && typeof data === 'boolean') return data;
+  } catch {
+    // Fall back to peer_connections table
+  }
+  const { data: rows, error: pcError } = await supabaseAdmin
+    .from('peer_connections')
+    .select('id')
+    .eq('status', 'accepted')
+    .or(
+      `and(requester_id.eq.${userId},recipient_id.eq.${peerId}),and(requester_id.eq.${peerId},recipient_id.eq.${userId})`
+    )
+    .limit(1);
+  if (pcError) {
+    if (isMissingRelationOrColumnError(pcError)) return false;
+    throw pcError;
+  }
+  return (rows?.length ?? 0) > 0;
+}
+
 // 1. GET /api/dm/threads - List user's DM threads with unread counts
 router.get('/api/dm/threads', async (req: Request, res: Response): Promise<void> => {
+  const authPresent = Boolean(req.headers.authorization?.startsWith('Bearer '));
   const userId = await getAuthUserId(req);
   if (!userId) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
 
+  if (!isUuid(userId)) {
+    res.json({ threads: [] });
+    return;
+  }
+
   try {
     const { data: threads, error } = await supabaseAdmin
       .from('dm_threads')
-      .select('*')
+      .select('id, user_a, user_b, last_message_text, last_message_at, updated_at')
       .or(`user_a.eq.${userId},user_b.eq.${userId}`)
       .order('updated_at', { ascending: false });
 
     if (error) {
-      res.status(500).json({ error: error.message });
+      logDmError('GET /api/dm/threads', 'dm_threads', error, authPresent);
+      if (isMissingRelationOrColumnError(error)) {
+        res.json({ threads: [] });
+        return;
+      }
+      res.status(500).json({
+        error: 'Unable to load direct-message threads.',
+        ...(process.env.NODE_ENV !== 'production' ? { code: error.code, detail: error.message } : {}),
+      });
       return;
     }
 
@@ -74,45 +144,75 @@ router.get('/api/dm/threads', async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    // Collect peer IDs
+    // Collect peer IDs and thread IDs
     const peerIds = new Set<string>();
+    const threadIds: string[] = [];
     threads.forEach((t) => {
+      if (t.id) threadIds.push(t.id);
       const peerId = t.user_a === userId ? t.user_b : t.user_a;
       if (peerId) peerIds.add(peerId);
     });
 
-    const { data: profiles } = await supabaseAdmin
-      .from('profiles')
-      .select('id, username, full_name, role, program_id, year_of_study, institution_name, lecturer_verified')
-      .in('id', Array.from(peerIds));
-
     const profileMap = new Map<string, SanitizedPeerProfile>();
-    profiles?.forEach((p) => {
-      profileMap.set(p.id, sanitizeProfile(p));
-    });
+    if (peerIds.size > 0) {
+      const { data: profiles, error: profilesError } = await supabaseAdmin
+        .from('profiles')
+        .select('id, username, full_name, role, program_id, year_of_study, institution_name, lecturer_verified')
+        .in('id', Array.from(peerIds));
+      if (profilesError) {
+        logDmError('GET /api/dm/threads', 'profiles', profilesError, authPresent);
+      } else {
+        profiles?.forEach((p) => {
+          profileMap.set(p.id, sanitizeProfile(p));
+        });
+      }
+    }
 
-    // Unread count per thread for current user
-    const { data: unreadRows } = await supabaseAdmin
-      .from('dm_messages')
-      .select('thread_id')
-      .eq('recipient_id', userId)
-      .is('read_at', null);
-
+    // Unread count per thread for current user (best-effort)
     const unreadMap = new Map<string, number>();
-    unreadRows?.forEach((msg) => {
-      unreadMap.set(msg.thread_id, (unreadMap.get(msg.thread_id) || 0) + 1);
-    });
+    if (threadIds.length > 0) {
+      const { data: unreadRows, error: unreadError } = await supabaseAdmin
+        .from('dm_messages')
+        .select('thread_id')
+        .in('thread_id', threadIds)
+        .eq('recipient_id', userId)
+        .is('read_at', null);
+      if (unreadError) {
+        logDmError('GET /api/dm/threads', 'dm_messages', unreadError, authPresent);
+      } else {
+        unreadRows?.forEach((msg) => {
+          unreadMap.set(msg.thread_id, (unreadMap.get(msg.thread_id) || 0) + 1);
+        });
+      }
+    }
 
-    // Check blocks
-    const { data: blockRows } = await supabaseAdmin
+    // Check blocks (best-effort)
+    const blockedUsers = new Set<string>();
+    const { data: blockRows, error: blocksError } = await supabaseAdmin
       .from('dm_blocks')
       .select('blocker_id, blocked_id')
       .or(`blocker_id.eq.${userId},blocked_id.eq.${userId}`);
+    if (blocksError) {
+      logDmError('GET /api/dm/threads', 'dm_blocks', blocksError, authPresent);
+    } else {
+      blockRows?.forEach((b) => {
+        blockedUsers.add(b.blocker_id === userId ? b.blocked_id : b.blocker_id);
+      });
+    }
 
-    const blockedUsers = new Set<string>();
-    blockRows?.forEach((b) => {
-      blockedUsers.add(b.blocker_id === userId ? b.blocked_id : b.blocker_id);
-    });
+    const acceptedPeerIds = new Set<string>();
+    const { data: peerRows, error: peerError } = await supabaseAdmin
+      .from('peer_connections')
+      .select('requester_id, recipient_id')
+      .eq('status', 'accepted')
+      .or(`requester_id.eq.${userId},recipient_id.eq.${userId}`);
+    if (peerError && !isMissingRelationOrColumnError(peerError)) {
+      logDmError('GET /api/dm/threads', 'peer_connections', peerError, authPresent);
+    } else {
+      peerRows?.forEach((r) => {
+        acceptedPeerIds.add(r.requester_id === userId ? r.recipient_id : r.requester_id);
+      });
+    }
 
     const formattedThreads = threads.map((t) => {
       const peerId = t.user_a === userId ? t.user_b : t.user_a;
@@ -130,6 +230,7 @@ router.get('/api/dm/threads', async (req: Request, res: Response): Promise<void>
         last_message_text: t.last_message_text,
         last_message_at: t.last_message_at,
         unread_count: unreadMap.get(t.id) || 0,
+        is_peer: acceptedPeerIds.has(peerId),
         is_blocked: blockedUsers.has(peerId),
         updated_at: t.updated_at,
       };
@@ -137,7 +238,13 @@ router.get('/api/dm/threads', async (req: Request, res: Response): Promise<void>
 
     res.json({ threads: formattedThreads });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to fetch DM threads' });
+    logDmError('GET /api/dm/threads', 'exception', err, authPresent);
+    res.status(500).json({
+      error: 'Unable to load direct-message threads.',
+      ...(process.env.NODE_ENV !== 'production'
+        ? { detail: err instanceof Error ? err.message : String(err) }
+        : {}),
+    });
   }
 });
 
@@ -167,6 +274,15 @@ router.post('/api/dm/threads', async (req: Request, res: Response): Promise<void
 
     if (blockRows && blockRows.length > 0) {
       res.status(403).json({ error: 'Cannot start or send messages: this user is blocked or has blocked communications.' });
+      return;
+    }
+
+    const peerCheck = await areUsersPeers(userId, targetUserId);
+    if (!peerCheck) {
+      res.status(403).json({
+        error: 'Send a peer request and wait for acceptance before sending direct messages.',
+        code: 'NOT_PEERS',
+      });
       return;
     }
 
@@ -354,6 +470,14 @@ router.post('/api/dm/threads/:id/messages', async (req: Request, res: Response):
       return;
     }
 
+    if (!(await areUsersPeers(userId, recipientId))) {
+      res.status(403).json({
+        error: 'Send a peer request and wait for acceptance before sending direct messages.',
+        code: 'NOT_PEERS',
+      });
+      return;
+    }
+
     const nowIso = new Date().toISOString();
     const isUserA = thread.user_a === userId;
 
@@ -370,6 +494,13 @@ router.post('/api/dm/threads/:id/messages', async (req: Request, res: Response):
       .single();
 
     if (insertError) {
+      if (insertError.code === '42501') {
+        res.status(403).json({
+          error: 'Direct messaging is restricted to accepted peers (blocked by security policy).',
+          code: 'RLS_DENIED',
+        });
+        return;
+      }
       res.status(500).json({ error: insertError.message });
       return;
     }

@@ -95,9 +95,9 @@ test('computeSubscriptionState handles active and expired ZMW 30/mo subscription
     },
     NOW
   );
-  assert.equal(monthlyNoExpiry.hasActivePaidPlan, true);
-  assert.equal(monthlyNoExpiry.isAccessExpired, false);
-  assert.equal(monthlyNoExpiry.topBarBadgeLabel, 'Subscribed · ZMW 30/mo');
+  assert.equal(monthlyNoExpiry.hasActivePaidPlan, false);
+  assert.equal(monthlyNoExpiry.isAccessExpired, true);
+  assert.equal(monthlyNoExpiry.topBarBadgeLabel, 'Expired / Renew');
 
   const monthlyExpired = computeSubscriptionState(
     {
@@ -109,7 +109,7 @@ test('computeSubscriptionState handles active and expired ZMW 30/mo subscription
   );
   assert.equal(monthlyExpired.hasActivePaidPlan, false);
   assert.equal(monthlyExpired.isAccessExpired, true);
-  assert.equal(monthlyExpired.topBarBadgeLabel, 'Trial Ended');
+  assert.equal(monthlyExpired.topBarBadgeLabel, 'Expired / Renew');
 
   const adminUnlimited = computeSubscriptionState(
     {

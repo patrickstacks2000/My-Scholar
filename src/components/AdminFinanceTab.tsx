@@ -27,7 +27,10 @@ interface AdminFinanceTabProps {
   actingPayoutId: string | null;
   actingPaymentId?: string | null;
   onMarkPaidOut: (ledgerId: string, nextStatus: 'paid_out' | 'ready_for_payout') => void;
-  onPaymentDecision?: (payment: AdminPaymentRecord, decision: 'approve' | 'reject') => void;
+  onPaymentDecision?: (
+    payment: AdminPaymentRecord,
+    decision: 'approve' | 'reject' | 'refund' | 'cancel' | 'chargeback'
+  ) => void;
 }
 
 const SOURCE_FILTERS: Array<{ id: FinanceSourceFilter; label: string }> = [
@@ -58,8 +61,14 @@ export function AdminFinanceTab({
           st !== 'approved' &&
           st !== 'completed' &&
           st !== 'rejected' &&
+          st !== 'refunded' &&
+          st !== 'cancelled' &&
+          st !== 'chargeback' &&
           vst !== 'verified' &&
-          vst !== 'rejected'
+          vst !== 'rejected' &&
+          vst !== 'refunded' &&
+          vst !== 'cancelled' &&
+          vst !== 'chargeback'
         );
       }),
     [paymentsList]
@@ -115,12 +124,21 @@ export function AdminFinanceTab({
             {paymentsList.slice(0, 40).map((payment) => {
               const statusLower = String(payment.status || 'pending').toLowerCase();
               const verLower = String(payment.verification_status || '').toLowerCase();
+              const isRevoked =
+                statusLower === 'refunded' ||
+                statusLower === 'cancelled' ||
+                statusLower === 'chargeback' ||
+                verLower === 'refunded' ||
+                verLower === 'cancelled' ||
+                verLower === 'chargeback';
+              const isRejected = !isRevoked && (statusLower === 'rejected' || verLower === 'rejected');
               const isVerified =
-                statusLower === 'approved' ||
-                statusLower === 'completed' ||
-                verLower === 'verified';
-              const isRejected = statusLower === 'rejected' || verLower === 'rejected';
-              const isPending = !isVerified && !isRejected;
+                !isRevoked &&
+                !isRejected &&
+                (statusLower === 'approved' ||
+                  statusLower === 'completed' ||
+                  verLower === 'verified');
+              const isPending = !isVerified && !isRejected && !isRevoked;
               const busy = actingPaymentId === payment.id;
 
               const payerLabel = payment.payer
@@ -158,6 +176,16 @@ export function AdminFinanceTab({
               const refText =
                 payment.reference_code?.trim() || payment.payment_reference?.trim() || null;
 
+              const linkedTargetLabel =
+                payment.target_label?.trim() ||
+                payment.target_title?.trim() ||
+                (payment.metadata &&
+                typeof payment.metadata.target_title === 'string' &&
+                payment.metadata.target_title.trim()
+                  ? payment.metadata.target_title.trim()
+                  : '') ||
+                purposeText;
+
               return (
                 <div
                   key={payment.id}
@@ -193,29 +221,37 @@ export function AdminFinanceTab({
                         className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
                           isVerified
                             ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
-                            : isRejected
+                            : isRejected || isRevoked
                               ? 'bg-red-50 border border-red-200 text-red-700'
                               : 'bg-amber-100 border border-amber-300 text-amber-900'
                         }`}
                       >
                         {isPending && <Clock className="h-3 w-3" aria-hidden="true" />}
-                        <span>
-                          {isVerified
-                            ? 'Verified'
-                            : isRejected
-                              ? 'Rejected'
-                              : 'Pending Verification'}
+                        <span className="capitalize">
+                          {isRevoked
+                            ? statusLower || verLower
+                            : isVerified
+                              ? 'Verified'
+                              : isRejected
+                                ? 'Rejected'
+                                : 'Pending Verification'}
                         </span>
                       </span>
                     </div>
                     <p className="text-xs font-medium text-slate-800">
-                      Purpose: <span className="font-normal text-slate-700">{purposeText}</span>
+                      Linked Target:{' '}
+                      <span className="font-semibold text-[#1E3A5F]">{linkedTargetLabel}</span>
                       {isTuitionPayment && (
                         <span className="ml-2 text-[11px] text-[#1E3A5F]">
                           (Verifying unlocks only this tuition booking)
                         </span>
                       )}
                     </p>
+                    {purposeText !== linkedTargetLabel && (
+                      <p className="text-xs text-slate-600">
+                        Purpose: <span>{purposeText}</span>
+                      </p>
+                    )}
                     <p className="text-xs text-slate-500">
                       {payment.payer?.email ? `${payment.payer.email} · ` : ''}
                       {payment.payer_phone ? `Phone: ${payment.payer_phone} · ` : ''}
@@ -248,6 +284,20 @@ export function AdminFinanceTab({
                           <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                         )}
                         <span>Approve &amp; Verify</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {isVerified && onPaymentDecision && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onPaymentDecision(payment, 'refund')}
+                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                      >
+                        <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Refund &amp; Revoke</span>
                       </button>
                     </div>
                   )}

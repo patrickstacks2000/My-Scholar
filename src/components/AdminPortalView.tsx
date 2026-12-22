@@ -73,6 +73,7 @@ import { normalizeShortCourseModules, type ShortCourse } from '../utils/shortCou
 import { downloadProtectedWorkbookPdf } from '../utils/courseStudioApi';
 import { isSafeProofUrl, type LecturerVerificationRecord } from '../utils/lecturerOnboarding';
 import { fetchAdminPendingLecturers } from '../utils/lecturerOnboardingApi';
+import { computeSubscriptionState } from '../utils/subscription';
 import { formatZmw } from '../utils/tuition';
 import { AdminFinanceTab } from './AdminFinanceTab';
 import { AdminLecturersTab } from './AdminLecturersTab';
@@ -87,12 +88,8 @@ interface AdminPortalViewProps {
 type AdminTab = 'members' | 'verification' | 'content' | 'finance';
 type ContentFilter = 'all' | 'files' | 'videos' | 'courses' | 'social';
 
-function normalizeTierKey(rawTier: string | null | undefined): 'trial' | 'tier_2' {
-  const clean = (rawTier ?? '').trim().toLowerCase();
-  if (clean === 'tier_2' || clean === 'tier_2_pro' || clean === 'tier_1' || clean === 'monthly') {
-    return 'tier_2';
-  }
-  return 'trial';
+function getMemberEffectiveTierKey(profile: Profile): 'trial' | 'tier_2' | 'expired' {
+  return computeSubscriptionState(profile).normalizedTier;
 }
 
 export function AdminPortalView({
@@ -120,7 +117,7 @@ export function AdminPortalView({
   // Tab 1: Members filters & state
   const [userSearch, setUserSearch] = useState('');
   const [userRoleFilter, setUserRoleFilter] = useState<'all' | UserRole>('all');
-  const [userTierFilter, setUserTierFilter] = useState<'all' | 'trial' | 'tier_2'>('all');
+  const [userTierFilter, setUserTierFilter] = useState<'all' | 'trial' | 'tier_2' | 'expired'>('all');
   const [actingId, setActingId] = useState<string | null>(null);
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
 
@@ -232,7 +229,7 @@ export function AdminPortalView({
     const q = userSearch.trim().toLowerCase();
     return list.filter((u) => {
       if (userRoleFilter !== 'all' && u.role !== userRoleFilter) return false;
-      const tierKey = u.role === 'admin' ? 'tier_2' : normalizeTierKey(u.subscription_tier);
+      const tierKey = getMemberEffectiveTierKey(u);
       if (userTierFilter !== 'all' && tierKey !== userTierFilter) return false;
       if (!q) return true;
       const hay = [
@@ -344,7 +341,7 @@ export function AdminPortalView({
 
   const tier2Count = useMemo(() => {
     return (overview?.profiles ?? []).filter(
-      (p) => p.role === 'admin' || normalizeTierKey(p.subscription_tier) === 'tier_2'
+      (p) => getMemberEffectiveTierKey(p) === 'tier_2'
     ).length;
   }, [overview]);
 
@@ -700,7 +697,7 @@ export function AdminPortalView({
 
   const handlePaymentDecision = async (
     payment: AdminPaymentRecord,
-    decision: 'approve' | 'reject'
+    decision: 'approve' | 'reject' | 'refund' | 'cancel' | 'chargeback'
   ) => {
     const tok = await getTokenForRequest();
     if (!tok) return;
@@ -708,7 +705,7 @@ export function AdminPortalView({
     setErrorMessage(null);
     setNoticeMessage(null);
     try {
-      const action = decision === 'approve' ? 'verify' : 'reject';
+      const action = decision === 'approve' ? 'verify' : decision;
       const result = await verifyPaymentRequestByAdmin(tok, payment.id, action);
       if (result.updatedProfile) {
         onProfileMutated?.(result.updatedProfile);
@@ -723,10 +720,12 @@ export function AdminPortalView({
         decision === 'approve'
           ? isTuition
             ? `Verified tuition booking payment (${refLabel}) — only the linked booking was unlocked.`
-            : `Verified payment (${refLabel}) and updated user access.`
-          : isTuition
-            ? `Rejected tuition booking payment (${refLabel}) and cancelled the linked booking.`
-            : `Rejected payment request (${refLabel}).`
+            : `Verified payment (${refLabel}) and activated entitlement.`
+          : decision === 'refund' || decision === 'cancel' || decision === 'chargeback'
+            ? `Marked payment (${refLabel}) as ${decision} and revoked linked entitlement.`
+            : isTuition
+              ? `Rejected tuition booking payment (${refLabel}) and cancelled the linked booking.`
+              : `Rejected payment request (${refLabel}).`
       );
     } catch (err) {
       setErrorMessage(
@@ -871,7 +870,7 @@ export function AdminPortalView({
           {/* KPI Summary Strip */}
           <section
             aria-label="Platform oversight summary"
-            className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3"
+            className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3"
           >
             <div className="bg-white border border-slate-200 rounded-xl p-4">
               <p className="text-xs text-slate-500">Total Members</p>
@@ -883,6 +882,18 @@ export function AdminPortalView({
               <p className="text-xs text-slate-500">Subscribed Users</p>
               <p className="mt-1 font-display text-2xl font-semibold text-[#1E3A5F] tabular-nums">
                 {tier2Count}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-xs text-slate-500">Marketplace</p>
+              <p className="mt-1 font-display text-2xl font-semibold text-emerald-700 tabular-nums">
+                {overview?.counts.totalMarketplacePlayers ?? 0}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-xs text-slate-500">Peer Links</p>
+              <p className="mt-1 font-display text-2xl font-semibold text-indigo-700 tabular-nums">
+                {overview?.counts.totalPeerConnections ?? 0}
               </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -1031,14 +1042,15 @@ export function AdminPortalView({
                         value={userTierFilter}
                         onChange={(e) =>
                           setUserTierFilter(
-                            e.target.value as 'all' | 'trial' | 'tier_2'
+                            e.target.value as 'all' | 'trial' | 'tier_2' | 'expired'
                           )
                         }
                         className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-[#1E3A5F] focus:outline-none"
                       >
                         <option value="all">All Plans</option>
                         <option value="trial">7-Day Trial</option>
-                        <option value="tier_2">Subscribed — ZMW 30/mo</option>
+                        <option value="tier_2">Active — ZMW 30/mo</option>
+                        <option value="expired">Expired / Revoked</option>
                       </select>
                     </div>
                   </div>
@@ -1052,6 +1064,7 @@ export function AdminPortalView({
                             <th className="px-4 py-3 whitespace-nowrap">Email</th>
                             <th className="px-4 py-3 whitespace-nowrap">Institution</th>
                             <th className="px-4 py-3 whitespace-nowrap">Role</th>
+                            <th className="px-4 py-3 whitespace-nowrap">Marketplace / Peers</th>
                             <th className="px-4 py-3 whitespace-nowrap">Subscription Tier</th>
                             <th className="px-4 py-3 whitespace-nowrap">Status</th>
                             <th className="px-4 py-3 text-right whitespace-nowrap">Actions</th>
@@ -1060,7 +1073,7 @@ export function AdminPortalView({
                         <tbody className="divide-y divide-slate-100">
                           {filteredMembers.length === 0 ? (
                             <tr>
-                              <td colSpan={7} className="px-4 py-10 text-center text-sm text-slate-500">
+                              <td colSpan={8} className="px-4 py-10 text-center text-sm text-slate-500">
                                 No registered members match the current filter.
                               </td>
                             </tr>
@@ -1068,8 +1081,9 @@ export function AdminPortalView({
                             filteredMembers.map((u) => {
                               const busy = actingId === u.id;
                               const isConfirming = confirmDeleteUserId === u.id;
+                              const memberSubState = computeSubscriptionState(u);
                               const currentTier =
-                                u.role === 'admin' ? 'tier_2' : normalizeTierKey(u.subscription_tier);
+                                memberSubState.normalizedTier === 'tier_2' ? 'tier_2' : 'trial';
                               const memberEmail = u.email || u.correspondence_email || '—';
                               const institution = u.is_self_employed
                                 ? 'Self-Employed'
@@ -1105,6 +1119,33 @@ export function AdminPortalView({
                                       <option value="lecturer">Lecturer</option>
                                       <option value="admin">Admin</option>
                                     </select>
+                                  </td>
+                                  <td className="px-4 py-3 whitespace-nowrap">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {(u as { is_marketplace_player?: boolean }).is_marketplace_player ? (
+                                        <span className="inline-flex items-center rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                                          Player
+                                        </span>
+                                      ) : (
+                                        <span className="inline-flex items-center rounded-md bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600">
+                                          —
+                                        </span>
+                                      )}
+                                      <span className="inline-flex items-center rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-medium text-indigo-800 tabular-nums">
+                                        {Number((u as { peer_count?: number }).peer_count ?? 0)} peers
+                                      </span>
+                                      <span
+                                        className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                                          u.startup_tour_dismissed_at || u.tour_dismissed
+                                            ? 'bg-slate-50 border-slate-200 text-slate-600'
+                                            : 'bg-amber-50 border-amber-200 text-amber-800'
+                                        }`}
+                                      >
+                                        {u.startup_tour_dismissed_at || u.tour_dismissed
+                                          ? 'Tour seen'
+                                          : 'Tour pending'}
+                                      </span>
+                                    </div>
                                   </td>
                                   <td className="px-4 py-3 whitespace-nowrap">
                                     <div className="flex items-center gap-2">
@@ -1154,16 +1195,22 @@ export function AdminPortalView({
                                       className={`inline-block rounded-md px-2 py-0.5 text-xs font-medium ${
                                         u.is_suspended
                                           ? 'bg-red-50 text-red-700 border border-red-200'
-                                          : u.role === 'lecturer' && !u.lecturer_verified
-                                            ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                                            : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                          : memberSubState.isAccessExpired && u.role !== 'admin'
+                                            ? 'bg-red-50 text-red-700 border border-red-200'
+                                            : u.role === 'lecturer' && !u.lecturer_verified
+                                              ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                              : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                                       }`}
                                     >
                                       {u.is_suspended
                                         ? 'Suspended'
-                                        : u.role === 'lecturer' && !u.lecturer_verified
-                                          ? 'Pending Lecturer'
-                                          : 'Active'}
+                                        : memberSubState.isAccessExpired && u.role !== 'admin'
+                                          ? memberSubState.isRevoked
+                                            ? 'Revoked'
+                                            : 'Expired / Renew'
+                                          : u.role === 'lecturer' && !u.lecturer_verified
+                                            ? 'Pending Lecturer'
+                                            : 'Active'}
                                     </span>
                                   </td>
                                   <td className="px-4 py-3 text-right whitespace-nowrap">

@@ -209,6 +209,24 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
   const [embedFailed, setEmbedFailed] = useState(false);
   const [unlockModalVideo, setUnlockModalVideo] = useState<Resource | null>(null);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleUnlocked = (event: Event) => {
+      const detail = (event as CustomEvent<{ entitlement_type?: string; target_id?: string }>).detail;
+      const kind = String(detail?.entitlement_type ?? '').toLowerCase();
+      const targetId = String(detail?.target_id ?? '').trim();
+      if ((kind === 'paid_material' || kind === 'material') && targetId) {
+        if (unlockModalVideo?.id === targetId) {
+          const unlockedTitle = unlockModalVideo.title;
+          setUnlockModalVideo(null);
+          setAddedNotice(`"${unlockedTitle}" is now unlocked! Press play to watch immediately.`);
+        }
+      }
+    };
+    window.addEventListener('myscholar:entitlement-unlocked', handleUnlocked);
+    return () => window.removeEventListener('myscholar:entitlement-unlocked', handleUnlocked);
+  }, [unlockModalVideo]);
+
   const [reportedVideoIds, setReportedVideoIds] = useState<Record<string, boolean>>(() => {
     const existing = getFlaggedVideoReports();
     return Object.fromEntries(existing.map((r) => [r.resourceId, true]));
@@ -1156,15 +1174,18 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
             </div>
             <div className="p-5 max-h-[82vh] overflow-y-auto">
               <GeneralPaymentRequestForm
-                defaultCategory="paid_material"
-                lockCategory={true}
-                defaultAmountZmw={Number(unlockModalVideo.price_zmw ?? 0)}
-                defaultPurpose={`Paid Video Unlock: ${unlockModalVideo.title}`}
-                resourceIdHint={unlockModalVideo.id}
+                checkoutContext={{
+                  payment_type: 'paid_material',
+                  plan: `paid_material:${unlockModalVideo.id}`,
+                  resource_type: 'video',
+                  resource_id: unlockModalVideo.id,
+                  title: `Paid Video Unlock: ${unlockModalVideo.title}`,
+                  amount_zmw: Number(unlockModalVideo.price_zmw ?? 0),
+                }}
                 onSubmitted={() => {
                   setUnlockModalVideo(null);
                   setAddedNotice(
-                    `Payment submitted for "${unlockModalVideo.title}". Playback unlocks as soon as Admin verifies your Reference / SMS Code.`
+                    `Pending Manual Verification — Payment submitted for "${unlockModalVideo.title}". Playback unlocks automatically once verified.`
                   );
                 }}
               />

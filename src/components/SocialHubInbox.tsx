@@ -10,15 +10,19 @@ import {
   RefreshCw,
   Send,
   ShieldCheck,
+  UserPlus,
   UserRound,
   X,
 } from 'lucide-react';
 import { InitialsAvatar } from './InitialsAvatar';
+import type { PeerRelationshipStatus } from '../utils/fileTypes';
 
 interface SocialHubInboxProps {
   currentUserId: string;
   getAccessToken: () => Promise<string | null>;
   initialRecipientId?: string;
+  peerStatusByUserId?: Record<string, PeerRelationshipStatus>;
+  onSendPeerRequest?: (targetUserId: string) => Promise<void> | void;
   onUnreadChange?: (count: number) => void;
 }
 
@@ -32,6 +36,7 @@ interface DmPeer {
 interface DmThread {
   id: string;
   peer: DmPeer;
+  isPeer?: boolean;
   isBlocked: boolean;
   blockedByMe: boolean;
   blockedYou: boolean;
@@ -74,8 +79,11 @@ export function SocialHubInbox({
   currentUserId,
   getAccessToken,
   initialRecipientId,
+  peerStatusByUserId,
+  onSendPeerRequest,
   onUnreadChange,
 }: SocialHubInboxProps) {
+  const [requestingPeer, setRequestingPeer] = useState(false);
   const [threads, setThreads] = useState<DmThread[]>([]);
   const [totalUnread, setTotalUnread] = useState(0);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
@@ -104,6 +112,11 @@ export function SocialHubInbox({
     () => threads.find((thread) => thread.id === selectedThreadId) ?? null,
     [threads, selectedThreadId]
   );
+  const activePeerId = selectedThread?.peer.id ?? pendingRecipientId ?? null;
+  const activePeerStatus: PeerRelationshipStatus = activePeerId
+    ? peerStatusByUserId?.[activePeerId] ?? (selectedThread?.isPeer ? 'accepted' : 'none')
+    : 'none';
+  const canSendDm = Boolean(activePeerId && activePeerStatus === 'accepted' && !selectedThread?.isBlocked);
 
   const apiRequest = useCallback(
     async <T,>(url: string, init: RequestInit = {}): Promise<T> => {
@@ -254,7 +267,10 @@ export function SocialHubInbox({
       if (requestError.status === 429) {
         setRetrySeconds(Math.max(1, requestError.retryAfterSeconds || 1));
       } else if (requestError.status === 403) {
-        setErrorMessage('Messages are blocked for this conversation. You can review the block setting above.');
+        setErrorMessage(
+          requestError.message ||
+            'You must be accepted peers to send direct messages.'
+        );
         await loadThreads();
       } else {
         setErrorMessage(requestError.message || 'Unable to send your message.');
@@ -533,31 +549,70 @@ export function SocialHubInbox({
                 <div ref={messagesEndRef} />
               </div>
 
-              <form onSubmit={handleSend} className="border-t border-slate-200 bg-white p-3">
-                {retrySeconds > 0 && (
-                  <p className="mb-2 text-xs text-amber-700">Please wait {retrySeconds}s before sending another message.</p>
-                )}
-                <div className="flex items-end gap-2">
-                  <textarea
-                    value={composerBody}
-                    onChange={(event) => setComposerBody(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' && !event.shiftKey) {
-                        event.preventDefault();
-                        event.currentTarget.form?.requestSubmit();
-                      }
-                    }}
-                    rows={2}
-                    maxLength={2000}
-                    disabled={Boolean(selectedThread?.isBlocked) || sending || retrySeconds > 0}
-                    placeholder={selectedThread?.isBlocked ? 'Messaging is blocked' : 'Write a message…'}
-                    className="min-h-11 flex-1 resize-y rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#1E3A5F] disabled:bg-slate-100"
-                    aria-label="Message"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!composerBody.trim() || composerBody.trim().length > 2000 || sending || retrySeconds > 0 || Boolean(selectedThread?.isBlocked)}
-                    className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#1E3A5F] px-4 text-xs font-semibold text-white hover:bg-[#162C49] disabled:cursor-not-allowed disabled:opacity-50"
+              {activePeerId && activePeerStatus !== 'accepted' ? (
+                <div className="border-t border-amber-200 bg-amber-50 px-4 py-4 flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs text-amber-950">
+                    {activePeerStatus === 'pending_sent'
+                      ? 'Peer request pending. You can send direct messages once accepted.'
+                      : activePeerStatus === 'pending_received'
+                        ? 'Accept this peer request in Peer & Lecturer Directory to unlock messaging.'
+                        : 'Direct messages are limited to accepted peers. Send a peer request to message.'}
+                  </div>
+                  {activePeerStatus === 'none' && onSendPeerRequest && (
+                    <button
+                      type="button"
+                      disabled={requestingPeer}
+                      onClick={async () => {
+                        setRequestingPeer(true);
+                        setErrorMessage(null);
+                        try {
+                          await onSendPeerRequest(activePeerId);
+                          setNoticeMessage('Peer request sent. Messaging unlocks once accepted.');
+                        } catch (err) {
+                          setErrorMessage(
+                            err instanceof Error ? err.message : 'Unable to send peer request.'
+                          );
+                        } finally {
+                          setRequestingPeer(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#162C49] disabled:opacity-60"
+                    >
+                      {requestingPeer ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>Send Peer Request to message</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <form onSubmit={handleSend} className="border-t border-slate-200 bg-white p-3">
+                  {retrySeconds > 0 && (
+                    <p className="mb-2 text-xs text-amber-700">Please wait {retrySeconds}s before sending another message.</p>
+                  )}
+                  <div className="flex items-end gap-2">
+                    <textarea
+                      value={composerBody}
+                      onChange={(event) => setComposerBody(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' && !event.shiftKey) {
+                          event.preventDefault();
+                          event.currentTarget.form?.requestSubmit();
+                        }
+                      }}
+                      rows={2}
+                      maxLength={2000}
+                      disabled={!canSendDm || sending || retrySeconds > 0}
+                      placeholder={selectedThread?.isBlocked ? 'Messaging is blocked' : 'Write a message…'}
+                      className="min-h-11 flex-1 resize-y rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#1E3A5F] disabled:bg-slate-100"
+                      aria-label="Message"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!composerBody.trim() || composerBody.trim().length > 2000 || sending || retrySeconds > 0 || !canSendDm}
+                      className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#1E3A5F] px-4 text-xs font-semibold text-white hover:bg-[#162C49] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
                     Send
@@ -565,6 +620,7 @@ export function SocialHubInbox({
                 </div>
                 <p className="mt-1.5 text-right text-[10px] text-slate-400">{composerBody.trim().length}/2000</p>
               </form>
+              )}
             </>
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">

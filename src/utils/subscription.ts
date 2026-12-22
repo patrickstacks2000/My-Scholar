@@ -1,4 +1,9 @@
 import type { Profile } from './academic';
+import {
+  getLatestActiveSubscriptionEntitlement,
+  getLatestActiveTrialEntitlement,
+  type UserEntitlement,
+} from './entitlements';
 
 export type SubscriptionPlanId = 'tier_2';
 
@@ -95,6 +100,9 @@ export interface SubscriptionState {
   isTrialActive: boolean;
   hasActivePaidPlan: boolean;
   isAccessExpired: boolean;
+  isRevoked: boolean;
+  hasExpiredSubscription: boolean;
+  expiresAt: string | null;
   trialHoursLeft: number;
   trialDaysLeft: number;
   trialRemainingShort: string;
@@ -135,8 +143,12 @@ export function computeSubscriptionState(
   profile: Pick<
     Profile,
     'subscription_tier' | 'trial_ends_at' | 'subscription_ends_at'
-  > & { role?: Profile['role'] },
-  nowMs: number = Date.now()
+  > & {
+    role?: Profile['role'];
+    subscription_status?: Profile['subscription_status'];
+  },
+  nowMs: number = Date.now(),
+  entitlements?: ReadonlyArray<UserEntitlement> | null
 ): SubscriptionState {
   if (profile.role === 'admin') {
     return {
@@ -144,6 +156,9 @@ export function computeSubscriptionState(
       isTrialActive: false,
       hasActivePaidPlan: true,
       isAccessExpired: false,
+      isRevoked: false,
+      hasExpiredSubscription: false,
+      expiresAt: null,
       trialHoursLeft: 0,
       trialDaysLeft: 0,
       trialRemainingShort: '',
@@ -155,40 +170,71 @@ export function computeSubscriptionState(
   }
 
   const rawTier = (profile.subscription_tier ?? '').trim().toLowerCase();
-
-  const trialEndMs = profile.trial_ends_at ? Date.parse(profile.trial_ends_at) : NaN;
-  const isTrialActive =
-    rawTier === 'trial' && Number.isFinite(trialEndMs) && trialEndMs > nowMs;
-
+  const rawStatus = (profile.subscription_status ?? '').trim().toLowerCase();
   const isPaidTier =
     rawTier === 'tier_1' ||
     rawTier === 'tier_2' ||
     rawTier === 'tier_2_pro' ||
     rawTier === 'monthly';
-  const subEndMs = profile.subscription_ends_at
-    ? Date.parse(profile.subscription_ends_at)
-    : NaN;
-  const isSubValid =
-    !profile.subscription_ends_at || (Number.isFinite(subEndMs) && subEndMs > nowMs);
 
-  const hasActivePaidPlan = isPaidTier && isSubValid;
-  const isAccessExpired = !isTrialActive && !hasActivePaidPlan;
+  // When user_entitlements has been loaded from Supabase, use it as the SINGLE source of truth
+  // (never trust profiles.subscription_status === 'active' or subscription_tier shortcuts).
+  const hasEntitlementSource = Array.isArray(entitlements);
 
-  if (isTrialActive) {
-    const remaining = formatTrialRemaining(trialEndMs - nowMs);
-    return {
-      normalizedTier: 'trial',
-      isTrialActive: true,
-      hasActivePaidPlan: false,
-      isAccessExpired: false,
-      trialHoursLeft: remaining.hoursLeft,
-      trialDaysLeft: remaining.daysLeft,
-      trialRemainingShort: remaining.shortText,
-      topBarBadgeLabel: `7-Day Trial: ${remaining.shortText}`,
-      detailLabel: `7-Day Free Trial (${remaining.shortText})`,
-      scopeDescription:
-        'Full access during your 7-day free trial, then ZMW 30/month.',
-    };
+  let hasActivePaidPlan = false;
+  let activePaidExpiresAt: string | null = null;
+  let isTrialActive = false;
+  let trialEndMs = NaN;
+  let trialEndIso: string | null = null;
+  let isRevoked = rawStatus === 'revoked';
+
+  if (hasEntitlementSource) {
+    const activeSub = getLatestActiveSubscriptionEntitlement(entitlements, nowMs);
+    const activeTrial = getLatestActiveTrialEntitlement(entitlements, nowMs);
+    if (activeSub && activeSub.expires_at) {
+      hasActivePaidPlan = true;
+      activePaidExpiresAt = String(activeSub.expires_at);
+      isRevoked = false;
+    } else if (activeTrial && activeTrial.expires_at) {
+      isTrialActive = true;
+      trialEndIso = String(activeTrial.expires_at);
+      trialEndMs = Date.parse(trialEndIso);
+      isRevoked = false;
+    } else if (
+      entitlements.some(
+        (e) =>
+          String(e.entitlement_type ?? '').toLowerCase() === 'subscription' &&
+          String(e.status ?? '').toLowerCase() === 'revoked'
+      )
+    ) {
+      isRevoked = true;
+    }
+  } else {
+    // Strict fallback before user_entitlements loads: ALWAYS require a concrete future expires_at.
+    // Never treat missing subscription_ends_at or subscription_status === 'active' as unexpired.
+    const subEndMs = profile.subscription_ends_at
+      ? Date.parse(profile.subscription_ends_at)
+      : NaN;
+    hasActivePaidPlan =
+      isPaidTier &&
+      rawStatus !== 'revoked' &&
+      Number.isFinite(subEndMs) &&
+      subEndMs > nowMs;
+    if (hasActivePaidPlan) {
+      activePaidExpiresAt = profile.subscription_ends_at ?? null;
+    }
+
+    const parsedTrialMs = profile.trial_ends_at ? Date.parse(profile.trial_ends_at) : NaN;
+    isTrialActive =
+      !hasActivePaidPlan &&
+      rawTier === 'trial' &&
+      rawStatus !== 'revoked' &&
+      Number.isFinite(parsedTrialMs) &&
+      parsedTrialMs > nowMs;
+    if (isTrialActive) {
+      trialEndMs = parsedTrialMs;
+      trialEndIso = profile.trial_ends_at ?? null;
+    }
   }
 
   if (hasActivePaidPlan) {
@@ -197,6 +243,9 @@ export function computeSubscriptionState(
       isTrialActive: false,
       hasActivePaidPlan: true,
       isAccessExpired: false,
+      isRevoked: false,
+      hasExpiredSubscription: false,
+      expiresAt: activePaidExpiresAt,
       trialHoursLeft: 0,
       trialDaysLeft: 0,
       trialRemainingShort: '',
@@ -207,18 +256,48 @@ export function computeSubscriptionState(
     };
   }
 
+  if (isTrialActive && Number.isFinite(trialEndMs)) {
+    const remaining = formatTrialRemaining(trialEndMs - nowMs);
+    return {
+      normalizedTier: 'trial',
+      isTrialActive: true,
+      hasActivePaidPlan: false,
+      isAccessExpired: false,
+      isRevoked: false,
+      hasExpiredSubscription: false,
+      expiresAt: trialEndIso,
+      trialHoursLeft: remaining.hoursLeft,
+      trialDaysLeft: remaining.daysLeft,
+      trialRemainingShort: remaining.shortText,
+      topBarBadgeLabel: `7-Day Trial: ${remaining.shortText}`,
+      detailLabel: `7-Day Free Trial (${remaining.shortText})`,
+      scopeDescription:
+        'Full access during your 7-day free trial, then ZMW 30/month.',
+    };
+  }
+
+  const hasExpiredSubscription = isPaidTier || rawStatus === 'expired' || isRevoked;
+
   return {
     normalizedTier: 'expired',
     isTrialActive: false,
     hasActivePaidPlan: false,
     isAccessExpired: true,
+    isRevoked,
+    hasExpiredSubscription,
+    expiresAt: profile.subscription_ends_at ?? profile.trial_ends_at ?? null,
     trialHoursLeft: 0,
     trialDaysLeft: 0,
-    trialRemainingShort: 'Ended',
-    topBarBadgeLabel: 'Trial Ended',
-    detailLabel: 'Trial Ended — ZMW 30/mo Required',
-    scopeDescription:
-      'Your 7-day free trial or subscription has ended. Pay ZMW 30/month to restore access.',
+    trialRemainingShort: 'Expired',
+    topBarBadgeLabel: hasExpiredSubscription ? 'Expired / Renew' : 'Trial Ended',
+    detailLabel: isRevoked
+      ? 'Access Revoked — Renew (ZMW 30/mo)'
+      : hasExpiredSubscription
+        ? 'Expired / Renew — ZMW 30/mo Required'
+        : 'Trial Ended — ZMW 30/mo Required',
+    scopeDescription: isRevoked
+      ? 'Your subscription payment was refunded or revoked. Renew for ZMW 30/month to restore standard hubs. One-time purchases you own remain unlocked.'
+      : 'Your subscription or 7-day trial has expired. Renew for ZMW 30/month to restore standard hubs. Purchased short courses, materials, and tuition remain unlocked.',
   };
 }
 
@@ -297,8 +376,21 @@ export type PaymentCategory =
   | 'subscription'
   | 'short_course'
   | 'paid_material'
+  | 'tuition'
   | 'exam_unlock'
   | 'general';
+
+export interface CheckoutContext {
+  payment_type: PaymentCategory;
+  plan?: string | null;
+  course_id?: string | null;
+  enrollment_id?: string | null;
+  lecturer_id?: string | null;
+  resource_type?: string | null;
+  resource_id?: string | null;
+  title: string;
+  amount_zmw: number;
+}
 
 export const PAYMENT_CATEGORIES: Array<{
   id: PaymentCategory;
@@ -321,6 +413,11 @@ export const PAYMENT_CATEGORIES: Array<{
     description: 'One-time unlock for paid File Hub or Video Hub materials',
   },
   {
+    id: 'tuition',
+    label: 'Tuition Lesson',
+    description: '1-on-1 tuition session booking with a verified lecturer',
+  },
+  {
     id: 'exam_unlock',
     label: 'Exam Unlock',
     description: 'Practice exam packs or assessment reset request',
@@ -338,8 +435,16 @@ export interface GeneralPaymentRequest {
   amount_zmw: number;
   payment_purpose: string | null;
   payment_category: PaymentCategory | string;
+  payment_type?: PaymentCategory | string | null;
   reference_code: string | null;
   plan?: string | null;
+  course_id?: string | null;
+  enrollment_id?: string | null;
+  lecturer_id?: string | null;
+  resource_type?: string | null;
+  resource_id?: string | null;
+  target_title?: string | null;
+  target_label?: string | null;
   payer_phone?: string | null;
   payment_reference?: string | null;
   status: string;
@@ -355,6 +460,7 @@ export function normalizePaymentCategory(raw: unknown): PaymentCategory {
     val === 'subscription' ||
     val === 'short_course' ||
     val === 'paid_material' ||
+    val === 'tuition' ||
     val === 'exam_unlock' ||
     val === 'general'
   ) {

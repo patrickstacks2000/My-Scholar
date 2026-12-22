@@ -1,128 +1,210 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {
+  deriveSubscriptionStatus,
+  deriveUserAccessState,
+  hasActiveResourceEntitlement,
+  hasActiveSubscriptionEntitlement,
+  hasSubscriptionTimestampExpired,
+  isEntitlementActive,
+  isRevocationPaymentStatus,
+  normalizeUserAccessState,
+  type UserEntitlement,
+} from './entitlements';
+import { computeSubscriptionState } from './subscription';
 import { evaluatePaidAccessRecord } from '../../server/lib/paidAccessPolicy';
 
-test('ZMW 30 monthly subscription NEVER unlocks paid Short Courses', () => {
-  const withoutEnrollment = evaluatePaidAccessRecord({
-    isAdmin: false,
-    requiresPaidCourse: 'course-fin-101',
-    subscriptionTier: 'tier_2',
-    courseEnrollment: null,
-    legacyCourseEnrollment: null,
-  });
-  assert.equal(withoutEnrollment.allowed, false);
-  if (!withoutEnrollment.allowed) {
-    assert.equal(withoutEnrollment.status, 403);
-    assert.equal(withoutEnrollment.code, 'PAID_COURSE_REQUIRED');
-  }
+const NOW = Date.parse('2026-12-22T10:00:00Z');
+const FUTURE = new Date(NOW + 10 * 86_400_000).toISOString();
+const PAST = new Date(NOW - 60_000).toISOString();
 
-  const unverifiedLegacy = evaluatePaidAccessRecord({
-    isAdmin: false,
-    requiresPaidCourse: 'course-fin-101',
-    subscriptionTier: 'tier_2_pro',
-    courseEnrollment: null,
-    legacyCourseEnrollment: {
-      id: 'enr-pending',
-      status: 'pending',
-      payment_verified: false,
-    },
-  });
-  assert.equal(unverifiedLegacy.allowed, false);
-  if (!unverifiedLegacy.allowed) {
-    assert.equal(unverifiedLegacy.code, 'PAID_COURSE_REQUIRED');
-  }
+test('isEntitlementActive enforces status = active and expires_at rules', () => {
+  assert.equal(
+    isEntitlementActive({ entitlement_type: 'subscription', status: 'active', expires_at: FUTURE }, NOW),
+    true
+  );
+  assert.equal(
+    isEntitlementActive({ entitlement_type: 'subscription', status: 'active', expires_at: PAST }, NOW),
+    false
+  );
+  assert.equal(
+    isEntitlementActive({ entitlement_type: 'subscription', status: 'active', expires_at: null }, NOW),
+    false
+  );
+  assert.equal(
+    isEntitlementActive({ entitlement_type: 'subscription', status: 'revoked', expires_at: FUTURE }, NOW),
+    false
+  );
+  // One-time purchases with NULL expires_at stay active
+  assert.equal(
+    isEntitlementActive({ entitlement_type: 'short_course', status: 'active', expires_at: null }, NOW),
+    true
+  );
+  assert.equal(
+    isEntitlementActive({ entitlement_type: 'paid_material', status: 'active', expires_at: null }, NOW),
+    true
+  );
+  assert.equal(
+    isEntitlementActive({ entitlement_type: 'tuition', status: 'active', expires_at: null }, NOW),
+    true
+  );
+  assert.equal(
+    isEntitlementActive({ entitlement_type: 'short_course', status: 'revoked', expires_at: null }, NOW),
+    false
+  );
+});
 
-  const verifiedLegacy = evaluatePaidAccessRecord({
-    isAdmin: false,
-    requiresPaidCourse: 'course-fin-101',
-    subscriptionTier: 'trial',
-    courseEnrollment: null,
-    legacyCourseEnrollment: {
-      id: 'enr-verified',
+test('one-time purchases remain unlocked after subscription expires', () => {
+  const entitlements: UserEntitlement[] = [
+    {
+      user_id: 'u1',
+      entitlement_type: 'subscription',
+      resource_id: 'monthly',
       status: 'active',
-      payment_verified: true,
+      expires_at: PAST,
     },
-  });
-  assert.deepEqual(verifiedLegacy, { allowed: true });
+    {
+      user_id: 'u1',
+      entitlement_type: 'short_course',
+      resource_id: 'course-101',
+      status: 'active',
+      expires_at: null,
+    },
+    {
+      user_id: 'u1',
+      entitlement_type: 'paid_material',
+      resource_id: 'res-202',
+      status: 'active',
+      expires_at: null,
+    },
+    {
+      user_id: 'u1',
+      entitlement_type: 'tuition',
+      resource_id: 'book-303',
+      status: 'active',
+      expires_at: null,
+    },
+  ];
 
-  const verifiedModern = evaluatePaidAccessRecord({
-    isAdmin: false,
-    requiresPaidCourse: 'course-fin-101',
-    subscriptionTier: 'trial',
-    courseEnrollment: { id: 'ce-1' },
-  });
-  assert.deepEqual(verifiedModern, { allowed: true });
+  assert.equal(hasActiveSubscriptionEntitlement(entitlements, NOW), false);
+  assert.equal(deriveSubscriptionStatus(entitlements, NOW), 'expired');
+  assert.equal(hasActiveResourceEntitlement(entitlements, 'short_course', 'course-101', NOW), true);
+  assert.equal(hasActiveResourceEntitlement(entitlements, 'paid_material', 'res-202', NOW), true);
+  assert.equal(hasActiveResourceEntitlement(entitlements, 'material', 'res-202', NOW), true);
+  assert.equal(hasActiveResourceEntitlement(entitlements, 'tuition', 'book-303', NOW), true);
 });
 
-test('ZMW 30 monthly subscription NEVER unlocks paid study materials', () => {
-  const blocked = evaluatePaidAccessRecord({
-    isAdmin: false,
-    requiresPaidMaterial: 'res-paid-1',
-    isPaidResource: true,
+test('computeSubscriptionState ignores status-only shortcuts when user_entitlements are expired or revoked', () => {
+  const revokedEnts: UserEntitlement[] = [
+    {
+      user_id: 'u1',
+      entitlement_type: 'subscription',
+      resource_id: 'monthly',
+      status: 'revoked',
+      expires_at: FUTURE,
+    },
+  ];
+
+  const state = computeSubscriptionState(
+    {
+      subscription_tier: 'tier_2',
+      subscription_status: 'active', // stale status-only shortcut
+      trial_ends_at: null,
+      subscription_ends_at: FUTURE,
+    },
+    NOW,
+    revokedEnts
+  );
+
+  assert.equal(state.hasActivePaidPlan, false);
+  assert.equal(state.isAccessExpired, true);
+  assert.equal(state.isRevoked, true);
+  assert.equal(state.topBarBadgeLabel, 'Expired / Renew');
+});
+
+test('isRevocationPaymentStatus covers refunded, rejected, cancelled, and chargeback', () => {
+  assert.equal(isRevocationPaymentStatus('refunded'), true);
+  assert.equal(isRevocationPaymentStatus('rejected'), true);
+  assert.equal(isRevocationPaymentStatus('cancelled'), true);
+  assert.equal(isRevocationPaymentStatus('chargeback'), true);
+  assert.equal(isRevocationPaymentStatus('approved'), false);
+  assert.equal(isRevocationPaymentStatus('completed'), false);
+  assert.equal(isRevocationPaymentStatus('pending'), false);
+});
+
+test('evaluatePaidAccessRecord denies revoked user_entitlements even if legacy enrollment row exists', () => {
+  const decision = evaluatePaidAccessRecord({
+    requiresPaidCourse: 'course-101',
     subscriptionTier: 'tier_2',
-    materialUnlock: null,
+    nowMs: NOW,
+    courseEntitlement: {
+      entitlement_type: 'short_course',
+      status: 'revoked',
+      expires_at: null,
+    },
+    courseEnrollment: { id: 'legacy-enroll-1' },
   });
-  assert.equal(blocked.allowed, false);
-  if (!blocked.allowed) {
-    assert.equal(blocked.status, 403);
-    assert.equal(blocked.code, 'PAID_MATERIAL_REQUIRED');
+
+  assert.equal(decision.allowed, false);
+  if (!decision.allowed) {
+    assert.equal(decision.code, 'PAID_COURSE_REQUIRED');
   }
-
-  const pendingUnlock = evaluatePaidAccessRecord({
-    isAdmin: false,
-    requiresPaidMaterial: 'res-paid-1',
-    isPaidResource: true,
-    subscriptionTier: 'tier_2',
-    materialUnlock: { id: 'u-1', verified: false },
-  });
-  assert.equal(pendingUnlock.allowed, false);
-
-  const verifiedUnlock = evaluatePaidAccessRecord({
-    isAdmin: false,
-    requiresPaidMaterial: 'res-paid-1',
-    isPaidResource: true,
-    subscriptionTier: 'trial',
-    materialUnlock: { id: 'u-1', verified: true },
-  });
-  assert.deepEqual(verifiedUnlock, { allowed: true });
-
-  const freeResource = evaluatePaidAccessRecord({
-    isAdmin: false,
-    requiresPaidMaterial: 'res-free-1',
-    isPaidResource: false,
-    subscriptionTier: 'trial',
-    materialUnlock: null,
-  });
-  assert.deepEqual(freeResource, { allowed: true });
 });
 
-test('course owners, resource owners, and admins bypass paid locks cleanly', () => {
-  assert.deepEqual(
-    evaluatePaidAccessRecord({
-      isAdmin: true,
-      requiresPaidCourse: 'course-fin-101',
-      requiresPaidMaterial: 'res-paid-1',
-      isPaidResource: true,
-    }),
-    { allowed: true }
+test('normalizeUserAccessState flips stale full RPC payloads to payments_only past expiry', () => {
+  const state = normalizeUserAccessState(
+    {
+      access_mode: 'full',
+      subscription_status: 'active',
+      subscription_expires_at: PAST,
+      active_short_course_ids: ['course-1'],
+      entitlements: [
+        {
+          user_id: 'u1',
+          entitlement_type: 'material',
+          target_id: 'mat-99',
+          status: 'active',
+          expires_at: null,
+        },
+      ],
+    },
+    { nowMs: NOW }
   );
 
-  assert.deepEqual(
-    evaluatePaidAccessRecord({
-      isAdmin: false,
-      isCourseOwner: true,
-      requiresPaidCourse: 'course-fin-101',
-    }),
-    { allowed: true }
-  );
-
-  assert.deepEqual(
-    evaluatePaidAccessRecord({
-      isAdmin: false,
-      isResourceOwner: true,
-      requiresPaidMaterial: 'res-paid-1',
-      isPaidResource: true,
-    }),
-    { allowed: true }
-  );
+  assert.equal(state.access_mode, 'payments_only');
+  assert.equal(state.subscription_status, 'expired');
+  assert.deepEqual(state.active_short_course_ids, ['course-1']);
+  assert.deepEqual(state.active_material_ids, ['mat-99']);
 });
+
+test('deriveUserAccessState keeps admins full and blocks expired non-admins', () => {
+  const adminState = deriveUserAccessState({ role: 'admin', nowMs: NOW });
+  assert.equal(adminState.access_mode, 'full');
+
+  const expiredStudent = deriveUserAccessState({
+    role: 'student',
+    subscription_tier: 'tier_2',
+    subscription_status: 'active',
+    subscription_ends_at: PAST,
+    nowMs: NOW,
+  });
+  assert.equal(expiredStudent.access_mode, 'payments_only');
+  assert.equal(expiredStudent.subscription_status, 'expired');
+
+  const missingExpiryStudent = deriveUserAccessState({
+    role: 'student',
+    subscription_tier: 'tier_2',
+    subscription_status: 'active',
+    subscription_ends_at: null,
+    nowMs: NOW,
+  });
+  assert.equal(missingExpiryStudent.access_mode, 'payments_only');
+});
+
+test('hasSubscriptionTimestampExpired triggers payments_only lock when past expiry', () => {
+  assert.equal(hasSubscriptionTimestampExpired('full', PAST, { nowMs: NOW }), true);
+  assert.equal(hasSubscriptionTimestampExpired('full', FUTURE, { nowMs: NOW }), false);
+  assert.equal(hasSubscriptionTimestampExpired('full', null, { nowMs: NOW }), true);
+  assert.equal(hasSubscriptionTimestampExpired('full', PAST, { isAdmin: true, nowMs: NOW }), false);
+});
+

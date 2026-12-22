@@ -8,8 +8,9 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
-import { fetchProfile } from '../lib/supabase';
+import { fetchActiveUserEntitlements, fetchProfile } from '../lib/supabase';
 import type { Profile } from '../utils/academic';
+import type { UserEntitlement } from '../utils/entitlements';
 import {
   computeSubscriptionState,
   formatPendingVerificationReceipt,
@@ -24,10 +25,15 @@ interface UpgradePaywallModalProps {
   open: boolean;
   forced: boolean;
   profile: Profile;
+  entitlements?: ReadonlyArray<UserEntitlement> | null;
   defaultPlan?: SubscriptionPlanId;
   onClose: () => void;
   onPaymentSubmitted: (paymentReference: string) => void;
-  onUpgraded: (updatedProfile: Profile, planId: SubscriptionPlanId) => void;
+  onUpgraded: (
+    updatedProfile: Profile,
+    planId: SubscriptionPlanId,
+    nextEntitlements?: UserEntitlement[] | null
+  ) => void;
   onSignOut: () => void;
 }
 
@@ -35,6 +41,7 @@ export function UpgradePaywallModal({
   open,
   forced,
   profile,
+  entitlements,
   defaultPlan = 'tier_2',
   onClose,
   onPaymentSubmitted,
@@ -73,19 +80,22 @@ export function UpgradePaywallModal({
   if (!open) return null;
 
   const activePlan = getPlanOption(selectedPlan);
+  const subState = computeSubscriptionState(profile, Date.now(), entitlements);
 
   const handleCheckVerificationStatus = async () => {
     setCheckingStatus(true);
     setErrorMessage(null);
     setStatusNote(null);
     try {
-      const refreshed = await fetchProfile(profile.id);
-      if (refreshed) {
-        const nextState = computeSubscriptionState(refreshed);
-        if (!nextState.isAccessExpired) {
-          onUpgraded(refreshed, selectedPlan);
-          return;
-        }
+      const [refreshed, nextEntitlements] = await Promise.all([
+        fetchProfile(profile.id),
+        fetchActiveUserEntitlements(profile.id),
+      ]);
+      const targetProfile = refreshed ?? profile;
+      const nextState = computeSubscriptionState(targetProfile, Date.now(), nextEntitlements);
+      if (!nextState.isAccessExpired) {
+        onUpgraded(targetProfile, selectedPlan, nextEntitlements);
+        return;
       }
       setStatusNote(
         `Your payment request is still Pending Admin Verification. WhatsApp support: ${WHATSAPP_PAYMENT_SUPPORT_NUMBER}.`
@@ -124,13 +134,17 @@ export function UpgradePaywallModal({
                 className="font-display text-lg sm:text-xl font-semibold text-slate-900"
               >
                 {forced
-                  ? 'Your 7-Day Free Trial Has Ended'
+                  ? subState.isRevoked
+                    ? 'Subscription Revoked — Renew to Restore Access'
+                    : subState.hasExpiredSubscription
+                      ? 'Subscription Expired — Renew to Continue'
+                      : 'Your 7-Day Free Trial Has Ended'
                   : 'MyScholar Monthly Subscription'}
               </h2>
             </div>
             <p className="mt-1 text-sm text-slate-600">
               {forced
-                ? 'Submit a payment verification request below to restore standard hub access (paid Short Courses & paid materials remain separate).'
+                ? 'Submit a payment verification request below to renew standard hub access. Any short courses, paid materials, or tuition you already purchased remain unlocked.'
                 : 'Submit your payment request for manual admin verification to activate 30 days of standard hub access.'}
             </p>
           </div>

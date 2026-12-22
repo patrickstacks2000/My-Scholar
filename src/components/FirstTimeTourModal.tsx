@@ -61,7 +61,7 @@ export const TOUR_STEPS: TourStep[] = [
   },
 ];
 
-export const TOUR_STORAGE_PREFIX = 'my_scholar_tour_dismissed_v1';
+export const TOUR_VERSION = 'v1';
 
 export function getTourStepsForRole(role: TourRole = 'student'): TourStep[] {
   if (role === 'lecturer') {
@@ -86,40 +86,60 @@ export function getTourStepsForRole(role: TourRole = 'student'): TourStep[] {
   return TOUR_STEPS;
 }
 
-export function getTourStorageKey(userId?: string): string {
-  return `${TOUR_STORAGE_PREFIX}:${userId ?? 'guest'}`;
+export function getTourStorageKey(userId?: string | null): string {
+  return `myscholar:startup_tour:${TOUR_VERSION}:${userId ?? 'anon'}`;
 }
 
-export function getTourDismissed(userId?: string): boolean {
+export function hasDismissedTourLocally(userId?: string | null): boolean {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return false;
-    return window.localStorage.getItem(getTourStorageKey(userId)) === 'true';
+    return window.localStorage.getItem(getTourStorageKey(userId)) === '1';
   } catch {
     return false;
   }
 }
 
-export function setTourDismissed(dismissed: boolean, userId?: string): void {
+export function setTourDismissedLocally(userId?: string | null): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    const key = getTourStorageKey(userId);
-    if (dismissed) {
-      window.localStorage.setItem(key, 'true');
-    } else {
-      window.localStorage.removeItem(key);
-    }
+    window.localStorage.setItem(getTourStorageKey(userId), '1');
   } catch {
-    // Ignore storage quota or private-mode errors
+    // Ignore storage quota / privacy mode errors
   }
 }
 
+export function isForcedTourPreview(search?: string): boolean {
+  try {
+    const qs =
+      search ?? (typeof window !== 'undefined' ? window.location.search : '');
+    return new URLSearchParams(qs).get('tour') === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function shouldAutoOpenTour(params: {
+  userId?: string | null;
+  startupTourDismissedAt?: string | null;
+  legacyTourDismissed?: boolean | null;
+  dismissedInSession?: boolean;
+  search?: string;
+}): boolean {
+  if (isForcedTourPreview(params.search)) return false;
+  if (params.dismissedInSession) return false;
+  if (params.startupTourDismissedAt) return false;
+  if (params.legacyTourDismissed === true) return false;
+  if (hasDismissedTourLocally(params.userId)) return false;
+  return true;
+}
+
 interface FirstTimeTourModalProps {
-  userId?: string;
+  userId?: string | null;
   role?: TourRole;
   isOpen: boolean;
   onClose: () => void;
   onNavigate?: (tabKey: string) => void;
-  onPersistDismiss?: (neverShowAgain: boolean) => Promise<void> | void;
+  onPersistDismiss?: () => Promise<void> | void;
 }
 
 export const FirstTimeTourModal: React.FC<FirstTimeTourModalProps> = ({
@@ -131,47 +151,49 @@ export const FirstTimeTourModal: React.FC<FirstTimeTourModalProps> = ({
   onPersistDismiss,
 }) => {
   const [stepIndex, setStepIndex] = useState(0);
-  const [neverShowAgain, setNeverShowAgain] = useState(false);
 
   const steps = getTourStepsForRole(role);
 
   useEffect(() => {
     if (isOpen) {
       setStepIndex(0);
-      setNeverShowAgain(getTourDismissed(userId));
     }
   }, [isOpen, userId]);
+
+  const dismissAndClose = (targetSection?: WorkspaceSection) => {
+    // Optimistically mark dismissed locally first so slow networks never reopen it.
+    setTourDismissedLocally(userId);
+    onClose();
+    if (targetSection && onNavigate) {
+      onNavigate(targetSection);
+    }
+    try {
+      const maybePromise = onPersistDismiss?.();
+      if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
+        void (maybePromise as Promise<void>).catch(() => {
+          // Local dismissal already persisted
+        });
+      }
+    } catch {
+      // Local dismissal already persisted
+    }
+  };
 
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        setTourDismissed(neverShowAgain, userId);
-        void onPersistDismiss?.(neverShowAgain);
-        onClose();
+        dismissAndClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, neverShowAgain, userId, onPersistDismiss, onClose]);
+  }, [isOpen, userId, onPersistDismiss, onClose]);
 
   if (!isOpen) return null;
 
   const step = steps[stepIndex] ?? steps[0];
   const isLast = stepIndex === steps.length - 1;
-
-  const handleFinish = async (targetSection?: WorkspaceSection) => {
-    setTourDismissed(neverShowAgain, userId);
-    try {
-      await onPersistDismiss?.(neverShowAgain);
-    } catch {
-      // localStorage already updated cleanly
-    }
-    if (targetSection && onNavigate) {
-      onNavigate(targetSection);
-    }
-    onClose();
-  };
 
   return (
     <div
@@ -201,7 +223,7 @@ export const FirstTimeTourModal: React.FC<FirstTimeTourModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => void handleFinish()}
+            onClick={() => dismissAndClose()}
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
             aria-label="Close tour"
           >
@@ -238,34 +260,27 @@ export const FirstTimeTourModal: React.FC<FirstTimeTourModalProps> = ({
           </span>
         </div>
 
-        <label className="mt-5 flex cursor-pointer items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-800 hover:bg-slate-100/70 transition-colors">
-          <input
-            type="checkbox"
-            checked={neverShowAgain}
-            onChange={(e) => {
-              const checked = e.target.checked;
-              setNeverShowAgain(checked);
-              setTourDismissed(checked, userId);
-            }}
-            className="h-4 w-4 rounded border-slate-300 text-[#1E3A5F] accent-[#1E3A5F]"
-          />
-          <span className="font-medium">Never show again</span>
-        </label>
-
         <div className="mt-5 flex flex-wrap items-center justify-between gap-2.5 border-t border-slate-100 pt-4">
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               disabled={stepIndex === 0}
               onClick={() => setStepIndex((i) => Math.max(0, i - 1))}
-              className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+              className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
             >
               Back
+            </button>
+            <button
+              type="button"
+              onClick={() => dismissAndClose()}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+            >
+              Don&apos;t show again
             </button>
             {onNavigate && (
               <button
                 type="button"
-                onClick={() => void handleFinish(step.targetSection)}
+                onClick={() => dismissAndClose(step.targetSection)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E3A5F]/25 bg-[#1E3A5F]/5 px-3.5 py-2 text-sm font-medium text-[#1E3A5F] hover:bg-[#1E3A5F]/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
               >
                 <span>Open section</span>
@@ -274,26 +289,40 @@ export const FirstTimeTourModal: React.FC<FirstTimeTourModalProps> = ({
             )}
           </div>
 
-          {!isLast ? (
-            <button
-              type="button"
-              onClick={() => setStepIndex((i) => Math.min(steps.length - 1, i + 1))}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-5 py-2 text-sm font-semibold text-white hover:bg-[#162C49] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
-            >
-              <span>Next</span>
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void handleFinish()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
-            >
-              <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-              <span>Done</span>
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {!isLast && (
+              <button
+                type="button"
+                onClick={() => dismissAndClose()}
+                className="rounded-lg px-3 py-2 text-sm font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+              >
+                Skip
+              </button>
+            )}
+            {!isLast ? (
+              <button
+                type="button"
+                onClick={() => setStepIndex((i) => Math.min(steps.length - 1, i + 1))}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-5 py-2 text-sm font-semibold text-white hover:bg-[#162C49] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+              >
+                <span>Next</span>
+                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => dismissAndClose()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
+              >
+                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                <span>Finish</span>
+              </button>
+            )}
+          </div>
         </div>
+        <p className="mt-3 text-xs text-slate-500">
+          You can replay this guide anytime from <strong>Replay Tour</strong> in the sidebar or Profile.
+        </p>
       </div>
     </div>
   );
