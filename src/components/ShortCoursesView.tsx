@@ -1594,12 +1594,12 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           <GraduationCap className="h-8 w-8 text-slate-300 mx-auto mb-3" aria-hidden="true" />
           <p className="text-sm font-medium text-slate-900">
             {courses.length === 0
-              ? 'No real materials uploaded yet'
+              ? 'No short courses published yet'
               : 'No short courses match your search'}
           </p>
           <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
             {allowCreate
-              ? 'Publish a lecturer-led short course (ZMW 45–149) using the Create Short Course button.'
+              ? 'Publish a lecturer-led short course using the Create Short Course button.'
               : 'Check back soon for new Kuzipa AI and lecturer-led exam prep bootcamps.'}
           </p>
           {allowCreate && (

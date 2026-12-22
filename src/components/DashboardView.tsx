@@ -41,6 +41,7 @@ import {
   filterRealResourcesOnly,
   formatCategoryLabel,
   formatDurationSeconds,
+  getSavedCoursesForProfile,
   isApprovedLecturer,
   type Institution,
   type Profile,
@@ -51,6 +52,10 @@ import {
   buildRealAnalyticsBoard,
   type AnalyticsWindowDays,
 } from '../utils/engagement';
+import {
+  isExternalLinkStub,
+  resourceMatchesUserProgramOrInstitution,
+} from '../utils/fileHubSearch';
 import type { PracticeAttempt } from '../utils/examFolder';
 import type { ShortCourse, ShortCourseEnrollment } from '../utils/shortCourses';
 import {
@@ -69,6 +74,7 @@ interface DashboardViewProps {
 
 export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
   const [resources, setResources] = useState<Resource[]>([]);
+  const [allInstitutions, setAllInstitutions] = useState<Institution[]>([]);
   const [institution, setInstitution] = useState<Institution | null>(null);
   const [program, setProgram] = useState<Program | null>(null);
   const [practiceAttempts, setPracticeAttempts] = useState<PracticeAttempt[]>([]);
@@ -115,6 +121,7 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
       }
 
       if (catalogRes.status === 'fulfilled') {
+        setAllInstitutions(catalogRes.value.institutions);
         setInstitution(
           catalogRes.value.institutions.find((inst) => inst.id === profile.institution_id) ?? null
         );
@@ -141,7 +148,21 @@ export function DashboardView({ profile, onNavigate }: DashboardViewProps) {
     void loadDashboard(false);
   }, [profile.id, profile.institution_id, profile.program_id]);
 
-  const realResources = useMemo(() => filterRealResourcesOnly(resources), [resources]);
+  const savedCourses = useMemo(() => getSavedCoursesForProfile(profile), [profile]);
+
+  const realResources = useMemo(() => {
+    const nonDemo = filterRealResourcesOnly(resources);
+    return nonDemo.filter((item) => {
+      if (isExternalLinkStub(item)) return false;
+      if (profile.role === 'admin') return true;
+      return resourceMatchesUserProgramOrInstitution(
+        item,
+        allInstitutions,
+        profile,
+        savedCourses
+      );
+    });
+  }, [resources, allInstitutions, profile, savedCourses]);
   const fileResources = realResources.filter((r) => r.hub_type === 'file');
   const videoResources = realResources.filter((r) => r.hub_type === 'video');
   const subState = computeSubscriptionState(profile);

@@ -21,6 +21,11 @@ import {
   filterVideoHubResources,
   findInstitutionIdForTag,
   getCategoriesForContentType,
+  isExternalLinkStub,
+  resourceMatchesUserProgramOrInstitution,
+  SEED_UNILUS_LINK_STUB_IDS,
+  scoreResourcePriority,
+  sortResourcesSmartPriority,
   normalizeDoabBooks,
   normalizeInstitutionTag,
   normalizeOpenAlexWorks,
@@ -645,6 +650,257 @@ test('filterVideoHubResources matches immediately on multi-word query tokens and
   });
   assert.equal(topicCatResults.length, 1);
   assert.equal(topicCatResults[0].id, 'v1');
+});
+
+test('filterFileHubResources excludes UNILUS and aggregator stubs on empty search and prioritizes real uploads', () => {
+  const seedStubs: Resource[] = [
+    {
+      id: 'c00dacff-9b56-4350-90eb-b7d4e14a5cb9',
+      hub_type: 'file',
+      category: 'past_paper',
+      course_code: 'L112',
+      title: 'UNILUS Constitutional Law Final Exam Past Paper (2019)',
+      media_url: 'https://www.scribd.com/document/805931768/2019-final-exam-past-paper',
+      attachments_json: [],
+      institution_tag: 'UNILUS',
+      program_id: null,
+      institution_id: null,
+      academic_year: null,
+      thumbnail_url: null,
+      duration_seconds: null,
+      created_at: '2026-12-16T08:59:15.781Z',
+    },
+    {
+      id: 'ee57d98e-9fa5-44ee-aea5-44add0e7a2c3',
+      hub_type: 'file',
+      category: 'past_paper',
+      course_code: 'GEN101',
+      title: 'University of Lusaka (UNILUS) Past Papers & Notes — Studocu',
+      media_url: 'https://www.studocu.com/row/institution/university-of-lusaka/11280',
+      attachments_json: [],
+      institution_tag: 'UNILUS',
+      program_id: null,
+      institution_id: null,
+      academic_year: null,
+      thumbnail_url: null,
+      duration_seconds: null,
+      created_at: '2026-12-16T08:59:15.781Z',
+    },
+    {
+      id: '4f409b6b-0cce-4418-92d2-76c52a6c9b9b',
+      hub_type: 'file',
+      category: 'past_paper',
+      course_code: 'GEN101',
+      title: 'University of Lusaka (UNILUS) Course Documents — Course Hero',
+      media_url: 'https://www.coursehero.com/sitemap/schools/126410-University-of-Lusaka/',
+      attachments_json: [],
+      institution_tag: 'UNILUS',
+      program_id: null,
+      institution_id: null,
+      academic_year: null,
+      thumbnail_url: null,
+      duration_seconds: null,
+      created_at: '2026-12-16T08:59:15.781Z',
+    },
+  ];
+
+  const realUploads: Resource[] = [
+    {
+      id: 'upload-cs110',
+      hub_type: 'file',
+      category: 'study_material',
+      course_code: 'CS110',
+      title: 'Data Structures Lecture 1 Slides',
+      media_url: 'https://myscholar.zm/storage/cs110.pdf',
+      attachments_json: [{ name: 'CS110_Lec1.pdf', url: 'https://myscholar.zm/storage/cs110.pdf', size_bytes: 4096 }],
+      uploaded_by: 'user-lecturer-1',
+      source_type: 'uploaded_file',
+      institution_tag: 'UNZA',
+      institution_id: 'inst-unza',
+      program_id: 'prog-cs',
+      academic_year: 2026,
+      thumbnail_url: null,
+      duration_seconds: null,
+      created_at: '2026-12-20T10:00:00.000Z',
+    },
+    {
+      id: 'upload-ec201',
+      hub_type: 'file',
+      category: 'past_paper',
+      course_code: 'EC201',
+      title: 'Macroeconomics Midterm Paper 2025',
+      media_url: 'https://myscholar.zm/storage/ec201.pdf',
+      attachments_json: [{ name: 'EC201_2025.pdf', url: 'https://myscholar.zm/storage/ec201.pdf', size_bytes: 8192 }],
+      uploaded_by: 'user-student-2',
+      source_type: 'uploaded_file',
+      institution_tag: 'UNZA',
+      institution_id: 'inst-unza',
+      program_id: 'prog-econ',
+      academic_year: 2025,
+      thumbnail_url: null,
+      duration_seconds: null,
+      created_at: '2026-12-19T10:00:00.000Z',
+    },
+  ];
+
+  const allResources = [...seedStubs, ...realUploads];
+
+  // 1. Stub recognition
+  assert.equal(isExternalLinkStub(seedStubs[0]), true);
+  assert.equal(isExternalLinkStub(seedStubs[1]), true);
+  assert.equal(isExternalLinkStub(seedStubs[2]), true);
+  assert.equal(isExternalLinkStub(realUploads[0]), false);
+  assert.equal(isExternalLinkStub(realUploads[1]), false);
+
+  // 2. Empty search on an account with CS110 enrolled (UNZA): stubs are excluded,
+  // and ONLY real uploads matching the user's program/institution/courses are returned.
+  const defaultResults = filterFileHubResources(allResources, [], {
+    search: '',
+    institutionTag: 'All',
+    category: 'all',
+    courseCode: '',
+    academicYear: 'all',
+    savedCourses: [{ code: 'CS110', title: 'Data Structures' }],
+    profile: {
+      role: 'student',
+      institution_id: 'inst-unza',
+      institution_name: 'UNZA',
+      program_id: 'prog-cs',
+      program_name: 'Computer Science',
+      enrolled_courses: [{ code: 'CS110', title: 'Data Structures' }],
+      teachable_courses: [],
+      courses_taught: null,
+    },
+  });
+
+  assert.equal(defaultResults.length, 2);
+  assert.equal(defaultResults[0].id, 'upload-cs110');
+  assert.equal(defaultResults[1].id, 'upload-ec201');
+  assert.ok(!defaultResults.some((r) => SEED_UNILUS_LINK_STUB_IDS.has(r.id)));
+
+  // 2b. Even a UNILUS student with no real UNILUS uploads gets empty list (no UNILUS link stubs!)
+  const unilusStudentDefault = filterFileHubResources(allResources, [], {
+    search: '',
+    institutionTag: 'All',
+    category: 'all',
+    courseCode: '',
+    academicYear: 'all',
+    savedCourses: [],
+    profile: {
+      role: 'student',
+      institution_id: 'inst-unilus',
+      institution_name: 'UNILUS',
+      program_id: 'prog-law',
+      program_name: 'Bachelor of Laws (LLB)',
+      enrolled_courses: [],
+      teachable_courses: [],
+      courses_taught: null,
+    },
+  });
+  assert.equal(unilusStudentDefault.length, 0);
+
+  // 2c. Video lectures on YouTube are NOT classified as external link stubs
+  const videoLecture: Resource = {
+    id: 'vid-1',
+    hub_type: 'video',
+    category: 'lecture_recording',
+    course_code: 'CS110',
+    title: 'CS110 Recursion Lecture',
+    media_url: 'https://www.youtube.com/watch?v=abc123def45',
+    attachments_json: [],
+    program_id: 'prog-cs',
+    institution_id: 'inst-unza',
+    academic_year: 2026,
+    thumbnail_url: null,
+    duration_seconds: 1200,
+    created_at: '2026-12-20T12:00:00.000Z',
+  };
+  assert.equal(isExternalLinkStub(videoLecture), false);
+  assert.equal(
+    resourceMatchesUserProgramOrInstitution(videoLecture, [], {
+      role: 'student',
+      institution_id: 'inst-unza',
+      institution_name: 'UNZA',
+      program_id: 'prog-cs',
+      program_name: 'Computer Science',
+      enrolled_courses: [],
+      teachable_courses: [],
+      courses_taught: null,
+    }),
+    true
+  );
+
+  // 3. User with no matching uploads gets empty list (not UNILUS fallbacks)
+  const emptyResults = filterFileHubResources(seedStubs, [], {
+    search: '',
+    institutionTag: 'All',
+    category: 'all',
+    courseCode: '',
+    academicYear: 'all',
+    savedCourses: [{ code: 'MED101', title: 'Anatomy' }],
+  });
+  assert.equal(emptyResults.length, 0);
+
+  // 4. Generic searches ("past paper", "notes") or other universities ("UNZA") do NOT surface UNILUS/Studocu/Course Hero stubs
+  for (const q of ['UNZA', 'past paper', 'notes', 'documents']) {
+    const res = filterFileHubResources(allResources, [], {
+      search: q,
+      institutionTag: 'All',
+      category: 'all',
+      courseCode: '',
+      academicYear: 'all',
+    });
+    assert.ok(
+      !res.some((r) => SEED_UNILUS_LINK_STUB_IDS.has(r.id)),
+      `Query "${q}" must not return UNILUS/Studocu/Course Hero stubs`
+    );
+  }
+
+  // 5. Explicitly searching for UNILUS, Studocu, or Course Hero surfaces matching items
+  const unilusResults = filterFileHubResources(allResources, [], {
+    search: 'UNILUS',
+    institutionTag: 'All',
+    category: 'all',
+    courseCode: '',
+    academicYear: 'all',
+  });
+  assert.ok(unilusResults.length > 0);
+  assert.ok(unilusResults.some((r) => r.id === 'c00dacff-9b56-4350-90eb-b7d4e14a5cb9'));
+
+  const studocuResults = filterFileHubResources(allResources, [], {
+    search: 'studocu',
+    institutionTag: 'All',
+    category: 'all',
+    courseCode: '',
+    academicYear: 'all',
+  });
+  assert.deepEqual(
+    studocuResults.map((r) => r.id),
+    ['ee57d98e-9fa5-44ee-aea5-44add0e7a2c3']
+  );
+
+  const courseHeroResults = filterFileHubResources(allResources, [], {
+    search: 'course hero',
+    institutionTag: 'All',
+    category: 'all',
+    courseCode: '',
+    academicYear: 'all',
+  });
+  assert.deepEqual(
+    courseHeroResults.map((r) => r.id),
+    ['4f409b6b-0cce-4418-92d2-76c52a6c9b9b']
+  );
+
+  // 6. Explicitly filtering by course code L112 surfaces Constitutional Law past paper
+  const l112Results = filterFileHubResources(allResources, [], {
+    search: '',
+    courseCode: 'L112',
+    institutionTag: 'All',
+    category: 'all',
+    academicYear: 'all',
+  });
+  assert.equal(l112Results.length, 1);
+  assert.equal(l112Results[0].id, 'c00dacff-9b56-4350-90eb-b7d4e14a5cb9');
 });
 
 

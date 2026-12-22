@@ -3,8 +3,11 @@ import {
   formatCategoryLabel,
   normalizeResourceAttachments,
   normalizeResourceVideos,
+  resourceMatchesSavedCourses,
   type Institution,
   type OriginScope,
+  type Profile,
+  type ProfileCourseEntry,
   type Resource,
 } from './academic.ts';
 
@@ -208,6 +211,328 @@ export function sortResourcesLocalFirst(
   return [...localItems, ...internationalItems];
 }
 
+export const SEED_UNILUS_LINK_STUB_IDS = new Set<string>([
+  'c00dacff-9b56-4350-90eb-b7d4e14a5cb9', // UNILUS Constitutional Law Final Exam Past Paper (2019)
+  'ee57d98e-9fa5-44ee-aea5-44add0e7a2c3', // University of Lusaka (UNILUS) Past Papers & Notes — Studocu
+  '4f409b6b-0cce-4418-92d2-76c52a6c9b9b', // University of Lusaka (UNILUS) Course Documents — Course Hero
+]);
+
+export type FileHubUserProfile = Pick<
+  Profile,
+  | 'role'
+  | 'institution_id'
+  | 'institution_name'
+  | 'program_id'
+  | 'program_name'
+  | 'enrolled_courses'
+  | 'teachable_courses'
+  | 'courses_taught'
+> & { id?: string | null };
+
+const GENERIC_EXTERNAL_LINK_TOKENS = new Set<string>([
+  'the',
+  'and',
+  'for',
+  'with',
+  'past',
+  'paper',
+  'papers',
+  'exam',
+  'exams',
+  'final',
+  'note',
+  'notes',
+  'study',
+  'material',
+  'materials',
+  'book',
+  'books',
+  'course',
+  'courses',
+  'document',
+  'documents',
+  'university',
+  'college',
+  'lecture',
+  'slides',
+  'guide',
+  'pdf',
+  'all',
+]);
+
+export function isExternalLinkStub(resource: Resource): boolean {
+  // Video Hub entries intentionally link to YouTube / Drive lectures
+  if (resource.hub_type === 'video') return false;
+
+  if (SEED_UNILUS_LINK_STUB_IDS.has(resource.id)) return true;
+
+  const url = (
+    resource.external_url ||
+    resource.external_pdf_url ||
+    resource.media_url ||
+    ''
+  ).toLowerCase();
+  const title = (resource.title || '').toLowerCase();
+
+  // Known external aggregators / scrapers
+  if (
+    url.includes('studocu.com') ||
+    url.includes('coursehero.com') ||
+    url.includes('scribd.com') ||
+    title.includes('studocu') ||
+    title.includes('course hero')
+  ) {
+    return true;
+  }
+
+  // Real files uploaded by users/lecturers/admins are not stubs
+  if (
+    resource.source_type === 'uploaded_file' ||
+    Boolean(
+      resource.uploaded_by ||
+      resource.contributor_id ||
+      resource.submitted_by_user_id ||
+      resource.file_sha256
+    )
+  ) {
+    return false;
+  }
+
+  // Files with non-external attachments
+  const attachments = normalizeResourceAttachments(resource);
+  const hasUploadedFile = attachments.some(
+    (a) => !a.is_external && (a.size_bytes > 0 || (a.url && !a.url.startsWith('http')))
+  );
+  if (hasUploadedFile) return false;
+
+  // Stubs without attachments that link to external pages (not direct document downloads)
+  if (url.startsWith('http://') || url.startsWith('https://')) {
+    const isDocFile = /\.(pdf|docx?|pptx?|xlsx?|txt|zip)(\?.*)?$/i.test(url);
+    if (!isDocFile) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function resourceMatchesUserProgramOrInstitution(
+  item: Resource,
+  institutions: Institution[],
+  profile?: FileHubUserProfile | null,
+  savedCourses?: ProfileCourseEntry[]
+): boolean {
+  if (!profile) return false;
+
+  // Always show files uploaded by the current user themselves
+  if (
+    profile.id &&
+    (item.uploaded_by === profile.id ||
+      item.contributor_id === profile.id ||
+      item.submitted_by_user_id === profile.id)
+  ) {
+    return true;
+  }
+
+  // Saved enrolled / teachable course match
+  if (savedCourses && savedCourses.length > 0 && resourceMatchesSavedCourses(item, savedCourses)) {
+    return true;
+  }
+
+  // Legacy courses_taught array (string entries like "LAW101 - Constitutional Law")
+  if (Array.isArray(profile.courses_taught) && profile.courses_taught.length > 0) {
+    const itemHay = `${item.course_code ?? ''} ${item.title} ${item.extracted_text ?? ''}`.toLowerCase();
+    const matchedTaught = profile.courses_taught.some((entry) => {
+      const clean = String(entry ?? '').trim().toLowerCase();
+      if (clean.length < 3) return false;
+      const codePrefix = clean.split(/[\s\-:]+/)[0];
+      if (codePrefix && codePrefix.length >= 3 && itemHay.includes(codePrefix)) {
+        return true;
+      }
+      return itemHay.includes(clean);
+    });
+    if (matchedTaught) return true;
+  }
+
+  // Program match
+  if (profile.program_id && item.program_id && item.program_id === profile.program_id) {
+    return true;
+  }
+  if (profile.program_name && profile.program_name.trim().length >= 3) {
+    const pName = profile.program_name.toLowerCase().trim();
+    const itemHay = `${item.title} ${item.course_code ?? ''} ${item.extracted_text ?? ''}`.toLowerCase();
+    if (itemHay.includes(pName)) {
+      return true;
+    }
+  }
+
+  // Institution match
+  if (
+    profile.institution_id &&
+    item.institution_id &&
+    item.institution_id === profile.institution_id
+  ) {
+    return true;
+  }
+  const userInstTag = profile.institution_name
+    ? normalizeInstitutionTag(profile.institution_name)
+    : null;
+  if (userInstTag && userInstTag !== 'Other') {
+    const itemInstTag = resolveResourceInstitutionTag(item, institutions);
+    if (itemInstTag === userInstTag) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function externalLinkMatchesExplicitQuery(
+  item: Resource,
+  query: string,
+  courseFilter: string
+): boolean {
+  const titleLower = (item.title ?? '').toLowerCase();
+  const codeLower = (item.course_code ?? '').toLowerCase();
+  const instLower = (item.institution_tag ?? '').toLowerCase();
+  const urlLower = (
+    item.external_url ||
+    item.external_pdf_url ||
+    item.media_url ||
+    ''
+  ).toLowerCase();
+
+  // Exact course-code filter match (e.g. L112)
+  if (courseFilter && codeLower && codeLower.includes(courseFilter)) {
+    return true;
+  }
+
+  if (!query) return false;
+
+  const isUnilusStub =
+    SEED_UNILUS_LINK_STUB_IDS.has(item.id) ||
+    instLower === 'unilus' ||
+    titleLower.includes('unilus') ||
+    titleLower.includes('university of lusaka');
+
+  // If the user explicitly searches for the provider (Studocu / Course Hero / Scribd)
+  if (
+    (query.includes('studocu') && (urlLower.includes('studocu') || titleLower.includes('studocu'))) ||
+    ((query.includes('course hero') || query.includes('coursehero')) &&
+      (urlLower.includes('coursehero') || titleLower.includes('course hero'))) ||
+    (query.includes('scribd') && (urlLower.includes('scribd') || titleLower.includes('scribd')))
+  ) {
+    return true;
+  }
+
+  // If it's a UNILUS stub, require explicit UNILUS / Lusaka / specific course code / subject match
+  if (isUnilusStub) {
+    const mentionsOtherUniversity =
+      /\b(unza|cbu|zcas|zcasu|mulungushi|cavendish|ecz|copperbelt)\b/.test(query);
+    if (mentionsOtherUniversity && !query.includes('unilus') && !query.includes('lusaka')) {
+      return false;
+    }
+    if (query.includes('unilus') || query.includes('lusaka')) {
+      return true;
+    }
+    if (codeLower && codeLower !== 'gen101' && query.includes(codeLower)) {
+      return true;
+    }
+    if (query.includes('constitutional') && titleLower.includes('constitutional')) {
+      return true;
+    }
+    return false;
+  }
+
+  // For any other external web stub, require at least one specific (non-generic) token match
+  const specificTokens = query
+    .split(/\s+/)
+    .filter((tok) => tok.length >= 3 && !GENERIC_EXTERNAL_LINK_TOKENS.has(tok));
+  if (specificTokens.length === 0) {
+    return false;
+  }
+  const hay = `${titleLower} ${codeLower} ${instLower} ${urlLower}`;
+  return specificTokens.every((tok) => hay.includes(tok));
+}
+
+export function scoreResourcePriority(
+  item: Resource,
+  institutions: Institution[],
+  profile?: FileHubUserProfile | null,
+  savedCourses?: ProfileCourseEntry[]
+): number {
+  let score = 0;
+
+  // Real files uploaded by students, lecturers, or admins get high baseline priority
+  const isRealUpload = Boolean(
+    item.uploaded_by ||
+    item.contributor_id ||
+    item.submitted_by_user_id ||
+    item.file_sha256 ||
+    item.source_type === 'uploaded_file'
+  );
+  if (isRealUpload) {
+    score += 50;
+  }
+
+  // Saved / enrolled / taught courses match (highest academic priority)
+  if (savedCourses && savedCourses.length > 0) {
+    if (resourceMatchesSavedCourses(item, savedCourses)) {
+      score += 100;
+    }
+  }
+
+  // Program match
+  if (profile?.program_id && item.program_id && item.program_id === profile.program_id) {
+    score += 40;
+  } else if (profile?.program_name && profile.program_name.trim()) {
+    const pName = profile.program_name.toLowerCase().trim();
+    const itemHay = `${item.title} ${item.course_code ?? ''} ${item.extracted_text ?? ''}`.toLowerCase();
+    if (itemHay.includes(pName)) {
+      score += 35;
+    }
+  }
+
+  // Institution match
+  const itemInstTag = resolveResourceInstitutionTag(item, institutions);
+  const userInstName = profile?.institution_name ? normalizeInstitutionTag(profile.institution_name) : null;
+  if (profile?.institution_id && item.institution_id && item.institution_id === profile.institution_id) {
+    score += 30;
+  } else if (userInstName && userInstName !== 'Other' && itemInstTag === userInstName) {
+    score += 25;
+  }
+
+  // Local Zambian scope
+  if (resolveResourceOriginScope(item, institutions) === 'local') {
+    score += 10;
+  }
+
+  return score;
+}
+
+export function sortResourcesSmartPriority(
+  resources: Resource[],
+  institutions: Institution[],
+  profile?: FileHubUserProfile | null,
+  savedCourses?: ProfileCourseEntry[]
+): Resource[] {
+  return [...resources].sort((a, b) => {
+    const scoreA = scoreResourcePriority(a, institutions, profile, savedCourses);
+    const scoreB = scoreResourcePriority(b, institutions, profile, savedCourses);
+    if (scoreB !== scoreA) {
+      return scoreB - scoreA;
+    }
+    const originA = resolveResourceOriginScope(a, institutions) === 'local' ? 1 : 0;
+    const originB = resolveResourceOriginScope(b, institutions) === 'local' ? 1 : 0;
+    if (originB !== originA) {
+      return originB - originA;
+    }
+    const dateA = a.created_at ? new Date(a.created_at).getTime() : 0;
+    const dateB = b.created_at ? new Date(b.created_at).getTime() : 0;
+    return dateB - dateA;
+  });
+}
+
 export interface FileHubFilterCriteria {
   search: string;
   contentType?: FileHubContentTypeFilter;
@@ -216,6 +541,8 @@ export interface FileHubFilterCriteria {
   category: string;
   courseCode: string;
   academicYear: string;
+  profile?: FileHubUserProfile | null;
+  savedCourses?: ProfileCourseEntry[];
 }
 
 export function filterFileHubResources(
@@ -227,8 +554,42 @@ export function filterFileHubResources(
   const courseFilter = criteria.courseCode.trim().toLowerCase();
   const contentTypeFilter = criteria.contentType ?? 'all';
   const originFilter = criteria.originScope ?? 'all';
+  const hasActiveQuery = Boolean(query || courseFilter);
 
   const matched = resources.filter((item) => {
+    const isStub = isExternalLinkStub(item);
+
+    // 1. Default view (empty search / course filter):
+    // Never show external link stubs (Studocu, Course Hero, Scribd, UNILUS fallbacks),
+    // and when a user profile is provided, only show real uploaded files matching the
+    // user's program, institution, courses, or own uploads.
+    if (!hasActiveQuery) {
+      if (isStub) {
+        return false;
+      }
+      if (criteria.profile && criteria.profile.role !== 'admin') {
+        if (
+          !resourceMatchesUserProgramOrInstitution(
+            item,
+            institutions,
+            criteria.profile,
+            criteria.savedCourses
+          )
+        ) {
+          return false;
+        }
+      }
+    }
+
+    // 2. Active search / course filter:
+    // External web links (Studocu / Course Hero / Scribd / UNILUS stubs) ONLY surface
+    // when the user explicitly types a matching query or course code.
+    if (hasActiveQuery && isStub) {
+      if (!externalLinkMatchesExplicitQuery(item, query, courseFilter)) {
+        return false;
+      }
+    }
+
     const itemOrigin = resolveResourceOriginScope(item, institutions);
     if (originFilter !== 'all' && itemOrigin !== originFilter) {
       return false;
@@ -281,14 +642,23 @@ export function filterFileHubResources(
         .toLowerCase();
 
       if (!hay.includes(query)) {
-        return false;
+        const queryTokens = query.split(/\s+/).filter(Boolean);
+        const matchesAll = queryTokens.length > 0 && queryTokens.every((tok) => hay.includes(tok));
+        if (!matchesAll) {
+          return false;
+        }
       }
     }
 
     return true;
   });
 
-  return sortResourcesLocalFirst(matched, institutions);
+  return sortResourcesSmartPriority(
+    matched,
+    institutions,
+    criteria.profile,
+    criteria.savedCourses
+  );
 }
 
 export interface VideoHubFilterCriteria {

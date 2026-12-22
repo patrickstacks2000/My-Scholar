@@ -61,7 +61,6 @@ import type {
   ShortCourseModule,
   ShortCourseSlide,
 } from '../utils/shortCourses';
-import { mergeCatalogShortCourses } from '../utils/shortCourseCatalog25';
 import type {
   SocialComment,
   SocialPost,
@@ -76,12 +75,6 @@ import {
   type GeminiErrorCode,
 } from '../utils/geminiRetry';
 import type { GoogleSearchHubContext, GroundingSource } from '../utils/grounding';
-import {
-  STARTER_PRACTICE_EXAMS,
-  STARTER_QUIZLETS,
-  STARTER_SHORT_COURSES,
-  mergeWithStarterSeed,
-} from '../utils/starterSeed';
 import { findDuplicateUploadMatch } from '../utils/uploadDedupe';
 import { exportStoredThreadsForUser } from '../utils/kuzipaThreads';
 import {
@@ -95,8 +88,36 @@ import {
   invalidateClientCache,
 } from '../utils/clientCache';
 
-const SUPABASE_URL = 'https://vppnkktmckbnjehzpnbq.supabase.co';
-const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_H6276gzvVlT9h9usoyk4sA_iv4weIPd';
+const ENV_SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL?.trim() || '';
+const ENV_SUPABASE_KEY =
+  import.meta.env.VITE_SUPABASE_ANON_KEY?.trim() ||
+  import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
+  '';
+
+if (!ENV_SUPABASE_URL || !ENV_SUPABASE_KEY) {
+  console.warn(
+    '[Supabase Config] VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY not provided at build time; using configured live project endpoint.'
+  );
+}
+
+const SUPABASE_URL = ENV_SUPABASE_URL || 'https://vppnkktmckbnjehzpnbq.supabase.co';
+const SUPABASE_PUBLISHABLE_KEY =
+  ENV_SUPABASE_KEY || 'sb_publishable_H6276gzvVlT9h9usoyk4sA_iv4weIPd';
+
+export function logSupabaseError(
+  table: string,
+  action: string,
+  error: { message?: string; code?: string; details?: string; hint?: string } | null | undefined
+): void {
+  console.error('[Supabase Error]', {
+    table,
+    action,
+    code: error?.code ?? null,
+    message: error?.message ?? 'Unknown error',
+    details: error?.details ?? null,
+    hint: error?.hint ?? null,
+  });
+}
 
 let cachedAccessToken: string | null = null;
 let cachedAccessTokenExpiresAtMs = 0;
@@ -666,9 +687,8 @@ export async function sendPasswordRecoveryEmail(identifier: string): Promise<{ e
     targetEmail = resolvedEmail;
   }
 
-  const redirectTo = typeof window !== 'undefined' ? window.location.origin : undefined;
   const { error } = await supabase.auth.resetPasswordForEmail(targetEmail, {
-    redirectTo,
+    redirectTo: 'https://my-scholar.fly.dev/reset-password',
   });
 
   if (error) {
@@ -701,6 +721,7 @@ export async function fetchProfile(userId: string): Promise<Profile | null> {
     .maybeSingle();
 
   if (error) {
+    logSupabaseError('profiles', 'select', error);
     throw new Error(sanitizeHttpErrorMessage(error.message, 'Unable to load user profile.'));
   }
 
@@ -857,6 +878,7 @@ export async function fetchOrCreateProfile(
     .single();
 
   if (error || !data) {
+    logSupabaseError('profiles', 'insert', error);
     throw new Error(error?.message || 'Unable to load user profile.');
   }
   return mergeLecturerFallbackFromAuthMeta(data as Profile, options?.userMetadata);
@@ -878,9 +900,11 @@ export async function fetchInstitutionsAndPrograms(options?: {
       ]);
 
       if (instResult.error) {
+        logSupabaseError('institutions', 'select', instResult.error);
         throw new Error(`Failed to load universities: ${instResult.error.message}`);
       }
       if (progResult.error) {
+        logSupabaseError('programs', 'select', progResult.error);
         throw new Error(`Failed to load programs: ${progResult.error.message}`);
       }
 
@@ -1093,13 +1117,13 @@ export async function persistTourDismissed(
 }
 
 const RESOURCE_SELECT_LEGACY =
-  'id, title, hub_type, category, course_code, academic_year, media_url, video_url, playlist_items_json, thumbnail_url, duration_seconds, extracted_text, attachments_json, external_url, uploaded_by, contributor_id, origin_scope, approval_status, is_demo, program_id, institution_id, created_at';
+  'id, title, hub_type, category, course_code, academic_year, media_url, video_url, playlist_items_json, thumbnail_url, duration_seconds, extracted_text, attachments_json, external_url, institution_tag, uploaded_by, contributor_id, origin_scope, approval_status, is_demo, program_id, institution_id, created_at';
 
 const RESOURCE_SELECT_FULL =
   `${RESOURCE_SELECT_LEGACY}, submitted_by_user_id, submitted_by_role, reward_granted, file_sha256, source_type, file_size_bytes, is_paid, price_zmw`;
 
 const RESOURCE_SELECT_DASHBOARD_LEGACY =
-  'id, title, hub_type, category, course_code, academic_year, media_url, duration_seconds, uploaded_by, contributor_id, origin_scope, approval_status, is_demo, program_id, institution_id, created_at';
+  'id, title, hub_type, category, course_code, academic_year, media_url, external_url, attachments_json, institution_tag, duration_seconds, uploaded_by, contributor_id, origin_scope, approval_status, is_demo, program_id, institution_id, created_at';
 
 const RESOURCE_SELECT_DASHBOARD_FULL =
   `${RESOURCE_SELECT_DASHBOARD_LEGACY}, submitted_by_user_id`;
@@ -1117,6 +1141,7 @@ function isMissingResourceTrackingColumnError(err: { code?: string; message?: st
     msg.includes('file_size_bytes') ||
     msg.includes('is_paid') ||
     msg.includes('price_zmw') ||
+    msg.includes('institution_tag') ||
     msg.includes('schema cache')
   );
 }
@@ -1141,6 +1166,7 @@ export async function fetchHubResources(hubType: HubType): Promise<Resource[]> {
   }
 
   if (error) {
+    logSupabaseError('resources', `select_${hubType}`, error);
     throw new Error(error.message);
   }
 
@@ -1178,6 +1204,7 @@ export async function fetchDashboardResources(options?: {
       }
 
       if (error) {
+        logSupabaseError('resources', 'select_dashboard', error);
         throw new Error(error.message);
       }
 
@@ -1216,6 +1243,7 @@ export async function fetchAllAccessibleResources(options?: {
       }
 
       if (error) {
+        logSupabaseError('resources', 'select_all_accessible', error);
         throw new Error(error.message);
       }
 
@@ -2193,9 +2221,11 @@ export async function fetchLecturerDirectoryData(): Promise<{
   ]);
 
   if (lectResult.error) {
+    logSupabaseError('profiles', 'select_verified_lecturers', lectResult.error);
     throw new Error(`Failed to load lecturers: ${lectResult.error.message}`);
   }
   if (courseResult.error) {
+    logSupabaseError('lecturer_courses', 'select', courseResult.error);
     throw new Error(`Failed to load eligible courses: ${courseResult.error.message}`);
   }
 
@@ -2216,6 +2246,7 @@ export async function fetchStudentBookings(studentId: string): Promise<TuitionBo
     .order('session_date', { ascending: false });
 
   if (error) {
+    logSupabaseError('tuition_bookings', 'select_student', error);
     throw new Error(`Failed to load your tuition bookings: ${error.message}`);
   }
 
@@ -2304,12 +2335,15 @@ export async function fetchLecturerWorkspaceData(
   ]);
 
   if (courseResult.error) {
+    logSupabaseError('lecturer_courses', 'select_workspace', courseResult.error);
     throw new Error(`Failed to load eligible courses: ${courseResult.error.message}`);
   }
   if (bookingResult.error) {
+    logSupabaseError('tuition_bookings', 'select_lecturer', bookingResult.error);
     throw new Error(`Failed to load tuition bookings: ${bookingResult.error.message}`);
   }
   if (ledgerResult.error) {
+    logSupabaseError('commission_ledger', 'select_lecturer', ledgerResult.error);
     throw new Error(`Failed to load commission ledger: ${ledgerResult.error.message}`);
   }
 
@@ -2494,44 +2528,17 @@ export async function completeTuitionBookingAndRecordCommission(
 }
 
 export async function fetchQuizlets(): Promise<Quizlet[]> {
-  const [quizRes, starterRes] = await Promise.all([
-    supabase
-      .from('quizlets')
-      .select('id, title, course_code, topic, program_id, institution_id, questions_json, created_at')
-      .order('created_at', { ascending: false }),
-    supabase
-      .from('starter_sets')
-      .select('id, title, course_code, topic, questions_json, created_at')
-      .eq('set_type', 'quizlet')
-      .order('created_at', { ascending: false }),
-  ]);
+  const { data, error } = await supabase
+    .from('quizlets')
+    .select('id, title, course_code, topic, program_id, institution_id, questions_json, created_at')
+    .order('created_at', { ascending: false });
 
-  const dbStarterQuizlets: Quizlet[] =
-    !starterRes.error && Array.isArray(starterRes.data)
-      ? starterRes.data.map((row) =>
-          sanitizeAndValidateQuizlet({
-            id: String(row.id),
-            title: String(row.title ?? 'Starter Quizlet'),
-            course_code: String(row.course_code ?? 'GENERAL').toUpperCase(),
-            topic: typeof row.topic === 'string' ? row.topic : null,
-            program_id: null,
-            institution_id: null,
-            questions_json: row.questions_json ?? [],
-            created_at: String(row.created_at ?? new Date().toISOString()),
-          })
-        )
-      : [];
-
-  const sanitizedSeedQuizlets = STARTER_QUIZLETS.map((q) => sanitizeAndValidateQuizlet(q));
-  const combinedStarter = [...dbStarterQuizlets, ...sanitizedSeedQuizlets];
-
-  if (quizRes.error) {
-    return combinedStarter;
+  if (error) {
+    logSupabaseError('quizlets', 'select', error);
+    throw new Error(`Failed to load quizlets: ${error.message}`);
   }
-  const normalizedDbRows = ((quizRes.data ?? []) as Quizlet[]).map((row) =>
-    sanitizeAndValidateQuizlet(row)
-  );
-  return mergeWithStarterSeed(normalizedDbRows, combinedStarter);
+
+  return ((data ?? []) as Quizlet[]).map((row) => sanitizeAndValidateQuizlet(row));
 }
 
 export async function generateQuizlet(params: {
@@ -2685,41 +2692,11 @@ export async function fetchPracticeExams(): Promise<PracticeExam[]> {
     examRows = (initialRes.data ?? []) as unknown as PracticeExam[];
   }
 
-  const starterRes = await supabase
-    .from('starter_sets')
-    .select('id, title, course_code, academic_year, duration_mins, questions_json, created_at')
-    .eq('set_type', 'practice_exam')
-    .order('created_at', { ascending: false });
-
-  const dbStarterExams: PracticeExam[] =
-    !starterRes.error && Array.isArray(starterRes.data)
-      ? starterRes.data.map((row) =>
-          sanitizeAndValidatePracticeExam({
-            id: String(row.id),
-            title: String(row.title ?? 'Starter Practice Exam'),
-            course_code: String(row.course_code ?? 'GENERAL').toUpperCase(),
-            academic_year: typeof row.academic_year === 'number' ? row.academic_year : null,
-            duration_mins: typeof row.duration_mins === 'number' ? row.duration_mins : null,
-            program_id: null,
-            institution_id: null,
-            questions_json: row.questions_json ?? [],
-            created_at: String(row.created_at ?? new Date().toISOString()),
-          })
-        )
-      : [];
-
-  const sanitizedSeedExams = STARTER_PRACTICE_EXAMS.map((e) =>
-    sanitizeAndValidatePracticeExam(e)
-  );
-  const combinedStarter = [...dbStarterExams, ...sanitizedSeedExams];
-
   if (examError) {
-    return combinedStarter;
+    logSupabaseError('practice_exams', 'select', examError);
+    throw new Error(`Failed to load practice exams: ${examError.message}`);
   }
-  const normalizedDbRows = examRows.map((row) =>
-    sanitizeAndValidatePracticeExam(row)
-  );
-  return mergeWithStarterSeed(normalizedDbRows, combinedStarter);
+  return examRows.map((row) => sanitizeAndValidatePracticeExam(row));
 }
 
 export async function fetchPracticeAttempts(userId: string): Promise<PracticeAttempt[]> {
@@ -2732,6 +2709,7 @@ export async function fetchPracticeAttempts(userId: string): Promise<PracticeAtt
     .order('completed_at', { ascending: false });
 
   if (error) {
+    logSupabaseError('practice_attempts', 'select', error);
     throw new Error(`Failed to load past attempts: ${error.message}`);
   }
   return (data ?? []) as PracticeAttempt[];
@@ -2844,6 +2822,7 @@ export async function fetchExamCountdowns(userId: string): Promise<ExamCountdown
     .order('exam_date', { ascending: true });
 
   if (error) {
+    logSupabaseError('exam_countdowns', 'select', error);
     throw new Error(`Failed to load exam countdowns: ${error.message}`);
   }
   return (data ?? []) as ExamCountdown[];
@@ -2920,6 +2899,7 @@ export async function fetchWeeklyStudyTopics(
     .order('created_at', { ascending: true });
 
   if (error) {
+    logSupabaseError('weekly_study_topics', 'select', error);
     throw new Error(`Failed to load weekly study topics: ${error.message}`);
   }
   return (data ?? []) as WeeklyStudyTopic[];
@@ -2994,6 +2974,7 @@ export async function fetchReminderQueue(userId: string): Promise<ReminderQueueI
     .order('scheduled_for', { ascending: true });
 
   if (error) {
+    logSupabaseError('reminder_queue', 'select', error);
     throw new Error(`Failed to load reminder queue: ${error.message}`);
   }
   return (data ?? []) as ReminderQueueItem[];
@@ -3077,10 +3058,10 @@ export async function fetchShortCourses(options?: {
         .order('created_at', { ascending: false });
 
       if (error) {
-        return mergeCatalogShortCourses(STARTER_SHORT_COURSES);
+        logSupabaseError('short_courses', 'select', error);
+        throw new Error(`Failed to load short courses: ${error.message}`);
       }
-      const withStarters = mergeWithStarterSeed((data ?? []) as ShortCourse[], STARTER_SHORT_COURSES);
-      return mergeCatalogShortCourses(withStarters);
+      return (data ?? []) as ShortCourse[];
     },
     options
   );
@@ -3106,6 +3087,7 @@ export async function fetchMyShortCourseEnrollments(
   }
 
   if (error) {
+    logSupabaseError('short_course_enrollments', 'select', error);
     throw new Error(`Failed to load short course enrollments: ${error.message}`);
   }
 
@@ -3848,6 +3830,7 @@ export async function fetchSocialPosts(): Promise<SocialPost[]> {
     .order('created_at', { ascending: false });
 
   if (error) {
+    logSupabaseError('social_posts', 'select', error);
     throw new Error(`Failed to load social feed: ${error.message}`);
   }
 
@@ -4092,6 +4075,7 @@ export async function fetchSocialComments(postId: string): Promise<SocialComment
     .order('created_at', { ascending: true });
 
   if (error) {
+    logSupabaseError('social_comments', 'select', error);
     throw new Error(`Failed to load comments: ${error.message}`);
   }
 
@@ -4187,6 +4171,7 @@ export async function fetchStudyGroups(currentUserId: string): Promise<StudyGrou
   ]);
 
   if (groupRes.error) {
+    logSupabaseError('study_groups', 'select', groupRes.error);
     throw new Error(`Failed to load study groups: ${groupRes.error.message}`);
   }
 

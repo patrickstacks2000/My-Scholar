@@ -3,9 +3,9 @@
     "relation": ["delegate_permission/common.handle_all_urls"],
     "target": {
       "namespace": "android_app",
-      "package_name": "com.myscholar.app",
+      "package_name": "dev.fly.my_scholar.twa",
       "sha256_cert_fingerprints": [
-        "14:65:1F:90:5E:D2:84:72:85:A2:F1:67:94:B5:18:96:52:1D:64:91:FA:B8:16:35:89:D6:72:81:42:61:94:70"
+        "33:34:11:67:26:8B:A1:FF:46:7F:1F:4E:0A:36:6C:F3:A7:B3:3E:A0:47:18:A3:C6:0C:41:5B:37:00:20:53:7D"
       ]
     }
   }

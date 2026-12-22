@@ -25,6 +25,28 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          // Guarantee Digital Asset Links & PWA files are never stripped from dist/
+          const publicDir = path.resolve(__dirname, 'public');
+          const requiredPublicFiles = [
+            path.join('.well-known', 'assetlinks.json'),
+            'manifest.webmanifest',
+            'sw.js',
+            'offline.html',
+            'pwa-192x192.png',
+            'pwa-512x512.png',
+            'pwa-maskable-512x512.png',
+            'apple-touch-icon.png',
+          ];
+          if (fs.existsSync(distDir) && fs.existsSync(publicDir)) {
+            for (const rel of requiredPublicFiles) {
+              const from = path.resolve(publicDir, rel);
+              const to = path.resolve(distDir, rel);
+              if (fs.existsSync(from)) {
+                fs.mkdirSync(path.dirname(to), {recursive: true});
+                fs.copyFileSync(from, to);
+              }
+            }
+          }
         },
       },
     ],

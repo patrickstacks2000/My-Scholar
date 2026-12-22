@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import { checkPaidCourseEnrollment } from '../lib/entitlements.ts';
-import { supabaseAdmin } from '../lib/supabaseAdmin.ts';
+import { supabaseAdmin, SUPABASE_URL } from '../lib/supabaseAdmin.ts';
 import { getPreviewPageContent } from '../../src/utils/coursePreview.ts';
 import { enforceAiRateLimit, extractClientIp } from '../../src/utils/serverRateLimit.ts';
 import {
@@ -9,7 +9,6 @@ import {
   getCatalogAssessmentById,
   getCatalogCourseById,
   gradeCatalogAssessment,
-  mergeCatalogShortCourses,
   stripAssessmentAnswerKeys,
 } from '../../src/utils/shortCourseCatalog25.ts';
 import {
@@ -188,7 +187,14 @@ router.get('/api/short-courses', async (req, res) => {
   if (slug) query = query.eq('slug', slug);
   else query = query.eq('is_published', true);
   const { data: courses, error } = await query;
-  if (error) return fail(res, 500, 'Unable to load short courses.');
+  if (error) {
+    console.error('[short-courses] Supabase error', {
+      table: 'short_courses',
+      code: error.code,
+      message: error.message,
+    });
+    return fail(res, 500, `Unable to load short courses: ${error.message}`);
+  }
   if (slug && !courses?.length) return fail(res, 404, 'Course not found.');
   if (slug && courses?.[0] && !courses[0].is_published &&
     courses[0].lecturer_id !== user.id && !user.admin) {
@@ -198,8 +204,7 @@ router.get('/api/short-courses', async (req, res) => {
   const courseRows = courses ?? [];
   const courseIds = courseRows.map((c) => c.id);
   if (!courseIds.length) {
-    const finalCourses = slug ? [] : mergeCatalogShortCourses([] as ShortCourse[]);
-    res.json({ courses: finalCourses, course: undefined });
+    res.json({ courses: [], course: undefined });
     return;
   }
 
@@ -233,8 +238,22 @@ router.get('/api/short-courses', async (req, res) => {
     Promise.all(courseRows.map((c) => checkPaidCourseEnrollment(user.id, c.id, user.admin))),
   ]);
 
-  if (moduleError) return fail(res, 500, 'Unable to load course modules.');
-  if (assessmentError) return fail(res, 500, 'Unable to load course assessments.');
+  if (moduleError) {
+    console.error('[short-courses] Supabase error', {
+      table: 'course_modules',
+      code: moduleError.code,
+      message: moduleError.message,
+    });
+    return fail(res, 500, `Unable to load course modules: ${moduleError.message}`);
+  }
+  if (assessmentError) {
+    console.error('[short-courses] Supabase error', {
+      table: 'assessments',
+      code: assessmentError.code,
+      message: assessmentError.message,
+    });
+    return fail(res, 500, `Unable to load course assessments: ${assessmentError.message}`);
+  }
 
   const modulesByCourse = new Map<string, typeof allModules>();
   for (const mod of allModules ?? []) {
@@ -307,8 +326,7 @@ router.get('/api/short-courses', async (req, res) => {
     })
   );
 
-  const finalCourses = slug ? results : mergeCatalogShortCourses(results as unknown as ShortCourse[]);
-  res.json({ courses: finalCourses, course: slug ? results[0] : undefined });
+  res.json({ courses: results, course: slug ? results[0] : undefined });
 });
 
 router.get('/api/lecturer/courses', async (req, res) => {
@@ -319,7 +337,14 @@ router.get('/api/lecturer/courses', async (req, res) => {
     .order('created_at', { ascending: false });
   if (!user.admin) query = query.eq('lecturer_id', user.id);
   const { data: courses, error } = await query;
-  if (error) return fail(res, 500, 'Unable to load lecturer courses.');
+  if (error) {
+    console.error('[lecturer-courses] Supabase error', {
+      table: 'short_courses',
+      code: error.code,
+      message: error.message,
+    });
+    return fail(res, 500, `Unable to load lecturer courses: ${error.message}`);
+  }
   const courseList = courses ?? [];
   const courseIds = courseList.map((c) => c.id);
   if (!courseIds.length) {
@@ -332,13 +357,28 @@ router.get('/api/lecturer/courses', async (req, res) => {
       supabaseAdmin.from('course_modules').select('*').in('course_id', courseIds).order('position'),
       supabaseAdmin.from('assessments').select('*').in('course_id', courseIds).order('created_at'),
     ]);
-  if (modulesError || assessmentsError) return fail(res, 500, 'Unable to load course studio data.');
+  if (modulesError || assessmentsError) {
+    const errObj = modulesError ?? assessmentsError;
+    console.error('[lecturer-courses] Supabase error', {
+      table: modulesError ? 'course_modules' : 'assessments',
+      code: errObj?.code,
+      message: errObj?.message,
+    });
+    return fail(res, 500, `Unable to load course studio data: ${errObj?.message}`);
+  }
 
   const assessmentIds = (allAssessments ?? []).map((a) => a.id);
   const { data: allQuestions, error: questionsError } = assessmentIds.length
     ? await supabaseAdmin.from('assessment_questions').select('*').in('assessment_id', assessmentIds).order('position')
     : { data: [] as Array<Record<string, unknown>>, error: null };
-  if (questionsError) return fail(res, 500, 'Unable to load assessment questions.');
+  if (questionsError) {
+    console.error('[lecturer-courses] Supabase error', {
+      table: 'assessment_questions',
+      code: questionsError.code,
+      message: questionsError.message,
+    });
+    return fail(res, 500, `Unable to load assessment questions: ${questionsError.message}`);
+  }
 
   const modulesByCourse = new Map<string, Array<Record<string, unknown>>>();
   for (const mod of allModules ?? []) {
@@ -1033,7 +1073,7 @@ router.post('/api/lecturer/courses/ai-assist', async (req, res) => {
     routeKey: 'lecturer-course-ai-assist',
     maxRequests: 8,
     windowSeconds: 60,
-    supabaseUrl: process.env.SUPABASE_URL || 'https://vppnkktmckbnjehzpnbq.supabase.co',
+    supabaseUrl: SUPABASE_URL,
     serviceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY,
   });
   if (!rateLimit.allowed) {
@@ -1095,12 +1135,26 @@ router.get('/api/lecturer/course-credit', async (req, res) => {
   if (!user) return fail(res, 403, 'Approved lecturer access is required.');
   const { data: courses, error: courseError } = await supabaseAdmin.from('short_courses')
     .select('id').eq('lecturer_id', user.id);
-  if (courseError) return fail(res, 500, 'Unable to load course payout totals.');
+  if (courseError) {
+    console.error('[lecturer-course-credit] Supabase error', {
+      table: 'short_courses',
+      code: courseError.code,
+      message: courseError.message,
+    });
+    return fail(res, 500, `Unable to load course payout totals: ${courseError.message}`);
+  }
   const ids = (courses ?? []).map((course) => course.id);
   if (!ids.length) return res.json({ lecturer_credit_zmw: 0 });
   const { data, error } = await supabaseAdmin.from('course_enrollments')
     .select('lecturer_credit_zmw').in('course_id', ids);
-  if (error) return fail(res, 500, 'Unable to load course payout totals.');
+  if (error) {
+    console.error('[lecturer-course-credit] Supabase error', {
+      table: 'course_enrollments',
+      code: error.code,
+      message: error.message,
+    });
+    return fail(res, 500, `Unable to load course payout totals: ${error.message}`);
+  }
   const total = (data ?? []).reduce((sum, row) => sum + Number(row.lecturer_credit_zmw || 0), 0);
   res.json({ lecturer_credit_zmw: Math.round(total * 100) / 100 });
 });

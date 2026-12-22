@@ -119,17 +119,6 @@ export function FileHubView({ profile }: FileHubViewProps) {
     [programs, profile.program_id]
   );
 
-  const effectiveCourseQuery = useMemo(
-    () =>
-      buildStudentCourseSearchQuery({
-        search,
-        programName: studentProgram?.name,
-        courseCode: courseCodeFilter,
-        fallback: 'university study',
-      }),
-    [search, studentProgram?.name, courseCodeFilter]
-  );
-
   const loadFiles = async () => {
     setLoading(true);
     setErrorMessage(null);
@@ -155,7 +144,24 @@ export function FileHubView({ profile }: FileHubViewProps) {
   };
 
   const loadExternalSuggestions = async (overrideQuery?: string) => {
-    const effectiveQuery = (overrideQuery ?? effectiveCourseQuery).trim();
+    const rawSearch = (overrideQuery !== undefined ? overrideQuery : search).trim();
+    const rawCourse = courseCodeFilter.trim();
+
+    // External search links must ONLY appear when a user actively submits a search query
+    if (!rawSearch && !rawCourse) {
+      setOpenLibraryBooks([]);
+      setOpenAlexPapers([]);
+      setSearchingExternal(false);
+      return;
+    }
+
+    const effectiveQuery = buildStudentCourseSearchQuery({
+      search: rawSearch,
+      programName: studentProgram?.name,
+      courseCode: rawCourse,
+      fallback: '',
+    }).trim();
+
     if (!effectiveQuery) {
       setOpenLibraryBooks([]);
       setOpenAlexPapers([]);
@@ -174,7 +180,7 @@ export function FileHubView({ profile }: FileHubViewProps) {
 
       const result = await searchFileHubLive({
         query: effectiveQuery,
-        courseCode: courseCodeFilter,
+        courseCode: rawCourse || undefined,
         academicYear: yearFilter !== 'all' ? yearFilter : undefined,
         authToken,
         signal: ctrl.signal,
@@ -201,8 +207,14 @@ export function FileHubView({ profile }: FileHubViewProps) {
   }, [profile.id, profile.program_id, profile.subscription_tier]);
 
   useEffect(() => {
-    loadExternalSuggestions(effectiveCourseQuery);
-  }, [contentTypeFilter, effectiveCourseQuery, yearFilter]);
+    if (search.trim() || courseCodeFilter.trim()) {
+      void loadExternalSuggestions();
+    } else {
+      setOpenLibraryBooks([]);
+      setOpenAlexPapers([]);
+      setSearchingExternal(false);
+    }
+  }, [contentTypeFilter, search, courseCodeFilter, yearFilter]);
 
   useEffect(() => {
     if (!viewerResource) return;
@@ -256,6 +268,8 @@ export function FileHubView({ profile }: FileHubViewProps) {
       category: categoryFilter,
       courseCode: courseCodeFilter,
       academicYear: yearFilter,
+      profile,
+      savedCourses,
     });
     if (!onlyMyCourses || savedCourses.length === 0) {
       return base;
@@ -271,6 +285,7 @@ export function FileHubView({ profile }: FileHubViewProps) {
     yearFilter,
     onlyMyCourses,
     savedCourses,
+    profile,
   ]);
 
   const handleContentTypeChange = (nextType: FileHubContentTypeFilter) => {
@@ -280,7 +295,9 @@ export function FileHubView({ profile }: FileHubViewProps) {
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    loadExternalSuggestions(effectiveCourseQuery);
+    if (search.trim() || courseCodeFilter.trim()) {
+      void loadExternalSuggestions();
+    }
   };
 
   const hasActiveFilters = Boolean(
@@ -385,7 +402,9 @@ export function FileHubView({ profile }: FileHubViewProps) {
             type="button"
             onClick={() => {
               loadFiles();
-              loadExternalSuggestions(effectiveCourseQuery);
+              if (search.trim() || courseCodeFilter.trim()) {
+                void loadExternalSuggestions();
+              }
             }}
             disabled={loading}
             className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
@@ -701,14 +720,12 @@ export function FileHubView({ profile }: FileHubViewProps) {
                 <p className="text-sm font-medium text-slate-900">
                   {hasActiveFilters || search.trim() || courseCodeFilter.trim()
                     ? 'No matching items found for this search'
-                    : visibleScopeFiles.length === 0
-                      ? 'No files or links added yet'
-                      : 'No matching items found for this search'}
+                    : 'No papers uploaded for your courses yet'}
                 </p>
                 <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
                   {hasActiveFilters || search.trim() || courseCodeFilter.trim()
                     ? 'Try a different topic or course code, or contribute a document link.'
-                    : 'Upload study files or add a direct link to get started.'}
+                    : 'Search a course code or upload a paper to get started.'}
                 </p>
                 {canContribute && (
                   <div className="mt-4">

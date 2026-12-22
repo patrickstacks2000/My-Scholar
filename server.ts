@@ -1,9 +1,10 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import {
   GoogleGenAI,
   Modality,
@@ -69,12 +70,6 @@ import {
   extractClientIp,
   logServerError,
 } from './src/utils/serverRateLimit.ts';
-import {
-  STARTER_PRACTICE_EXAMS,
-  STARTER_QUIZLETS,
-  STARTER_SHORT_COURSES,
-} from './src/utils/starterSeed.ts';
-import { CATALOG_25_SHORT_COURSES } from './src/utils/shortCourseCatalog25.ts';
 import { normalizeShortCourseModules } from './src/utils/shortCourses.ts';
 import {
   generateCourseWorkbookPdfBytes,
@@ -135,8 +130,15 @@ function extendIsoDateByDays(existingIso: unknown, days: number): string {
   return new Date(baseMs + days * 86_400_000).toISOString();
 }
 
-const SUPABASE_URL = 'https://vppnkktmckbnjehzpnbq.supabase.co';
-const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_H6276gzvVlT9h9usoyk4sA_iv4weIPd';
+const SUPABASE_URL =
+  process.env.SUPABASE_URL?.trim() ||
+  process.env.VITE_SUPABASE_URL?.trim() ||
+  'https://vppnkktmckbnjehzpnbq.supabase.co';
+const SUPABASE_PUBLISHABLE_KEY =
+  process.env.SUPABASE_ANON_KEY?.trim() ||
+  process.env.VITE_SUPABASE_ANON_KEY?.trim() ||
+  process.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
+  'sb_publishable_H6276gzvVlT9h9usoyk4sA_iv4weIPd';
 const PORT = Number(process.env.PORT) || 3000;
 const KUZIPA_MODEL = PRIMARY_SHORT_COURSE_MODEL;
 
@@ -981,29 +983,53 @@ async function startServer() {
           );
         }
       }
+      const logIfFailed = (table: string, resp: globalThis.Response | null) => {
+        if (!resp || !resp.ok) {
+          console.error('[admin.overview] Supabase query failed', {
+            table,
+            status: resp?.status ?? 'network_error',
+          });
+        }
+      };
+      logIfFailed('tuition_bookings', bookingsRes);
+      logIfFailed('admin_financial_transactions', adminTxRes);
+      logIfFailed('commission_ledger', ledgerRes);
+      logIfFailed('short_course_enrollments', enrollmentsRes);
+      logIfFailed('course_enrollments', courseEnrollmentsRes);
+      logIfFailed('social_posts', socialPostsRes);
+      logIfFailed('payments', paymentsRes);
+      logIfFailed('subscriptions', subscriptionsRes);
+      logIfFailed('lecturer_ledger', lecturerLedgerRes);
+
       const bookings = bookingsRes.ok ? ((await bookingsRes.json()) as Array<Record<string, unknown>>) : [];
       let shortCourses: Array<Record<string, unknown>> = [];
       if (shortCoursesRes.ok) {
         shortCourses = (await shortCoursesRes.json()) as Array<Record<string, unknown>>;
       } else {
+        logIfFailed('short_courses', shortCoursesRes);
         const legacyCoursesRes = await fetch(
           `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,created_at&order=created_at.desc`,
           { headers }
         ).catch(() => null);
         if (legacyCoursesRes && legacyCoursesRes.ok) {
           shortCourses = (await legacyCoursesRes.json()) as Array<Record<string, unknown>>;
+        } else {
+          logIfFailed('short_courses_legacy', legacyCoursesRes);
         }
       }
       let rawResources: Array<Record<string, unknown>> = [];
       if (resourcesRes.ok) {
         rawResources = (await resourcesRes.json()) as Array<Record<string, unknown>>;
       } else {
+        logIfFailed('resources', resourcesRes);
         const legacyResourcesRes = await fetch(
           `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
           { headers }
         );
         if (legacyResourcesRes.ok) {
           rawResources = (await legacyResourcesRes.json()) as Array<Record<string, unknown>>;
+        } else {
+          logIfFailed('resources_legacy', legacyResourcesRes);
         }
       }
       const adminTransactions = adminTxRes.ok
@@ -2802,20 +2828,20 @@ async function startServer() {
         }
       }
 
-      const fallbackResource = {
-        ...fullPayload,
-        id: crypto.randomUUID(),
-        created_at: new Date().toISOString(),
-      };
-      res.json({ resource: fallbackResource });
+      const errText = await insertRes.text().catch(() => '');
+      console.error('[resources.create] Supabase error', {
+        table: 'resources',
+        status: insertRes.status,
+        body: errText.slice(0, 500),
+      });
+      res.status(insertRes.status >= 400 ? insertRes.status : 502).json({
+        error: `Failed to save study resource to database (${insertRes.status}).`,
+      });
     } catch (err) {
       logServerError('resources.create', err);
-      const fallbackResource = {
-        ...fullPayload,
-        id: crypto.randomUUID(),
-        created_at: new Date().toISOString(),
-      };
-      res.json({ resource: fallbackResource });
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to save study resource right now.',
+      });
     }
   });
 
@@ -3935,51 +3961,25 @@ async function startServer() {
           res.json({ starterSets: normalizedRows });
           return;
         }
+        res.json({ starterSets: [] });
+        return;
       }
-    } catch {
-      // Fall back cleanly to deterministic starter seed sets
-    }
 
-    res.json({
-      starterSets: [
-        ...STARTER_QUIZLETS.map((q) => {
-          const sanitized = sanitizeAndValidateQuizlet(q);
-          return {
-            id: sanitized.id,
-            set_type: 'quizlet',
-            institution_tag: null,
-            course_code: sanitized.course_code,
-            title: sanitized.title,
-            topic: sanitized.topic,
-            duration_mins: sanitized.duration_mins,
-            question_count: sanitized.question_count,
-            total_marks: sanitized.total_marks,
-            pass_percentage: sanitized.pass_percentage,
-            payload_json: sanitized.questions_json,
-            created_at: sanitized.created_at,
-          };
-        }),
-        ...STARTER_PRACTICE_EXAMS.map((e) => {
-          const sanitized = sanitizeAndValidatePracticeExam(e);
-          return {
-            id: sanitized.id,
-            set_type: 'practice_exam',
-            institution_tag: null,
-            course_code: sanitized.course_code,
-            title: sanitized.title,
-            topic: sanitized.title,
-            duration_mins: sanitized.duration_mins,
-            question_count: sanitized.question_count,
-            mcq_count: sanitized.mcq_count,
-            short_answer_count: sanitized.short_answer_count,
-            total_marks: sanitized.total_marks,
-            pass_percentage: sanitized.pass_percentage,
-            payload_json: sanitized.questions_json,
-            created_at: sanitized.created_at,
-          };
-        }),
-      ],
-    });
+      const errText = await dbRes.text().catch(() => '');
+      console.error('[starter-sets] Supabase error', {
+        table: 'starter_sets',
+        status: dbRes.status,
+        body: errText.slice(0, 500),
+      });
+      res.status(dbRes.status >= 400 ? dbRes.status : 502).json({
+        error: `Unable to load starter sets from database (${dbRes.status}).`,
+      });
+    } catch (err) {
+      logServerError('starter-sets', err);
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to load starter sets right now.',
+      });
+    }
   });
 
   app.get('/api/short-courses/:courseId/workbook', async (req: Request, res: Response) => {
@@ -3998,8 +3998,8 @@ async function startServer() {
       return;
     }
 
-    // Resolve canonical course metadata (DB first, then catalog/starter seed fallback)
-    let resolvedCourse: {
+    // Resolve canonical course metadata strictly from live Supabase short_courses table
+    type WorkbookCourseRow = {
       id: string;
       title: string;
       slug?: string;
@@ -4012,56 +4012,46 @@ async function startServer() {
       assessment_plan?: string;
       modules_json: unknown;
       lecturer_id?: string | null;
-    } | null = null;
+    };
+    let resolvedCourse: WorkbookCourseRow | null = null;
 
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawCourseId);
     try {
       const dbQuery = isUuid
         ? supabaseAdmin.from('short_courses').select('*').eq('id', rawCourseId).maybeSingle()
         : supabaseAdmin.from('short_courses').select('*').eq('slug', rawCourseId).maybeSingle();
-      const { data: dbRow } = await dbQuery;
-      if (dbRow && typeof dbRow === 'object') {
-        resolvedCourse = dbRow as NonNullable<typeof resolvedCourse>;
+      const { data: dbRow, error: dbError } = await dbQuery;
+      if (dbError) {
+        console.error('[short-courses.workbook] Supabase error', {
+          table: 'short_courses',
+          code: dbError.code,
+          message: dbError.message,
+        });
+        res.status(502).json({ error: `Unable to load course from database: ${dbError.message}` });
+        return;
       }
-    } catch {
-      // Fall back to bundled catalog/starter seed lookup below
+      if (dbRow && typeof dbRow === 'object') {
+        resolvedCourse = dbRow as WorkbookCourseRow;
+      }
+    } catch (err) {
+      logServerError('short-courses.workbook', err);
+      res.status(502).json({ error: 'Unable to load course workbook right now.' });
+      return;
     }
 
     if (!resolvedCourse) {
-      const needle = rawCourseId.toLowerCase();
-      const catalogMatch = CATALOG_25_SHORT_COURSES.find(
-        (c) =>
-          c.id.toLowerCase() === needle ||
-          (c.slug ?? '').toLowerCase() === needle ||
-          (c.track_code ?? '').toLowerCase() === needle
-      );
-      const starterMatch = STARTER_SHORT_COURSES.find(
-        (c) => c.id.toLowerCase() === needle || (c.slug ?? '').toLowerCase() === needle
-      );
-      const found = catalogMatch ?? starterMatch ?? null;
-      if (found) {
-        resolvedCourse = {
-          id: found.id,
-          title: found.title,
-          slug: found.slug,
-          track_code: found.track_code,
-          difficulty: found.difficulty,
-          duration_weeks: found.duration_weeks,
-          category: found.category,
-          summary: found.summary,
-          instructor_display_name: found.instructor_display_name,
-          assessment_plan: found.assessment_plan,
-          modules_json: found.modules_json,
-          lecturer_id: found.lecturer_id,
-        };
-      }
+      res.status(404).json({
+        error: 'Short course not found in database.',
+        code: 'COURSE_NOT_FOUND',
+      });
+      return;
     }
 
     // Strict server-side entitlement check: ONLY admin, course owner, or active verified
     // enrollment in short_course_enrollments / course_enrollments. ZMW 30 subscriptions NEVER qualify.
-    const entitlementCourseId = resolvedCourse?.id ?? rawCourseId;
+    const entitlementCourseId = resolvedCourse.id;
     const isCourseOwner = Boolean(
-      resolvedCourse?.lecturer_id &&
+      resolvedCourse.lecturer_id &&
         identity.userId &&
         resolvedCourse.lecturer_id === identity.userId
     );
@@ -6503,6 +6493,79 @@ async function startServer() {
     });
   });
 
+  // Explicit TWA / PWA static asset routes (must precede Vite dev middleware & SPA '*' fallback)
+  const resolvePublishedOrPublicFile = (relativePath: string): string => {
+    const distCandidate = path.resolve(__dirname, 'dist', relativePath);
+    if (process.env.NODE_ENV === 'production' && fs.existsSync(distCandidate)) {
+      return distCandidate;
+    }
+    const publicCandidate = path.resolve(__dirname, 'public', relativePath);
+    if (fs.existsSync(publicCandidate)) {
+      return publicCandidate;
+    }
+    return distCandidate;
+  };
+
+  app.get('/.well-known/assetlinks.json', (_req: Request, res: Response) => {
+    const filePath = resolvePublishedOrPublicFile(path.join('.well-known', 'assetlinks.json'));
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.status(200).sendFile(filePath, { dotfiles: 'allow' }, (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).type('application/json').send('[]');
+      }
+    });
+  });
+
+  app.get('/manifest.webmanifest', (_req: Request, res: Response) => {
+    const filePath = resolvePublishedOrPublicFile('manifest.webmanifest');
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.status(200).sendFile(filePath, (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).type('application/json').send('{}');
+      }
+    });
+  });
+
+  app.get('/sw.js', (_req: Request, res: Response) => {
+    const filePath = resolvePublishedOrPublicFile('sw.js');
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Service-Worker-Allowed', '/');
+    res.status(200).sendFile(filePath, (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).type('text/plain').send('Service worker not found.');
+      }
+    });
+  });
+
+  app.get('/offline.html', (_req: Request, res: Response) => {
+    const filePath = resolvePublishedOrPublicFile('offline.html');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.status(200).sendFile(filePath, (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).type('text/plain').send('Offline page not found.');
+      }
+    });
+  });
+
+  // Explicit route for password recovery: guarantees direct delivery of index.html with no-cache headers
+  app.get('/reset-password', (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    if (process.env.NODE_ENV === 'production') {
+      const distDir = path.resolve(__dirname, 'dist');
+      return res.sendFile(path.join(distDir, 'index.html'), (err) => {
+        if (err && !res.headersSent) {
+          res.status(404).type('text/plain').send('Application bundle not found.');
+        }
+      });
+    }
+    next();
+  });
+
   let initViteDev: (() => Promise<void>) | null = null;
   if (process.env.NODE_ENV !== 'production') {
     let viteMiddleware: express.RequestHandler | null = null;
@@ -6530,7 +6593,7 @@ async function startServer() {
     });
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(express.static(distDir, { dotfiles: 'allow' }));
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'), (err) => {
         if (err && !res.headersSent) {

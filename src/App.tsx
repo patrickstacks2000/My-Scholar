@@ -173,13 +173,24 @@ export default function App() {
     let isRecoveryUrl = false;
 
     if (typeof window !== 'undefined') {
+      const pathname = window.location.pathname;
       const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
       const searchParams = new URLSearchParams(window.location.search);
       const linkType = hashParams.get('type') || searchParams.get('type');
+      const hasRecoveryHash =
+        hashParams.get('type') === 'recovery' ||
+        window.location.hash.includes('access_token') ||
+        window.location.hash.includes('type=recovery');
+      const hasCode = searchParams.has('code');
       const linkErrorDesc =
         hashParams.get('error_description') || searchParams.get('error_description');
 
-      if (linkType === 'recovery') {
+      if (
+        pathname.startsWith('/reset-password') ||
+        linkType === 'recovery' ||
+        hasRecoveryHash ||
+        hasCode
+      ) {
         isRecoveryUrl = true;
         setPasswordRecoveryMode(true);
       }
@@ -215,8 +226,10 @@ export default function App() {
         setSection('dashboard');
         setUpgradeModalOpen(false);
         setSubscriptionBanner(null);
-        setPasswordRecoveryMode(false);
-        setRecoveryEmail(null);
+        if (!isRecoveryUrl) {
+          setPasswordRecoveryMode(false);
+          setRecoveryEmail(null);
+        }
         return;
       }
       if (event === 'SIGNED_IN' && session?.user && !isRecoveryUrl) {
@@ -415,6 +428,51 @@ export default function App() {
     );
   }
 
+  const isPasswordRecoveryRoute =
+    passwordRecoveryMode ||
+    (typeof window !== 'undefined' &&
+      (window.location.pathname.startsWith('/reset-password') ||
+        window.location.search.includes('code=') ||
+        window.location.hash.includes('type=recovery')));
+
+  if (isPasswordRecoveryRoute) {
+    return (
+      <>
+        <ResetPasswordView
+          userEmail={recoveryEmail}
+          onOpenLegal={(docId) => setLegalModalDoc(docId)}
+          onComplete={async () => {
+            if (typeof window !== 'undefined') {
+              window.history.replaceState(null, '', '/');
+            }
+            const {
+              data: { session },
+            } = await supabase.auth.getSession();
+            if (session?.user) {
+              const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
+              const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
+                email: session.user.email ?? null,
+                userMetadata: session.user.user_metadata,
+              });
+              setProfile(normalizeProfileForSession(loadedProfile));
+            }
+            setPasswordRecoveryMode(false);
+            setRecoveryEmail(null);
+          }}
+          onCancelToSignIn={async () => {
+            if (typeof window !== 'undefined') {
+              window.history.replaceState(null, '', '/');
+            }
+            await handleSignOut();
+            setPasswordRecoveryMode(false);
+            setRecoveryEmail(null);
+          }}
+        />
+        {renderLegalModal()}
+      </>
+    );
+  }
+
   if (initializing) {
     return (
       <div className="min-h-screen bg-[#F8F9FB] flex flex-col items-center justify-center p-6">
@@ -458,44 +516,6 @@ export default function App() {
           </div>
         </div>
       </div>
-    );
-  }
-
-  if (passwordRecoveryMode) {
-    return (
-      <>
-        <ResetPasswordView
-          userEmail={recoveryEmail}
-          onOpenLegal={(docId) => setLegalModalDoc(docId)}
-          onComplete={async () => {
-            if (typeof window !== 'undefined') {
-              window.history.replaceState(null, '', window.location.pathname);
-            }
-            const {
-              data: { session },
-            } = await supabase.auth.getSession();
-            if (session?.user) {
-              const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
-              const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
-                email: session.user.email ?? null,
-                userMetadata: session.user.user_metadata,
-              });
-              setProfile(normalizeProfileForSession(loadedProfile));
-            }
-            setPasswordRecoveryMode(false);
-            setRecoveryEmail(null);
-          }}
-          onCancelToSignIn={async () => {
-            if (typeof window !== 'undefined') {
-              window.history.replaceState(null, '', window.location.pathname);
-            }
-            await handleSignOut();
-            setPasswordRecoveryMode(false);
-            setRecoveryEmail(null);
-          }}
-        />
-        {renderLegalModal()}
-      </>
     );
   }
 

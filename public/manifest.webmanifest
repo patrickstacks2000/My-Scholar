@@ -1,27 +1,31 @@
 {
+  "id": "/",
   "name": "My Scholar",
   "short_name": "MyScholar",
   "description": "University academic portal for students and lecturers with program-scoped study materials and video lectures.",
+  "lang": "en",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "orientation": "portrait-primary",
   "background_color": "#F8F9FB",
   "theme_color": "#1E3A5F",
+  "categories": ["education", "productivity"],
   "icons": [
     {
-      "src": "/assets/aistudio/Blue_Black_Minimal_Professional_Letter_B_Business_Logo_5b521a66.png",
+      "src": "/pwa-192x192.png",
       "sizes": "192x192",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/assets/aistudio/Blue_Black_Minimal_Professional_Letter_B_Business_Logo_5b521a66.png",
+      "src": "/pwa-512x512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/assets/aistudio/Blue_Black_Minimal_Professional_Letter_B_Business_Logo_5b521a66.png",
+      "src": "/pwa-maskable-512x512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
