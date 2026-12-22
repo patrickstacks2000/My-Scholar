@@ -30,6 +30,7 @@ export default defineConfig(() => {
           const requiredPublicFiles = [
             path.join('.well-known', 'assetlinks.json'),
             'manifest.webmanifest',
+            'manifest.json',
             'sw.js',
             'offline.html',
             'pwa-192x192.png',

@@ -1,8 +1,9 @@
-const CACHE_NAME = 'myscholar-pwa-cache-v4';
+const CACHE_NAME = 'myscholar-pwa-cache-v5';
 const OFFLINE_URL = '/offline.html';
 const PRECACHE_ASSETS = [
   OFFLINE_URL,
   '/manifest.webmanifest',
+  '/manifest.json',
   '/pwa-192x192.png',
   '/pwa-512x512.png',
   '/pwa-maskable-512x512.png',
@@ -110,7 +111,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   // Manifest: network-first with cache fallback
-  if (url.pathname === '/manifest.webmanifest') {
+  if (url.pathname === '/manifest.webmanifest' || url.pathname === '/manifest.json') {
     event.respondWith(
       fetch(request)
         .then((response) => {

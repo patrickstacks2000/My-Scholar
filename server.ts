@@ -7322,6 +7322,17 @@ async function startServer() {
     });
   });
 
+  app.get('/manifest.json', (_req: Request, res: Response) => {
+    const filePath = resolvePublishedOrPublicFile('manifest.json');
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.status(200).sendFile(filePath, (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).type('application/json').send('{}');
+      }
+    });
+  });
+
   app.get('/sw.js', (_req: Request, res: Response) => {
     const filePath = resolvePublishedOrPublicFile('sw.js');
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
