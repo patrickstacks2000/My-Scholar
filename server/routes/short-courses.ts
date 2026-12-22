@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { Router, type Request, type Response } from 'express';
 import { checkPaidCourseEnrollment } from '../lib/entitlements.ts';
-import { supabaseAdmin, SUPABASE_URL } from '../lib/supabaseAdmin.ts';
+import {
+  supabaseAdmin,
+  SUPABASE_PUBLISHABLE_KEY,
+  SUPABASE_SERVICE_ROLE_KEY,
+  SUPABASE_URL,
+} from '../lib/supabaseAdmin.ts';
 import { getPreviewPageContent } from '../../src/utils/coursePreview.ts';
 import { enforceAiRateLimit, extractClientIp } from '../../src/utils/serverRateLimit.ts';
 import {
@@ -25,12 +31,124 @@ const MAX_PDF_PAGES = 200;
 
 type UserIdentity = { id: string; role: string; admin: boolean };
 
+function extractSessionToken(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
+    const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (bearer) return bearer;
+  }
+  const cookieHeader = req.headers.cookie;
+  if (typeof cookieHeader === 'string' && cookieHeader.trim()) {
+    const cookies = cookieHeader.split(';');
+    for (const part of cookies) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      const name = part.slice(0, idx).trim();
+      const rawValue = part.slice(idx + 1).trim();
+      if (!rawValue) continue;
+      if (name === 'sb-access-token' || name === 'access_token') {
+        return decodeURIComponent(rawValue);
+      }
+      if (/^sb-[a-z0-9-]+-auth-token$/i.test(name)) {
+        try {
+          const decoded = decodeURIComponent(rawValue);
+          const cleaned = decoded.startsWith('base64-')
+            ? Buffer.from(decoded.slice(7), 'base64').toString('utf8')
+            : decoded;
+          const parsed = JSON.parse(cleaned) as { access_token?: unknown } | unknown[];
+          if (Array.isArray(parsed) && typeof parsed[0] === 'string' && parsed[0].trim()) {
+            return parsed[0].trim();
+          }
+          if (parsed && typeof parsed === 'object' && typeof (parsed as { access_token?: unknown }).access_token === 'string') {
+            return String((parsed as { access_token: string }).access_token).trim();
+          }
+        } catch {
+          // Ignore malformed auth cookie and continue scanning
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function createScopedSupabaseClient(token: string | null): SupabaseClient {
+  if (SUPABASE_SERVICE_ROLE_KEY) {
+    return supabaseAdmin;
+  }
+  return createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+    auth: { persistSession: false, autoRefreshToken: false },
+    ...(token ? { global: { headers: { Authorization: `Bearer ${token}` } } } : {}),
+  });
+}
+
+function isMissingColumnError(err: { code?: string | null; message?: string | null } | null | undefined): boolean {
+  if (!err) return false;
+  return (
+    err.code === '42703' ||
+    err.code === 'PGRST204' ||
+    /column .* does not exist|schema cache/i.test(String(err.message ?? ''))
+  );
+}
+
+function isMissingRelationError(err: { code?: string | null; message?: string | null } | null | undefined): boolean {
+  if (!err) return false;
+  return (
+    err.code === '42P01' ||
+    err.code === 'PGRST205' ||
+    /relation .* does not exist|could not find the table/i.test(String(err.message ?? ''))
+  );
+}
+
+function logLecturerCourseDiagnostic(
+  table: string,
+  err: { code?: string | null; message?: string | null; details?: string | null; hint?: string | null } | unknown,
+  authPresent: boolean
+): void {
+  const rec = (err && typeof err === 'object' ? err : {}) as {
+    code?: string | null;
+    message?: string | null;
+    details?: string | null;
+    hint?: string | null;
+  };
+  console.error('[lecturer-courses] Supabase/query error', {
+    table,
+    code: rec.code ?? null,
+    message: rec.message ?? (err instanceof Error ? err.message : String(err)),
+    details: rec.details ?? null,
+    hint: rec.hint ?? null,
+    authPresent,
+    usingServiceRole: Boolean(SUPABASE_SERVICE_ROLE_KEY),
+  });
+}
+
+function sendLecturerCoursesError(
+  res: Response,
+  err: { code?: string | null; message?: string | null; details?: string | null } | unknown
+): void {
+  const isProd = process.env.NODE_ENV === 'production';
+  const rec = (err && typeof err === 'object' ? err : {}) as {
+    code?: string | null;
+    message?: string | null;
+    details?: string | null;
+  };
+  const payload: Record<string, unknown> = {
+    error: 'Unable to load lecturer courses.',
+  };
+  if (!isProd) {
+    payload.code = rec.code ?? null;
+    payload.detail =
+      rec.details || rec.message || (err instanceof Error ? err.message : 'Unknown error');
+  }
+  res.status(500).json(payload);
+}
+
 async function authenticate(req: Request): Promise<UserIdentity | null> {
-  const token = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
+  const token = extractSessionToken(req);
   if (!token) return null;
-  const { data: { user }, error } = await supabaseAdmin.auth.getUser(token);
+  const db = createScopedSupabaseClient(token);
+  const { data: { user }, error } = await db.auth.getUser(token);
   if (error || !user) return null;
-  const { data: profile } = await supabaseAdmin
+  const { data: profile } = await db
     .from('profiles')
     .select('id, role, is_suspended, lecturer_verified, verification_status')
     .eq('id', user.id)
@@ -44,9 +162,11 @@ async function authenticate(req: Request): Promise<UserIdentity | null> {
 }
 
 async function lecturerIdentity(req: Request): Promise<UserIdentity | null> {
+  const token = extractSessionToken(req);
   const identity = await authenticate(req);
   if (!identity || identity.admin) return identity?.admin ? identity : null;
-  const { data: profile } = await supabaseAdmin
+  const db = createScopedSupabaseClient(token);
+  const { data: profile } = await db
     .from('profiles')
     .select('lecturer_verified, verification_status')
     .eq('id', identity.id)
@@ -330,84 +450,207 @@ router.get('/api/short-courses', async (req, res) => {
 });
 
 router.get('/api/lecturer/courses', async (req, res) => {
-  const user = await lecturerIdentity(req);
-  if (!user) return fail(res, 403, 'Approved lecturer access is required.');
-  let query = supabaseAdmin.from('short_courses')
-    .select('id, title, slug, summary, category, institution_code, instructor_type, instructor_display_name, lecturer_id, price_zmw, preview_slide_limit, is_published, created_at')
-    .order('created_at', { ascending: false });
-  if (!user.admin) query = query.eq('lecturer_id', user.id);
-  const { data: courses, error } = await query;
-  if (error) {
-    console.error('[lecturer-courses] Supabase error', {
-      table: 'short_courses',
-      code: error.code,
-      message: error.message,
-    });
-    return fail(res, 500, `Unable to load lecturer courses: ${error.message}`);
-  }
-  const courseList = courses ?? [];
-  const courseIds = courseList.map((c) => c.id);
-  if (!courseIds.length) {
-    res.json({ courses: [] });
-    return;
-  }
+  const token = extractSessionToken(req);
+  const authPresent = Boolean(token);
+  try {
+    const user = await lecturerIdentity(req);
+    if (!user) return fail(res, 403, 'Approved lecturer access is required.');
 
-  const [{ data: allModules, error: modulesError }, { data: allAssessments, error: assessmentsError }] =
-    await Promise.all([
-      supabaseAdmin.from('course_modules').select('*').in('course_id', courseIds).order('position'),
-      supabaseAdmin.from('assessments').select('*').in('course_id', courseIds).order('created_at'),
+    const db = createScopedSupabaseClient(token);
+    const fullSelect =
+      'id, title, slug, summary, category, institution_code, instructor_type, instructor_display_name, lecturer_id, price_zmw, preview_slide_limit, is_published, created_at';
+    const baseSelect =
+      'id, title, summary, category, instructor_type, instructor_display_name, lecturer_id, price_zmw, created_at';
+
+    const runCoursesQuery = async (selectCols: string, orderByCreatedAt: boolean) => {
+      let query = db.from('short_courses').select(selectCols);
+      if (!user.admin && user.id) {
+        query = query.eq('lecturer_id', user.id);
+      }
+      if (orderByCreatedAt) {
+        query = query.order('created_at', { ascending: false });
+      }
+      return query;
+    };
+
+    let { data: rawCourses, error } = await runCoursesQuery(fullSelect, true);
+    if (error && isMissingColumnError(error)) {
+      logLecturerCourseDiagnostic('short_courses (studio columns fallback)', error, authPresent);
+      const retryBase = await runCoursesQuery(baseSelect, true);
+      if (retryBase.error && isMissingColumnError(retryBase.error)) {
+        const retryUnordered = await runCoursesQuery(baseSelect, false);
+        rawCourses = retryUnordered.data;
+        error = retryUnordered.error;
+      } else {
+        rawCourses = retryBase.data;
+        error = retryBase.error;
+      }
+    }
+
+    if (error) {
+      logLecturerCourseDiagnostic('short_courses', error, authPresent);
+      return sendLecturerCoursesError(res, error);
+    }
+
+    const courseList: Array<Record<string, unknown>> = (
+      (rawCourses ?? []) as unknown as Array<Record<string, unknown>>
+    ).map(
+      (row): Record<string, unknown> => ({
+        ...row,
+        slug:
+          typeof row.slug === 'string' && row.slug.trim()
+            ? row.slug
+            : normalizeSlug(String(row.title ?? row.id ?? '')),
+        institution_code:
+          typeof row.institution_code === 'string' && row.institution_code.trim()
+            ? row.institution_code
+            : 'GEN',
+        preview_slide_limit:
+          typeof row.preview_slide_limit === 'number' && Number.isFinite(row.preview_slide_limit)
+            ? row.preview_slide_limit
+            : 2,
+        is_published: typeof row.is_published === 'boolean' ? row.is_published : true,
+      })
+    );
+
+    const courseIds = courseList
+      .map((c) => (typeof c.id === 'string' ? c.id.trim() : ''))
+      .filter(Boolean);
+
+    if (!courseIds.length) {
+      res.json({ courses: [] });
+      return;
+    }
+
+    const [modulesRes, assessmentsRes] = await Promise.all([
+      db
+        .from('course_modules')
+        .select('id, course_id, title, content, summary, storage_path, original_filename, file_sha256, page_count, position, is_preview, created_at')
+        .in('course_id', courseIds)
+        .order('position'),
+      db
+        .from('assessments')
+        .select('id, course_id, title, assessment_type, time_limit_seconds, pass_score_pct, max_attempts, shuffle_questions, is_published, created_at')
+        .in('course_id', courseIds)
+        .order('created_at'),
     ]);
-  if (modulesError || assessmentsError) {
-    const errObj = modulesError ?? assessmentsError;
-    console.error('[lecturer-courses] Supabase error', {
-      table: modulesError ? 'course_modules' : 'assessments',
-      code: errObj?.code,
-      message: errObj?.message,
-    });
-    return fail(res, 500, `Unable to load course studio data: ${errObj?.message}`);
-  }
 
-  const assessmentIds = (allAssessments ?? []).map((a) => a.id);
-  const { data: allQuestions, error: questionsError } = assessmentIds.length
-    ? await supabaseAdmin.from('assessment_questions').select('*').in('assessment_id', assessmentIds).order('position')
-    : { data: [] as Array<Record<string, unknown>>, error: null };
-  if (questionsError) {
-    console.error('[lecturer-courses] Supabase error', {
-      table: 'assessment_questions',
-      code: questionsError.code,
-      message: questionsError.message,
-    });
-    return fail(res, 500, `Unable to load assessment questions: ${questionsError.message}`);
-  }
+    let allModules: Array<Record<string, unknown>> = [];
+    if (modulesRes.error) {
+      logLecturerCourseDiagnostic('course_modules', modulesRes.error, authPresent);
+      if (isMissingRelationError(modulesRes.error) || modulesRes.error.code === '42501') {
+        allModules = [];
+      } else if (isMissingColumnError(modulesRes.error)) {
+        const fallbackMods = await db.from('course_modules').select('*').in('course_id', courseIds);
+        if (fallbackMods.error) {
+          logLecturerCourseDiagnostic('course_modules (fallback)', fallbackMods.error, authPresent);
+          if (!isMissingRelationError(fallbackMods.error) && fallbackMods.error.code !== '42501') {
+            return sendLecturerCoursesError(res, fallbackMods.error);
+          }
+        } else {
+          allModules = (fallbackMods.data ?? []) as Array<Record<string, unknown>>;
+        }
+      } else {
+        return sendLecturerCoursesError(res, modulesRes.error);
+      }
+    } else {
+      allModules = (modulesRes.data ?? []) as Array<Record<string, unknown>>;
+    }
 
-  const modulesByCourse = new Map<string, Array<Record<string, unknown>>>();
-  for (const mod of allModules ?? []) {
-    const key = String(mod.course_id);
-    const list = modulesByCourse.get(key) ?? [];
-    list.push(mod);
-    modulesByCourse.set(key, list);
-  }
-  const questionsByAssessment = new Map<string, Array<Record<string, unknown>>>();
-  for (const q of allQuestions ?? []) {
-    const key = String(q.assessment_id);
-    const list = questionsByAssessment.get(key) ?? [];
-    list.push(q);
-    questionsByAssessment.set(key, list);
-  }
-  const assessmentsByCourse = new Map<string, Array<Record<string, unknown>>>();
-  for (const asm of allAssessments ?? []) {
-    const key = String(asm.course_id);
-    const list = assessmentsByCourse.get(key) ?? [];
-    list.push({ ...asm, questions: questionsByAssessment.get(String(asm.id)) ?? [] });
-    assessmentsByCourse.set(key, list);
-  }
+    let allAssessments: Array<Record<string, unknown>> = [];
+    if (assessmentsRes.error) {
+      logLecturerCourseDiagnostic('assessments', assessmentsRes.error, authPresent);
+      if (isMissingRelationError(assessmentsRes.error) || assessmentsRes.error.code === '42501') {
+        allAssessments = [];
+      } else if (isMissingColumnError(assessmentsRes.error)) {
+        const fallbackAsm = await db.from('assessments').select('*').in('course_id', courseIds);
+        if (fallbackAsm.error) {
+          logLecturerCourseDiagnostic('assessments (fallback)', fallbackAsm.error, authPresent);
+          if (!isMissingRelationError(fallbackAsm.error) && fallbackAsm.error.code !== '42501') {
+            return sendLecturerCoursesError(res, fallbackAsm.error);
+          }
+        } else {
+          allAssessments = (fallbackAsm.data ?? []) as Array<Record<string, unknown>>;
+        }
+      } else {
+        return sendLecturerCoursesError(res, assessmentsRes.error);
+      }
+    } else {
+      allAssessments = (assessmentsRes.data ?? []) as Array<Record<string, unknown>>;
+    }
 
-  const results = courseList.map((course) => ({
-    ...course,
-    modules: modulesByCourse.get(String(course.id)) ?? [],
-    assessments: assessmentsByCourse.get(String(course.id)) ?? [],
-  }));
-  res.json({ courses: results });
+    const assessmentIds = allAssessments
+      .map((a) => (typeof a.id === 'string' ? a.id.trim() : ''))
+      .filter(Boolean);
+
+    let allQuestions: Array<Record<string, unknown>> = [];
+    if (assessmentIds.length > 0) {
+      const questionsRes = await db
+        .from('assessment_questions')
+        .select('id, assessment_id, question_type, prompt, options_json, correct_answer_json, points, explanation, position, created_at')
+        .in('assessment_id', assessmentIds)
+        .order('position');
+
+      if (questionsRes.error) {
+        logLecturerCourseDiagnostic('assessment_questions', questionsRes.error, authPresent);
+        if (isMissingRelationError(questionsRes.error) || questionsRes.error.code === '42501') {
+          allQuestions = [];
+        } else if (isMissingColumnError(questionsRes.error)) {
+          const fallbackQ = await db
+            .from('assessment_questions')
+            .select('*')
+            .in('assessment_id', assessmentIds);
+          if (fallbackQ.error) {
+            logLecturerCourseDiagnostic('assessment_questions (fallback)', fallbackQ.error, authPresent);
+            if (!isMissingRelationError(fallbackQ.error) && fallbackQ.error.code !== '42501') {
+              return sendLecturerCoursesError(res, fallbackQ.error);
+            }
+          } else {
+            allQuestions = (fallbackQ.data ?? []) as Array<Record<string, unknown>>;
+          }
+        } else {
+          return sendLecturerCoursesError(res, questionsRes.error);
+        }
+      } else {
+        allQuestions = (questionsRes.data ?? []) as Array<Record<string, unknown>>;
+      }
+    }
+
+    const modulesByCourse = new Map<string, Array<Record<string, unknown>>>();
+    for (const mod of allModules) {
+      const key = String(mod.course_id ?? '');
+      if (!key) continue;
+      const list = modulesByCourse.get(key) ?? [];
+      list.push(mod);
+      modulesByCourse.set(key, list);
+    }
+    const questionsByAssessment = new Map<string, Array<Record<string, unknown>>>();
+    for (const q of allQuestions) {
+      const key = String(q.assessment_id ?? '');
+      if (!key) continue;
+      const list = questionsByAssessment.get(key) ?? [];
+      list.push(q);
+      questionsByAssessment.set(key, list);
+    }
+    const assessmentsByCourse = new Map<string, Array<Record<string, unknown>>>();
+    for (const asm of allAssessments) {
+      const key = String(asm.course_id ?? '');
+      if (!key) continue;
+      const list = assessmentsByCourse.get(key) ?? [];
+      list.push({ ...asm, questions: questionsByAssessment.get(String(asm.id ?? '')) ?? [] });
+      assessmentsByCourse.set(key, list);
+    }
+
+    const results = courseList.map((course) => ({
+      ...course,
+      modules: modulesByCourse.get(String(course.id ?? '')) ?? [],
+      assessments: assessmentsByCourse.get(String(course.id ?? '')) ?? [],
+    }));
+    res.json({ courses: results });
+  } catch (err) {
+    logLecturerCourseDiagnostic('GET /api/lecturer/courses (uncaught)', err, authPresent);
+    return sendLecturerCoursesError(res, err);
+  }
 });
 
 router.post('/api/lecturer/courses', async (req, res) => {
