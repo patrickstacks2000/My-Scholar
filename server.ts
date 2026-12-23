@@ -3422,6 +3422,7 @@ async function startServer() {
       minimalPayload: Record<string, unknown>;
       basePayload: Record<string, unknown>;
       fullPayload: Record<string, unknown>;
+      extendedPayload: Record<string, unknown>;
       courseCode: string;
       fileSha256: string | null;
       candidateFileNames: string[];
@@ -3429,6 +3430,9 @@ async function startServer() {
       uploadMode: 'separate' | 'bundle';
       bundleId: string | null;
       fileCount: number;
+      rewardDays: number;
+      fileUrl: string | null;
+      storagePath: string | null;
       storageBucket: string | null;
       mimeType: string | null;
     }
@@ -3560,17 +3564,32 @@ async function startServer() {
         itemUploadMode === 'bundle'
           ? sanitizeBundleId(item.bundle_id) ?? topBundleId ?? `bundle_${crypto.randomUUID()}`
           : null;
+      const safeAttachmentsJson =
+        itemUploadMode === 'separate' ? attachmentsJson.slice(0, 1) : attachmentsJson;
       const rawFileCount = Number(item.file_count);
-      const inferredAttachmentCount = Math.max(1, attachmentsJson.length || 1);
+      const inferredAttachmentCount = Math.max(1, safeAttachmentsJson.length || 1);
       const itemFileCount =
         itemUploadMode === 'separate'
           ? 1
           : Number.isFinite(rawFileCount) && rawFileCount >= 1
             ? Math.round(rawFileCount)
             : inferredAttachmentCount;
+      const itemRewardDays = 2;
+      const itemFileUrl =
+        typeof item.file_url === 'string' && item.file_url.trim()
+          ? item.file_url.trim()
+          : mediaUrl !== 'https://myscholar.app'
+            ? mediaUrl
+            : null;
+      const itemStoragePath =
+        typeof item.storage_path === 'string' && item.storage_path.trim()
+          ? item.storage_path.trim()
+          : typeof (safeAttachmentsJson[0] as { storage_path?: unknown } | undefined)?.storage_path === 'string'
+            ? String((safeAttachmentsJson[0] as { storage_path?: string }).storage_path).trim()
+            : null;
 
       const candidateFileNames = [
-        ...attachmentsJson
+        ...safeAttachmentsJson
           .filter(
             (a): a is { name?: string; is_external?: boolean } =>
               Boolean(a && typeof a === 'object' && !(a as { is_external?: boolean }).is_external)
@@ -3588,7 +3607,7 @@ async function startServer() {
         videoUrl,
         externalUrl,
         ...(mediaUrl !== 'https://myscholar.app' ? [mediaUrl] : []),
-        ...attachmentsJson
+        ...safeAttachmentsJson
           .map((a) => (a && typeof a === 'object' ? String((a as { url?: string }).url || '') : ''))
           .filter(Boolean),
         ...playlistItemsJson
@@ -3606,7 +3625,7 @@ async function startServer() {
         academic_year: academicYear,
         media_url: mediaUrl,
         external_url: externalUrl,
-        attachments_json: attachmentsJson,
+        attachments_json: safeAttachmentsJson,
         approval_status: approvalStatus,
         uploaded_by: safeOwnerId,
       };
@@ -3659,10 +3678,18 @@ async function startServer() {
         ...(isPaid ? { is_paid: true, price_zmw: priceZmw } : {}),
       };
 
+      const extendedPayload: Record<string, unknown> = {
+        ...fullPayload,
+        reward_days: itemRewardDays,
+        ...(itemFileUrl ? { file_url: itemFileUrl } : {}),
+        ...(itemStoragePath ? { storage_path: itemStoragePath } : {}),
+      };
+
       normalizedItems.push({
         minimalPayload,
         basePayload,
         fullPayload,
+        extendedPayload,
         courseCode,
         fileSha256,
         candidateFileNames,
@@ -3670,6 +3697,9 @@ async function startServer() {
         uploadMode: itemUploadMode,
         bundleId: itemBundleId,
         fileCount: itemFileCount,
+        rewardDays: itemRewardDays,
+        fileUrl: itemFileUrl,
+        storagePath: itemStoragePath,
         storageBucket,
         mimeType,
       });
@@ -3754,10 +3784,16 @@ async function startServer() {
         supabaseAdmin.from('resources').insert(payloads).select(selectCols);
 
       let result = await insertBatch(
-        normalizedItems.map((i) => i.fullPayload),
+        normalizedItems.map((i) => i.extendedPayload),
         verifiedSelectWithBundle
       );
 
+      if (result.error && isMissingColumnErr(result.error)) {
+        result = await insertBatch(
+          normalizedItems.map((i) => i.fullPayload),
+          verifiedSelectWithBundle
+        );
+      }
       if (result.error && isMissingColumnErr(result.error)) {
         result = await insertBatch(
           normalizedItems.map((i) => i.basePayload),
@@ -3804,6 +3840,9 @@ async function startServer() {
           upload_mode: row.upload_mode ?? meta?.uploadMode ?? topUploadMode,
           bundle_id: row.bundle_id !== undefined ? row.bundle_id : (meta?.bundleId ?? null),
           file_count: row.file_count ?? meta?.fileCount ?? 1,
+          reward_days: row.reward_days ?? meta?.rewardDays ?? 2,
+          file_url: row.file_url ?? meta?.fileUrl ?? null,
+          storage_path: row.storage_path ?? meta?.storagePath ?? null,
           storage_bucket:
             row.storage_bucket !== undefined ? row.storage_bucket : (meta?.storageBucket ?? null),
           mime_type: row.mime_type !== undefined ? row.mime_type : (meta?.mimeType ?? null),

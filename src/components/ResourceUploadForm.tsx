@@ -17,7 +17,6 @@ import {
 import {
   checkDuplicateStudySubmission,
   createStudyResource,
-  createStudyResourcesBatch,
   fetchInstitutionsAndPrograms,
   uploadFileToScholarFiles,
   uploadVideoToSocialHubFiles,
@@ -230,6 +229,9 @@ export function ResourceUploadForm({
       );
       if (!duplicate) merged.push(file);
     }
+    if (selectedFiles.length <= 1 && merged.length > 1) {
+      setUploadMode('separate');
+    }
     setSelectedFiles(merged);
 
     if (!title.trim() && merged[0]) {
@@ -427,16 +429,26 @@ export function ResourceUploadForm({
       setUploadProgress(null);
       const shortCode = originScope === 'international' ? 'INTL' : institutionTag;
       const approvalStatus: ApprovalStatus = isDirectPublisher ? 'approved' : 'pending';
+      const totalFileHubEntries =
+        hubType === 'file' ? selectedFiles.length + cleanedExternalLinks.length : 0;
       const isSeparateMultiFile =
         hubType === 'file' &&
         uploadMode === 'separate' &&
-        selectedFiles.length > 1;
+        totalFileHubEntries > 1;
       const isBundledMultiFile =
         hubType === 'file' &&
         uploadMode === 'bundle' &&
-        selectedFiles.length > 1;
+        totalFileHubEntries > 1;
 
-      const hydrateRow = (row: Resource, fallbackSourceType: ResourceSourceType | null, fallbackSizeBytes: number | null, fallbackMode: ResourceUploadMode, fallbackBundleId: string | null, fallbackCount: number): Resource => ({
+      const hydrateRow = (
+        row: Resource,
+        fallbackSourceType: ResourceSourceType | null,
+        fallbackSizeBytes: number | null,
+        fallbackMode: ResourceUploadMode,
+        fallbackBundleId: string | null,
+        fallbackCount: number,
+        fallbackRewardDays = 2
+      ): Resource => ({
         ...row,
         institution_tag: effectiveInstitutionTag,
         origin_scope: row.origin_scope ?? originScope,
@@ -446,6 +458,7 @@ export function ResourceUploadForm({
         submitted_by_user_id: row.submitted_by_user_id ?? profile.id,
         submitted_by_role: row.submitted_by_role ?? profile.role,
         reward_granted: row.reward_granted ?? false,
+        reward_days: row.reward_days ?? fallbackRewardDays,
         upload_mode: row.upload_mode ?? fallbackMode,
         bundle_id: row.bundle_id !== undefined ? row.bundle_id : fallbackBundleId,
         file_count: row.file_count ?? fallbackCount,
@@ -454,124 +467,152 @@ export function ResourceUploadForm({
       let createdList: Resource[] = [];
 
       if (hubType === 'file' && isSeparateMultiFile) {
-        const items: CreateStudyResourceInput[] = [];
         const firstFileName = selectedFiles[0]?.name ?? null;
+        const totalSeparateCount = selectedFiles.length + cleanedExternalLinks.length;
+        let stepIdx = 0;
 
-        for (let i = 0; i < selectedFiles.length; i += 1) {
-          const f = selectedFiles[i];
-          setUploadProgress(`Uploading file ${i + 1} of ${selectedFiles.length}: ${f.name}…`);
-          const [uploaded, perFileSha] = await Promise.all([
-            uploadFileToScholarFiles({
-              file: f,
-              institutionShortCode: shortCode,
+        try {
+          for (let i = 0; i < selectedFiles.length; i += 1) {
+            const f = selectedFiles[i];
+            stepIdx += 1;
+            setUploadProgress(
+              `Uploading separate file ${stepIdx} of ${totalSeparateCount}: ${f.name}…`
+            );
+            const [uploaded, perFileSha] = await Promise.all([
+              uploadFileToScholarFiles({
+                file: f,
+                institutionShortCode: shortCode,
+                courseCode,
+              }),
+              computeFileSha256Hex(f).catch(() => null),
+            ]);
+            const attachment: ResourceAttachment = {
+              ...uploaded,
+              is_external: false,
+              institution_tag: effectiveInstitutionTag,
+            };
+            const singlePayload: CreateStudyResourceInput = {
+              title: deriveSeparateResourceTitle(title, f.name, firstFileName),
+              hubType: 'file',
+              category,
+              institutionId: effectiveInstitutionId || null,
+              programId: effectiveProgramId || null,
               courseCode,
-            }),
-            computeFileSha256Hex(f).catch(() => null),
-          ]);
-          const attachment: ResourceAttachment = {
-            ...uploaded,
-            is_external: false,
-            institution_tag: effectiveInstitutionTag,
-          };
-          items.push({
-            title: deriveSeparateResourceTitle(title, f.name, firstFileName),
-            hubType: 'file',
-            category,
-            institutionId: effectiveInstitutionId || null,
-            programId: effectiveProgramId || null,
-            courseCode,
-            academicYear: parsedAcademicYear,
-            mediaUrl: uploaded.url,
-            videoUrl: null,
-            playlistItemsJson: [],
-            thumbnailUrl: null,
-            durationSeconds: null,
-            extractedText,
-            attachmentsJson: [attachment],
-            externalUrl: null,
-            sourceType: 'uploaded_file',
-            fileSizeBytes: uploaded.size_bytes ?? f.size,
-            isPaid: isDirectPublisher && isPaidMaterial,
-            priceZmw: isDirectPublisher && isPaidMaterial ? parsedPaidPrice : null,
-            uploadedBy: profile.id,
-            contributorId: profile.id,
-            submittedByUserId: profile.id,
-            submittedByRole: profile.role,
-            rewardGranted: false,
-            originScope,
-            approvalStatus,
-            uploadMode: 'separate',
-            bundleId: null,
-            fileCount: 1,
-            fileSha256: perFileSha,
-          });
+              academicYear: parsedAcademicYear,
+              mediaUrl: uploaded.url,
+              fileUrl: uploaded.url,
+              storagePath: uploaded.storage_path ?? null,
+              videoUrl: null,
+              playlistItemsJson: [],
+              thumbnailUrl: null,
+              durationSeconds: null,
+              extractedText,
+              attachmentsJson: [attachment],
+              externalUrl: null,
+              sourceType: 'uploaded_file',
+              fileSizeBytes: uploaded.size_bytes ?? f.size,
+              storageBucket: 'scholar-files',
+              mimeType: uploaded.type,
+              isPaid: isDirectPublisher && isPaidMaterial,
+              priceZmw: isDirectPublisher && isPaidMaterial ? parsedPaidPrice : null,
+              uploadedBy: profile.id,
+              contributorId: profile.id,
+              submittedByUserId: profile.id,
+              submittedByRole: profile.role,
+              rewardGranted: false,
+              rewardDays: 2,
+              originScope,
+              approvalStatus,
+              uploadMode: 'separate',
+              bundleId: null,
+              fileCount: 1,
+              fileSha256: perFileSha,
+            };
+            const created = await createStudyResource(singlePayload);
+            createdList.push(
+              hydrateRow(
+                created,
+                'uploaded_file',
+                uploaded.size_bytes ?? f.size,
+                'separate',
+                null,
+                1,
+                2
+              )
+            );
+          }
+
+          for (let idx = 0; idx < cleanedExternalLinks.length; idx += 1) {
+            const rawUrl = cleanedExternalLinks[idx];
+            stepIdx += 1;
+            const linkAttachment: ResourceAttachment = {
+              name: deriveLinkDisplayName(rawUrl, title, idx),
+              url: rawUrl,
+              type: guessLinkMimeType(rawUrl),
+              size_bytes: 0,
+              is_external: true,
+              institution_tag: effectiveInstitutionTag,
+            };
+            setUploadProgress(
+              `Saving separate link ${stepIdx} of ${totalSeparateCount}: ${linkAttachment.name}…`
+            );
+            const singlePayload: CreateStudyResourceInput = {
+              title: deriveSeparateResourceTitle(title, linkAttachment.name, firstFileName),
+              hubType: 'file',
+              category,
+              institutionId: effectiveInstitutionId || null,
+              programId: effectiveProgramId || null,
+              courseCode,
+              academicYear: parsedAcademicYear,
+              mediaUrl: rawUrl,
+              fileUrl: rawUrl,
+              storagePath: null,
+              videoUrl: null,
+              playlistItemsJson: [],
+              thumbnailUrl: null,
+              durationSeconds: null,
+              extractedText,
+              attachmentsJson: [linkAttachment],
+              externalUrl: rawUrl,
+              sourceType: 'external_link',
+              fileSizeBytes: null,
+              storageBucket: null,
+              mimeType: linkAttachment.type,
+              isPaid: isDirectPublisher && isPaidMaterial,
+              priceZmw: isDirectPublisher && isPaidMaterial ? parsedPaidPrice : null,
+              uploadedBy: profile.id,
+              contributorId: profile.id,
+              submittedByUserId: profile.id,
+              submittedByRole: profile.role,
+              rewardGranted: false,
+              rewardDays: 2,
+              originScope,
+              approvalStatus,
+              uploadMode: 'separate',
+              bundleId: null,
+              fileCount: 1,
+              fileSha256: null,
+            };
+            const created = await createStudyResource(singlePayload);
+            createdList.push(
+              hydrateRow(created, 'external_link', null, 'separate', null, 1, 2)
+            );
+          }
+        } catch (partialErr) {
+          if (createdList.length > 0 && onSuccessBatch) {
+            onSuccessBatch(createdList);
+          }
+          const detail =
+            partialErr instanceof Error ? partialErr.message : 'Unable to save remaining files.';
+          throw new Error(
+            createdList.length > 0
+              ? `Saved ${createdList.length} of ${totalSeparateCount} separate entries before stopping: ${detail}`
+              : detail
+          );
         }
-
-        cleanedExternalLinks.forEach((rawUrl, idx) => {
-          const linkAttachment: ResourceAttachment = {
-            name: deriveLinkDisplayName(rawUrl, title, idx),
-            url: rawUrl,
-            type: guessLinkMimeType(rawUrl),
-            size_bytes: 0,
-            is_external: true,
-            institution_tag: effectiveInstitutionTag,
-          };
-          items.push({
-            title: deriveSeparateResourceTitle(title, linkAttachment.name, firstFileName),
-            hubType: 'file',
-            category,
-            institutionId: effectiveInstitutionId || null,
-            programId: effectiveProgramId || null,
-            courseCode,
-            academicYear: parsedAcademicYear,
-            mediaUrl: rawUrl,
-            videoUrl: null,
-            playlistItemsJson: [],
-            thumbnailUrl: null,
-            durationSeconds: null,
-            extractedText,
-            attachmentsJson: [linkAttachment],
-            externalUrl: rawUrl,
-            sourceType: 'external_link',
-            fileSizeBytes: null,
-            isPaid: isDirectPublisher && isPaidMaterial,
-            priceZmw: isDirectPublisher && isPaidMaterial ? parsedPaidPrice : null,
-            uploadedBy: profile.id,
-            contributorId: profile.id,
-            submittedByUserId: profile.id,
-            submittedByRole: profile.role,
-            rewardGranted: false,
-            originScope,
-            approvalStatus,
-            uploadMode: 'separate',
-            bundleId: null,
-            fileCount: 1,
-            fileSha256: null,
-          });
-        });
-
-        setUploadProgress(
-          isStudentContributor
-            ? `Submitting ${items.length} separate contributions for review…`
-            : `Saving ${items.length} separate study resources…`
-        );
-        const batchCreated = await createStudyResourcesBatch({
-          uploadMode: 'separate',
-          bundleId: null,
-          items,
-        });
-        createdList = batchCreated.map((row, idx) =>
-          hydrateRow(
-            row,
-            items[idx]?.sourceType ?? 'uploaded_file',
-            items[idx]?.fileSizeBytes ?? null,
-            'separate',
-            null,
-            1
-          )
-        );
       } else {
         let mediaUrl = '';
+        let storagePath: string | null = null;
         let primaryVideoUrl: string | null = null;
         let externalUrl: string | null = null;
         let resolvedThumbnailUrl: string | null = thumbnailUrl.trim() || null;
@@ -611,6 +652,7 @@ export function ResourceUploadForm({
 
           attachmentsJson = [...uploadedList, ...linkAttachments];
           mediaUrl = uploadedList[0]?.url ?? linkAttachments[0]?.url ?? '';
+          storagePath = uploadedList[0]?.storage_path ?? null;
           externalUrl = linkAttachments[0]?.url ?? null;
           sourceType = uploadedList.length > 0 ? 'uploaded_file' : 'external_link';
           fileSizeBytes =
@@ -635,6 +677,7 @@ export function ResourceUploadForm({
               courseCode,
             });
             mediaUrl = uploadedVideo.url;
+            storagePath = uploadedVideo.storage_path ?? null;
             primaryVideoUrl = uploadedVideo.url;
             externalUrl = null;
             fileSizeBytes = vf.size;
@@ -653,6 +696,7 @@ export function ResourceUploadForm({
             const resolvedPlayUrl = parsed.isYouTube ? parsed.embedUrl : cleanLink;
             const resolvedExternalUrl = toYouTubeWatchUrl(cleanLink) ?? cleanLink;
             mediaUrl = resolvedPlayUrl;
+            storagePath = null;
             primaryVideoUrl = resolvedExternalUrl;
             externalUrl = resolvedExternalUrl;
             fileSizeBytes = null;
@@ -690,7 +734,9 @@ export function ResourceUploadForm({
         );
 
         const resolvedMode: ResourceUploadMode = isBundledMultiFile ? 'bundle' : 'separate';
-        const resolvedFileCount = isBundledMultiFile ? Math.max(selectedFiles.length, attachmentsJson.length) : 1;
+        const resolvedFileCount = isBundledMultiFile
+          ? Math.max(selectedFiles.length, attachmentsJson.length)
+          : 1;
 
         const singleInput: CreateStudyResourceInput = {
           title,
@@ -701,12 +747,14 @@ export function ResourceUploadForm({
           courseCode,
           academicYear: parsedAcademicYear,
           mediaUrl: guaranteedMediaUrl,
+          fileUrl: guaranteedMediaUrl,
+          storagePath,
           videoUrl: primaryVideoUrl,
           playlistItemsJson: [],
           thumbnailUrl: resolvedThumbnailUrl,
           durationSeconds,
           extractedText,
-          attachmentsJson,
+          attachmentsJson: isBundledMultiFile ? attachmentsJson : attachmentsJson.slice(0, 1),
           externalUrl,
           sourceType,
           fileSizeBytes,
@@ -719,6 +767,7 @@ export function ResourceUploadForm({
           submittedByUserId: profile.id,
           submittedByRole: profile.role,
           rewardGranted: false,
+          rewardDays: 2,
           originScope,
           approvalStatus,
           uploadMode: resolvedMode,
@@ -727,19 +776,18 @@ export function ResourceUploadForm({
           fileSha256,
         };
 
-        if (isBundledMultiFile) {
-          const batchCreated = await createStudyResourcesBatch({
-            uploadMode: 'bundle',
+        const created = await createStudyResource(singleInput);
+        createdList = [
+          hydrateRow(
+            created,
+            sourceType,
+            fileSizeBytes,
+            resolvedMode,
             bundleId,
-            items: [singleInput],
-          });
-          createdList = batchCreated.map((row) =>
-            hydrateRow(row, sourceType, fileSizeBytes, 'bundle', bundleId, resolvedFileCount)
-          );
-        } else {
-          const created = await createStudyResource(singleInput);
-          createdList = [hydrateRow(created, sourceType, fileSizeBytes, 'separate', null, 1)];
-        }
+            resolvedFileCount,
+            2
+          ),
+        ];
       }
 
       const primaryCreated = createdList[0];
@@ -1415,7 +1463,7 @@ export function ResourceUploadForm({
                       />
                       <span className="text-xs leading-relaxed">
                         <strong className="block text-slate-900">
-                          One topic / bundle (group all files into 1 entry)
+                          One topic / bundle (single entry)
                         </strong>
                         <span className="text-slate-600">
                           {isStudentContributor

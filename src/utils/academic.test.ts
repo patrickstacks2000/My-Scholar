@@ -8,6 +8,7 @@ import {
   canUploadResources,
   computeApprovalRewardDays,
   deriveSeparateResourceTitle,
+  expandSeparateResourceCards,
   extendExpiryByDays,
   FILE_HUB_CATEGORIES,
   VIDEO_HUB_CATEGORIES,
@@ -27,6 +28,7 @@ import {
   getVideoExternalUrl,
   isAccountSuspended,
   isApprovedLecturer,
+  isMultiFileBundleResource,
   isStudentRewardEligible,
   maskEmail,
   MAX_VIDEO_FILE_SIZE_BYTES,
@@ -983,3 +985,90 @@ test('groupResourcesByBundle groups rows sharing bundle_id and keeps separate ro
   assert.equal(grouped[1].isGroupedBundle, false);
   assert.deepEqual(grouped[1].items.map((i) => i.id), ['r2']);
 });
+
+test('isMultiFileBundleResource returns true only for upload_mode=bundle or file_count > 1', () => {
+  assert.equal(isMultiFileBundleResource({ upload_mode: 'separate', file_count: 1 }), false);
+  assert.equal(isMultiFileBundleResource({ upload_mode: 'separate', file_count: null }), false);
+  assert.equal(isMultiFileBundleResource({ upload_mode: null, file_count: 1 }), false);
+  assert.equal(isMultiFileBundleResource({ upload_mode: 'bundle', file_count: 1 }), true);
+  assert.equal(isMultiFileBundleResource({ upload_mode: 'bundle', file_count: 3 }), true);
+  assert.equal(isMultiFileBundleResource({ upload_mode: 'separate', file_count: 2 }), true);
+});
+
+test('expandSeparateResourceCards keeps bundles grouped and expands legacy separate multi-attachment rows', () => {
+  const mk = (overrides: Partial<Resource>): Resource => ({
+    id: 'r0',
+    title: 'EC201 Past Papers',
+    hub_type: 'file',
+    category: 'past_paper',
+    course_code: 'EC201',
+    academic_year: 2026,
+    media_url: 'https://example.com/a.pdf',
+    thumbnail_url: null,
+    duration_seconds: null,
+    program_id: null,
+    institution_id: null,
+    created_at: '2026-12-23T00:00:00Z',
+    ...overrides,
+  });
+
+  const bundleRow = mk({
+    id: 'bundle-1',
+    media_url: 'https://example.com/2023.pdf',
+    upload_mode: 'bundle',
+    bundle_id: 'bundle_123',
+    file_count: 2,
+    attachments_json: [
+      { name: 'Exam_2023.pdf', url: 'https://example.com/2023.pdf', type: 'application/pdf', size_bytes: 100 },
+      { name: 'Exam_2024.pdf', url: 'https://example.com/2024.pdf', type: 'application/pdf', size_bytes: 200 },
+    ],
+  });
+
+  const legacySeparateRow = mk({
+    id: 'sep-legacy',
+    media_url: 'https://example.com/w1.pdf',
+    upload_mode: 'separate',
+    bundle_id: null,
+    file_count: 1,
+    attachments_json: [
+      { name: 'Week_1.pdf', url: 'https://example.com/w1.pdf', type: 'application/pdf', size_bytes: 100 },
+      { name: 'Week_2.pdf', url: 'https://example.com/w2.pdf', type: 'application/pdf', size_bytes: 150 },
+    ],
+  });
+
+  const normalSingleRow = mk({
+    id: 'sep-single',
+    title: 'Week 3 Notes',
+    media_url: 'https://example.com/w3.pdf',
+    upload_mode: 'separate',
+    bundle_id: null,
+    file_count: 1,
+    attachments_json: [
+      { name: 'Week_3.pdf', url: 'https://example.com/w3.pdf', type: 'application/pdf', size_bytes: 120 },
+    ],
+  });
+
+  const cards = expandSeparateResourceCards([bundleRow, legacySeparateRow, normalSingleRow]);
+  assert.equal(cards.length, 4);
+
+  assert.equal(cards[0].isBundle, true);
+  assert.equal(cards[0].bundleFileCount, 2);
+  assert.equal(cards[0].resource.id, 'bundle-1');
+
+  assert.equal(cards[1].isBundle, false);
+  assert.equal(cards[1].bundleFileCount, 1);
+  assert.equal(cards[1].attachment?.url, 'https://example.com/w1.pdf');
+  assert.equal(cards[1].resource.title, 'EC201 Past Papers — Week 1');
+  assert.equal(cards[1].resource.file_count, 1);
+  assert.equal(cards[1].resource.bundle_id, null);
+
+  assert.equal(cards[2].isBundle, false);
+  assert.equal(cards[2].bundleFileCount, 1);
+  assert.equal(cards[2].attachment?.url, 'https://example.com/w2.pdf');
+  assert.equal(cards[2].resource.title, 'EC201 Past Papers — Week 2');
+
+  assert.equal(cards[3].isBundle, false);
+  assert.equal(cards[3].bundleFileCount, 1);
+  assert.equal(cards[3].resource.title, 'Week 3 Notes');
+});
+

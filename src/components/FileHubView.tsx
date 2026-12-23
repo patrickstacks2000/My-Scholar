@@ -28,11 +28,13 @@ import {
 import {
   canContributeToHub,
   canUploadResources,
+  expandSeparateResourceCards,
   filterRealResourcesOnly,
   formatCategoryLabel,
   getContributionStatusBadge,
   getFileKindForPreview,
   getSavedCoursesForProfile,
+  isMultiFileBundleResource,
   normalizeResourceAttachments,
   resourceMatchesSavedCourses,
   type Institution,
@@ -389,9 +391,22 @@ export function FileHubView({ profile }: FileHubViewProps) {
     setOnlyMyCourses(false);
   };
 
+  const displayCards = useMemo(
+    () => expandSeparateResourceCards(filteredFiles),
+    [filteredFiles]
+  );
+
   const viewerAttachments = useMemo(
     () => (viewerResource ? normalizeResourceAttachments(viewerResource) : []),
     [viewerResource]
+  );
+
+  const viewerShowsMultiFileDrawer = useMemo(
+    () =>
+      viewerResource
+        ? isMultiFileBundleResource(viewerResource) && viewerAttachments.length > 1
+        : false,
+    [viewerResource, viewerAttachments.length]
   );
 
   const activeAttachment =
@@ -768,7 +783,7 @@ export function FileHubView({ profile }: FileHubViewProps) {
                     : 'Papers, Study Materials & Books'}
             </h2>
             <span className="text-xs font-mono text-slate-500 tabular-nums shrink-0">
-              {searchingExternal ? 'Searching…' : `${filteredFiles.length} ${filteredFiles.length === 1 ? 'item' : 'items'}`}
+              {searchingExternal ? 'Searching…' : `${displayCards.length} ${displayCards.length === 1 ? 'item' : 'items'}`}
             </span>
           </div>
 
@@ -873,9 +888,10 @@ export function FileHubView({ profile }: FileHubViewProps) {
               </div>
             ) : (
             <div className="divide-y divide-slate-100">
-              {filteredFiles.map((file) => {
-                const attachments = normalizeResourceAttachments(file);
-                const primaryAttachment = attachments[0] ?? null;
+              {displayCards.map((card) => {
+                const file = card.resource;
+                const primaryAttachment = card.attachment;
+                const showBundleDrawer = card.isBundle && card.bundleFileCount > 1;
 
                 const metaParts: string[] = [];
                 if (file.course_code?.trim()) {
@@ -887,13 +903,13 @@ export function FileHubView({ profile }: FileHubViewProps) {
                 if (file.academic_year) {
                   metaParts.push(String(file.academic_year));
                 }
-                if (attachments.length > 1) {
-                  metaParts.push(`${attachments.length} files`);
+                if (showBundleDrawer) {
+                  metaParts.push(`${card.bundleFileCount} files`);
                 }
 
                 return (
                   <article
-                    key={file.id}
+                    key={card.key}
                     className="p-4 sm:px-6 sm:py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70 transition-colors"
                   >
                     <div className="min-w-0 flex-1 space-y-1">
@@ -937,11 +953,15 @@ export function FileHubView({ profile }: FileHubViewProps) {
                           rel="noopener noreferrer"
                           className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap"
                         >
-                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Open Link</span>
+                          {showBundleDrawer ? (
+                            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>{showBundleDrawer ? 'Open Link' : 'Open / Download'}</span>
                         </a>
                       )}
-                      {(attachments.length > 0 || file.is_paid) && (
+                      {(primaryAttachment || showBundleDrawer || file.is_paid) && (
                         <button
                           type="button"
                           disabled={checkingAccessId === file.id}
@@ -962,8 +982,8 @@ export function FileHubView({ profile }: FileHubViewProps) {
                           <span>
                             {file.is_paid
                               ? 'Unlock / Open'
-                              : attachments.length > 1
-                                ? `Files (${attachments.length})`
+                              : showBundleDrawer
+                                ? `Files (${card.bundleFileCount})`
                                 : 'Preview'}
                           </span>
                         </button>
@@ -1151,73 +1171,75 @@ export function FileHubView({ profile }: FileHubViewProps) {
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto grid grid-cols-1 lg:grid-cols-12 min-h-0">
-              <div className="lg:col-span-5 border-b lg:border-b-0 lg:border-r border-slate-200 p-4 space-y-2.5 bg-slate-50/60 overflow-y-auto">
-                <p className="text-xs font-semibold text-slate-700">
-                  Attached Files &amp; Links
-                </p>
-                {viewerAttachments.length === 0 ? (
-                  <p className="text-sm text-slate-500 py-4">
-                    No files attached to this entry yet.
+            <div className={`flex-1 overflow-y-auto grid grid-cols-1 ${viewerShowsMultiFileDrawer ? 'lg:grid-cols-12' : ''} min-h-0`}>
+              {viewerShowsMultiFileDrawer && (
+                <div className="lg:col-span-5 border-b lg:border-b-0 lg:border-r border-slate-200 p-4 space-y-2.5 bg-slate-50/60 overflow-y-auto">
+                  <p className="text-xs font-semibold text-slate-700">
+                    Attached Files &amp; Links ({viewerAttachments.length})
                   </p>
-                ) : (
-                  <ul className="space-y-2">
-                    {viewerAttachments.map((att, idx) => {
-                      const isSelected = activeAttachment?.url === att.url;
-                      return (
-                        <li
-                          key={`${att.url}-${idx}`}
-                          className={`rounded-lg border p-3 transition-colors ${
-                            isSelected
-                              ? 'border-[#1E3A5F] bg-white shadow-xs'
-                              : 'border-slate-200 bg-white hover:border-slate-300'
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setActiveAttachmentIndex(idx)}
-                              className="min-w-0 flex-1 text-left flex items-start gap-2.5"
-                            >
-                              <span className="mt-0.5">{renderAttachmentIcon(att)}</span>
-                              <span className="min-w-0">
-                                <span className="block text-xs font-semibold text-slate-900 break-words">
-                                  {att.name}
-                                </span>
-                                {att.size_bytes > 0 && (
-                                  <span className="mt-0.5 block text-[11px] text-slate-500 font-mono tabular-nums">
-                                    {formatFileSize(att.size_bytes)}
-                                  </span>
-                                )}
-                              </span>
-                            </button>
-                            <a
-                              href={att.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F] hover:text-white transition-colors shrink-0 whitespace-nowrap"
-                            >
-                              <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                              <span>Open</span>
-                            </a>
-                          </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-
-                {viewerResource.extracted_text && (
-                  <div className="pt-3 border-t border-slate-200">
-                    <p className="text-xs font-semibold text-slate-700 mb-1">Notes</p>
-                    <p className="text-xs text-slate-700 whitespace-pre-line leading-relaxed max-h-40 overflow-y-auto bg-white p-2.5 rounded-lg border border-slate-200">
-                      {viewerResource.extracted_text}
+                  {viewerAttachments.length === 0 ? (
+                    <p className="text-sm text-slate-500 py-4">
+                      No files attached to this entry yet.
                     </p>
-                  </div>
-                )}
-              </div>
+                  ) : (
+                    <ul className="space-y-2">
+                      {viewerAttachments.map((att, idx) => {
+                        const isSelected = activeAttachment?.url === att.url;
+                        return (
+                          <li
+                            key={`${att.url}-${idx}`}
+                            className={`rounded-lg border p-3 transition-colors ${
+                              isSelected
+                                ? 'border-[#1E3A5F] bg-white shadow-xs'
+                                : 'border-slate-200 bg-white hover:border-slate-300'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setActiveAttachmentIndex(idx)}
+                                className="min-w-0 flex-1 text-left flex items-start gap-2.5"
+                              >
+                                <span className="mt-0.5">{renderAttachmentIcon(att)}</span>
+                                <span className="min-w-0">
+                                  <span className="block text-xs font-semibold text-slate-900 break-words">
+                                    {att.name}
+                                  </span>
+                                  {att.size_bytes > 0 && (
+                                    <span className="mt-0.5 block text-[11px] text-slate-500 font-mono tabular-nums">
+                                      {formatFileSize(att.size_bytes)}
+                                    </span>
+                                  )}
+                                </span>
+                              </button>
+                              <a
+                                href={att.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F] hover:text-white transition-colors shrink-0 whitespace-nowrap"
+                              >
+                                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                                <span>Open</span>
+                              </a>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
 
-              <div className="lg:col-span-7 p-4 sm:p-5 flex flex-col min-h-[380px] bg-white">
+                  {viewerResource.extracted_text && (
+                    <div className="pt-3 border-t border-slate-200">
+                      <p className="text-xs font-semibold text-slate-700 mb-1">Notes</p>
+                      <p className="text-xs text-slate-700 whitespace-pre-line leading-relaxed max-h-40 overflow-y-auto bg-white p-2.5 rounded-lg border border-slate-200">
+                        {viewerResource.extracted_text}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className={`${viewerShowsMultiFileDrawer ? 'lg:col-span-7' : ''} p-4 sm:p-5 flex flex-col min-h-[380px] bg-white`}>
                 {activeAttachment ? (
                   <>
                     <div className="flex items-center justify-between gap-3 pb-3 mb-3 border-b border-slate-200">

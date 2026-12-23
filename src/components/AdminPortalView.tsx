@@ -63,6 +63,7 @@ import {
   formatCategoryLabel,
   getContributionStatusBadge,
   groupResourcesByBundle,
+  isMultiFileBundleResource,
   normalizeResourceAttachments,
   normalizeResourceVideos,
   type ApprovalStatus,
@@ -1534,8 +1535,7 @@ export function AdminPortalView({
                             const renderPendingCard = (item: AdminResourceRow, insideGroup = false) => {
                               const busy = actingId === item.id || bundleBusy;
                               const isInternational = item.origin_scope === 'international';
-                              const isBundleRow =
-                                item.upload_mode === 'bundle' || Boolean(item.bundle_id);
+                              const isBundleRow = isMultiFileBundleResource(item);
                               const attachedCount = Math.max(
                                 item.file_count ?? 1,
                                 normalizeResourceAttachments(item).length || 1
@@ -1652,7 +1652,7 @@ export function AdminPortalView({
                                     )}
 
                                     {safePreviewItems.length > 0 && (
-                                      <div className="flex flex-wrap gap-2 pt-1">
+                                      <div className={isBundleRow ? 'flex flex-wrap gap-2 pt-1' : 'space-y-1.5 pt-1'}>
                                         {safePreviewItems.map((link, idx) => {
                                           const docKey = `pending-${item.id}-${idx}`;
                                           return (
@@ -1668,10 +1668,11 @@ export function AdminPortalView({
                                                   docKey
                                                 )
                                               }
-                                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50 disabled:opacity-60"
+                                              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50 disabled:opacity-60 mr-2"
                                             >
                                               <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
                                               <span className="max-w-[200px] truncate">{link.label}</span>
+                                              <span className="text-[10px] text-slate-500">· Open / Download</span>
                                               <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
                                             </button>
                                           );
@@ -1835,8 +1836,7 @@ export function AdminPortalView({
                               const isConfirming = confirmDeleteContentId === res.id;
                               const isInternational = res.origin_scope === 'international';
                               const status = res.approval_status ?? 'approved';
-                              const isBundleRow =
-                                res.upload_mode === 'bundle' || Boolean(res.bundle_id);
+                              const isBundleRow = isMultiFileBundleResource(res);
                               const attachedCount = Math.max(
                                 res.file_count ?? 1,
                                 normalizeResourceAttachments(res).length || 1
@@ -1954,7 +1954,7 @@ export function AdminPortalView({
                                         : ''}
                                     </p>
                                     {docLinks.length > 0 && (
-                                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                      <div className={isBundleRow ? 'flex flex-wrap gap-1.5 pt-0.5' : 'space-y-1 pt-0.5'}>
                                         {docLinks.map((doc, idx) => {
                                           const docKey = `res-${res.id}-doc-${idx}`;
                                           const isBusyDoc = openingDocKey === docKey;
@@ -1971,7 +1971,7 @@ export function AdminPortalView({
                                                   docKey
                                                 )
                                               }
-                                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50 disabled:opacity-60"
+                                              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50 disabled:opacity-60 mr-1.5"
                                             >
                                               {isBusyDoc ? (
                                                 <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
@@ -1979,6 +1979,7 @@ export function AdminPortalView({
                                                 <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
                                               )}
                                               <span className="max-w-[210px] truncate">{doc.label}</span>
+                                              <span className="text-[10px] text-slate-500">· Open / Download</span>
                                               <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
                                             </button>
                                           );

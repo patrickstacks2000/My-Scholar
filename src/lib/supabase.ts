@@ -1547,6 +1547,7 @@ export async function uploadFileToScholarFiles(params: {
   return {
     name: params.file.name,
     url: publicUrl,
+    storage_path: storagePath,
     type: contentType,
     size_bytes: params.file.size,
   };
@@ -1582,6 +1583,7 @@ export async function uploadVideoToSocialHubFiles(params: {
   return {
     name: params.file.name,
     url: publicUrl,
+    storage_path: storagePath,
     type: contentType,
     size_bytes: params.file.size,
   };
@@ -1612,6 +1614,8 @@ export interface CreateStudyResourceInput {
   extractedText?: string | null;
   attachmentsJson?: ResourceAttachment[];
   externalUrl?: string | null;
+  fileUrl?: string | null;
+  storagePath?: string | null;
   sourceType?: ResourceSourceType | null;
   fileSizeBytes?: number | null;
   storageBucket?: StorageBucketName | null;
@@ -1623,6 +1627,7 @@ export interface CreateStudyResourceInput {
   submittedByUserId?: string | null;
   submittedByRole?: UserRole | null;
   rewardGranted?: boolean;
+  rewardDays?: number | null;
   originScope?: OriginScope;
   approvalStatus?: ApprovalStatus;
   uploadMode?: 'separate' | 'bundle';
@@ -1673,10 +1678,26 @@ function buildResourcePayloads(params: CreateStudyResourceInput) {
     params.uploadMode === 'bundle' ? 'bundle' : 'separate';
   const normalizedBundleId =
     normalizedUploadMode === 'bundle' && params.bundleId?.trim() ? params.bundleId.trim() : null;
+  const safeAttachmentsJson =
+    normalizedUploadMode === 'separate'
+      ? (params.attachmentsJson ?? []).slice(0, 1)
+      : params.attachmentsJson ?? [];
   const normalizedFileCount =
     normalizedUploadMode === 'separate'
       ? 1
-      : Math.max(1, Math.round(params.fileCount ?? (params.attachmentsJson?.length || 1)));
+      : Math.max(1, Math.round(params.fileCount ?? (safeAttachmentsJson.length || 1)));
+  const normalizedRewardDays =
+    typeof params.rewardDays === 'number' && Number.isFinite(params.rewardDays) && params.rewardDays >= 0
+      ? Math.round(params.rewardDays)
+      : 2;
+  const resolvedFileUrl =
+    params.fileUrl?.trim() ||
+    safeAttachmentsJson[0]?.url?.trim() ||
+    resolvedMediaUrl;
+  const resolvedStoragePath =
+    params.storagePath?.trim() ||
+    safeAttachmentsJson[0]?.storage_path?.trim() ||
+    null;
 
   const basePayload: Record<string, unknown> = {
     title: params.title.trim(),
@@ -1697,7 +1718,7 @@ function buildResourcePayloads(params: CreateStudyResourceInput) {
     thumbnail_url: params.thumbnailUrl?.trim() || null,
     duration_seconds: params.durationSeconds ?? null,
     extracted_text: params.extractedText?.trim() || null,
-    attachments_json: params.attachmentsJson ?? [],
+    attachments_json: safeAttachmentsJson,
     external_url: params.externalUrl?.trim() || null,
     uploaded_by: safeUserId,
     contributor_id: safeContributorId,
@@ -1714,7 +1735,7 @@ function buildResourcePayloads(params: CreateStudyResourceInput) {
         ? 'social-hub-files'
         : 'scholar-files');
   const resolvedMimeType =
-    params.mimeType?.trim() || params.attachmentsJson?.[0]?.type || null;
+    params.mimeType?.trim() || safeAttachmentsJson[0]?.type || null;
 
   const fullPayload: Record<string, unknown> = {
     ...basePayload,
@@ -1722,6 +1743,9 @@ function buildResourcePayloads(params: CreateStudyResourceInput) {
     submitted_by_user_id: safeSubmittedByUserId,
     submitted_by_role: safeSubmittedByRole,
     reward_granted: params.rewardGranted === true ? true : false,
+    reward_days: normalizedRewardDays,
+    file_url: resolvedFileUrl,
+    ...(resolvedStoragePath ? { storage_path: resolvedStoragePath } : {}),
     upload_mode: normalizedUploadMode,
     bundle_id: normalizedBundleId,
     file_count: normalizedFileCount,
@@ -1745,6 +1769,9 @@ function buildResourcePayloads(params: CreateStudyResourceInput) {
     normalizedUploadMode,
     normalizedBundleId,
     normalizedFileCount,
+    normalizedRewardDays,
+    resolvedFileUrl,
+    resolvedStoragePath,
   };
 }
 
@@ -1756,6 +1783,8 @@ function hydrateCreatedResource(
   const row = raw as unknown as Resource;
   return {
     ...row,
+    file_url: row.file_url ?? meta.resolvedFileUrl,
+    storage_path: row.storage_path ?? meta.resolvedStoragePath,
     submitted_by_user_id: row.submitted_by_user_id ?? meta.safeSubmittedByUserId,
     submitted_by_role: row.submitted_by_role ?? meta.safeSubmittedByRole,
     file_sha256: row.file_sha256 ?? meta.cleanFileSha256,
@@ -1766,6 +1795,7 @@ function hydrateCreatedResource(
     upload_mode: row.upload_mode ?? meta.normalizedUploadMode,
     bundle_id: row.bundle_id !== undefined ? row.bundle_id : meta.normalizedBundleId,
     file_count: row.file_count ?? meta.normalizedFileCount,
+    reward_days: row.reward_days ?? meta.normalizedRewardDays,
     reward_granted:
       typeof row.reward_granted === 'boolean'
         ? row.reward_granted

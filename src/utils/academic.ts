@@ -91,6 +91,7 @@ export interface ResourceAttachment {
   url: string;
   type: string;
   size_bytes: number;
+  storage_path?: string | null;
   is_external?: boolean;
   institution_tag?: string | null;
 }
@@ -116,6 +117,7 @@ export interface Resource {
   external_url?: string | null;
   external_pdf_url?: string | null;
   file_url?: string | null;
+  storage_path?: string | null;
   source_type?: ResourceSourceType | null;
   file_size_bytes?: number | null;
   is_paid?: boolean | null;
@@ -128,6 +130,7 @@ export interface Resource {
   submitted_by_user_id?: string | null;
   submitted_by_role?: UserRole | null;
   reward_granted?: boolean | null;
+  reward_days?: number | null;
   upload_mode?: ResourceUploadMode | null;
   bundle_id?: string | null;
   file_count?: number | null;
@@ -379,6 +382,82 @@ export function groupResourcesByBundle<T extends Resource>(rows: T[]): ResourceD
   }
 
   return groups;
+}
+
+export function isMultiFileBundleResource(
+  resource: Pick<Resource, 'upload_mode' | 'file_count'>
+): boolean {
+  if (resource.upload_mode === 'bundle') return true;
+  return typeof resource.file_count === 'number' && Number.isFinite(resource.file_count) && resource.file_count > 1;
+}
+
+export interface ExpandedResourceCard<T extends Resource> {
+  key: string;
+  resource: T;
+  attachment: ResourceAttachment | null;
+  isBundle: boolean;
+  bundleFileCount: number;
+}
+
+export function expandSeparateResourceCards<T extends Resource>(
+  rows: T[]
+): ExpandedResourceCard<T>[] {
+  const cards: ExpandedResourceCard<T>[] = [];
+
+  for (const row of rows) {
+    const attachments = normalizeResourceAttachments(row);
+    const isBundle = isMultiFileBundleResource(row);
+
+    if (isBundle) {
+      const bundleFileCount = Math.max(
+        typeof row.file_count === 'number' && Number.isFinite(row.file_count) ? Math.round(row.file_count) : 1,
+        attachments.length || 1
+      );
+      cards.push({
+        key: row.id,
+        resource: row,
+        attachment: attachments[0] ?? null,
+        isBundle: true,
+        bundleFileCount,
+      });
+      continue;
+    }
+
+    if (attachments.length > 1) {
+      attachments.forEach((att, idx) => {
+        const splitResource: T = {
+          ...row,
+          title: deriveSeparateResourceTitle(row.title, att.name),
+          media_url: att.url,
+          file_url: att.url,
+          storage_path: att.storage_path ?? row.storage_path ?? null,
+          external_url: att.is_external ? att.url : null,
+          attachments_json: [att],
+          upload_mode: 'separate',
+          bundle_id: null,
+          file_count: 1,
+        };
+        cards.push({
+          key: `${row.id}::file::${idx}::${att.url}`,
+          resource: splitResource,
+          attachment: att,
+          isBundle: false,
+          bundleFileCount: 1,
+        });
+      });
+      continue;
+    }
+
+    cards.push({
+      key: row.id,
+      resource: row,
+      attachment: attachments[0] ?? null,
+      isBundle: false,
+      bundleFileCount: 1,
+    });
+  }
+
+  return cards;
 }
 
 export function getContributionStatusBadge(
