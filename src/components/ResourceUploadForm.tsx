@@ -17,9 +17,11 @@ import {
 import {
   checkDuplicateStudySubmission,
   createStudyResource,
+  createStudyResourcesBatch,
   fetchInstitutionsAndPrograms,
   uploadFileToScholarFiles,
   uploadVideoToSocialHubFiles,
+  type CreateStudyResourceInput,
 } from '../lib/supabase';
 import {
   FILE_HUB_CATEGORIES,
@@ -27,8 +29,11 @@ import {
   STUDY_MATERIAL_ACCEPT,
   VIDEO_FILE_ACCEPT,
   VIDEO_HUB_CATEGORIES,
+  calculateContributionRewardPreview,
   canUploadResources,
+  deriveSeparateResourceTitle,
   filterProgramsByInstitution,
+  generateResourceBundleId,
   parseYouTubeUrl,
   toYouTubeWatchUrl,
   validateResourceUploadForm,
@@ -43,6 +48,7 @@ import {
   type Resource,
   type ResourceAttachment,
   type ResourceSourceType,
+  type ResourceUploadMode,
 } from '../utils/academic';
 import {
   FILE_HUB_UPLOAD_INSTITUTION_TAGS,
@@ -54,12 +60,13 @@ import {
 import { formatFileSize } from '../utils/kuzipa';
 import { dispatchOpenLegalDocument } from '../utils/legalDocs';
 import { extractPdfText } from '../utils/pdfExtractor';
-import { computeFilesPrimarySha256 } from '../utils/fileHash';
+import { computeFileSha256Hex, computeFilesPrimarySha256 } from '../utils/fileHash';
 
 interface ResourceUploadFormProps {
   profile: Profile;
   initialHubType?: HubType;
   onSuccess: (created: Resource) => void;
+  onSuccessBatch?: (created: Resource[]) => void;
   onCancel?: () => void;
 }
 
@@ -82,6 +89,7 @@ export function ResourceUploadForm({
   profile,
   initialHubType = 'file',
   onSuccess,
+  onSuccessBatch,
   onCancel,
 }: ResourceUploadFormProps) {
   const isDirectPublisher = canUploadResources(profile);
@@ -106,6 +114,7 @@ export function ResourceUploadForm({
 
   // File Hub multi-file + external PDF link states
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [uploadMode, setUploadMode] = useState<ResourceUploadMode>('separate');
   const [externalFileLinks, setExternalFileLinks] = useState<string[]>(['']);
   const [extractingText, setExtractingText] = useState(false);
   const [extractionProgress, setExtractionProgress] = useState<string | null>(null);
@@ -161,6 +170,18 @@ export function ResourceUploadForm({
 
   const availablePrograms = filterProgramsByInstitution(programs, institutionId);
   const categoryOptions = hubType === 'file' ? FILE_HUB_CATEGORIES : VIDEO_HUB_CATEGORIES;
+  const isMultiFileUpload = hubType === 'file' && selectedFiles.length > 1;
+  const cleanedLinkCount =
+    hubType === 'file' ? externalFileLinks.map((u) => u.trim()).filter(Boolean).length : 0;
+  const rewardPreview = calculateContributionRewardPreview({
+    fileCount: hubType === 'file' ? selectedFiles.length : Math.max(selectedVideoFiles.length, videoUrl.trim() ? 1 : 0),
+    linkCount: isMultiFileUpload && uploadMode === 'separate' ? cleanedLinkCount : 0,
+    uploadMode: isMultiFileUpload ? uploadMode : 'separate',
+  });
+  const effectivePreviewRewardDays =
+    isMultiFileUpload || cleanedLinkCount > 1
+      ? Math.max(2, rewardPreview.rewardDays)
+      : 2;
 
   const handleHubTypeChange = (nextHub: HubType) => {
     setHubType(nextHub);
@@ -406,160 +427,340 @@ export function ResourceUploadForm({
       setUploadProgress(null);
       const shortCode = originScope === 'international' ? 'INTL' : institutionTag;
       const approvalStatus: ApprovalStatus = isDirectPublisher ? 'approved' : 'pending';
+      const isSeparateMultiFile =
+        hubType === 'file' &&
+        uploadMode === 'separate' &&
+        selectedFiles.length > 1;
+      const isBundledMultiFile =
+        hubType === 'file' &&
+        uploadMode === 'bundle' &&
+        selectedFiles.length > 1;
 
-      let mediaUrl = '';
-      let primaryVideoUrl: string | null = null;
-      let externalUrl: string | null = null;
-      let resolvedThumbnailUrl: string | null = thumbnailUrl.trim() || null;
-      let durationSeconds: number | null = null;
-      let attachmentsJson: ResourceAttachment[] = [];
-      let sourceType: ResourceSourceType | null = null;
-      let fileSizeBytes: number | null = null;
+      const hydrateRow = (row: Resource, fallbackSourceType: ResourceSourceType | null, fallbackSizeBytes: number | null, fallbackMode: ResourceUploadMode, fallbackBundleId: string | null, fallbackCount: number): Resource => ({
+        ...row,
+        institution_tag: effectiveInstitutionTag,
+        origin_scope: row.origin_scope ?? originScope,
+        approval_status: row.approval_status ?? approvalStatus,
+        source_type: row.source_type ?? fallbackSourceType,
+        file_size_bytes: row.file_size_bytes ?? fallbackSizeBytes,
+        submitted_by_user_id: row.submitted_by_user_id ?? profile.id,
+        submitted_by_role: row.submitted_by_role ?? profile.role,
+        reward_granted: row.reward_granted ?? false,
+        upload_mode: row.upload_mode ?? fallbackMode,
+        bundle_id: row.bundle_id !== undefined ? row.bundle_id : fallbackBundleId,
+        file_count: row.file_count ?? fallbackCount,
+      });
 
-      if (hubType === 'file') {
-        const uploadedList: ResourceAttachment[] = [];
+      let createdList: Resource[] = [];
+
+      if (hubType === 'file' && isSeparateMultiFile) {
+        const items: CreateStudyResourceInput[] = [];
+        const firstFileName = selectedFiles[0]?.name ?? null;
+
         for (let i = 0; i < selectedFiles.length; i += 1) {
           const f = selectedFiles[i];
           setUploadProgress(`Uploading file ${i + 1} of ${selectedFiles.length}: ${f.name}…`);
-          const uploaded = await uploadFileToScholarFiles({
-            file: f,
-            institutionShortCode: shortCode,
-            courseCode,
-          });
-          uploadedList.push({
+          const [uploaded, perFileSha] = await Promise.all([
+            uploadFileToScholarFiles({
+              file: f,
+              institutionShortCode: shortCode,
+              courseCode,
+            }),
+            computeFileSha256Hex(f).catch(() => null),
+          ]);
+          const attachment: ResourceAttachment = {
             ...uploaded,
             is_external: false,
             institution_tag: effectiveInstitutionTag,
+          };
+          items.push({
+            title: deriveSeparateResourceTitle(title, f.name, firstFileName),
+            hubType: 'file',
+            category,
+            institutionId: effectiveInstitutionId || null,
+            programId: effectiveProgramId || null,
+            courseCode,
+            academicYear: parsedAcademicYear,
+            mediaUrl: uploaded.url,
+            videoUrl: null,
+            playlistItemsJson: [],
+            thumbnailUrl: null,
+            durationSeconds: null,
+            extractedText,
+            attachmentsJson: [attachment],
+            externalUrl: null,
+            sourceType: 'uploaded_file',
+            fileSizeBytes: uploaded.size_bytes ?? f.size,
+            isPaid: isDirectPublisher && isPaidMaterial,
+            priceZmw: isDirectPublisher && isPaidMaterial ? parsedPaidPrice : null,
+            uploadedBy: profile.id,
+            contributorId: profile.id,
+            submittedByUserId: profile.id,
+            submittedByRole: profile.role,
+            rewardGranted: false,
+            originScope,
+            approvalStatus,
+            uploadMode: 'separate',
+            bundleId: null,
+            fileCount: 1,
+            fileSha256: perFileSha,
           });
         }
 
-        const linkAttachments: ResourceAttachment[] = cleanedExternalLinks.map((rawUrl, idx) => ({
-          name: deriveLinkDisplayName(rawUrl, title, idx),
-          url: rawUrl,
-          type: guessLinkMimeType(rawUrl),
-          size_bytes: 0,
-          is_external: true,
-          institution_tag: effectiveInstitutionTag,
-        }));
-
-        attachmentsJson = [...uploadedList, ...linkAttachments];
-        mediaUrl = uploadedList[0]?.url ?? linkAttachments[0]?.url ?? '';
-        externalUrl = linkAttachments[0]?.url ?? null;
-        sourceType = uploadedList.length > 0 ? 'uploaded_file' : 'external_link';
-        fileSizeBytes =
-          uploadedList.reduce((sum, item) => sum + (item.size_bytes || 0), 0) || null;
-        resolvedThumbnailUrl = null;
-      } else {
-        sourceType = videoSourceMode;
-
-        if (videoSourceMode === 'uploaded_file') {
-          const vf = activeVideoFiles[0];
-          setUploadProgress(`Uploading video file (${formatFileSize(vf.size)}): ${vf.name}…`);
-          const uploadedVideo = await uploadVideoToSocialHubFiles({
-            file: vf,
-            institutionShortCode: shortCode,
+        cleanedExternalLinks.forEach((rawUrl, idx) => {
+          const linkAttachment: ResourceAttachment = {
+            name: deriveLinkDisplayName(rawUrl, title, idx),
+            url: rawUrl,
+            type: guessLinkMimeType(rawUrl),
+            size_bytes: 0,
+            is_external: true,
+            institution_tag: effectiveInstitutionTag,
+          };
+          items.push({
+            title: deriveSeparateResourceTitle(title, linkAttachment.name, firstFileName),
+            hubType: 'file',
+            category,
+            institutionId: effectiveInstitutionId || null,
+            programId: effectiveProgramId || null,
             courseCode,
+            academicYear: parsedAcademicYear,
+            mediaUrl: rawUrl,
+            videoUrl: null,
+            playlistItemsJson: [],
+            thumbnailUrl: null,
+            durationSeconds: null,
+            extractedText,
+            attachmentsJson: [linkAttachment],
+            externalUrl: rawUrl,
+            sourceType: 'external_link',
+            fileSizeBytes: null,
+            isPaid: isDirectPublisher && isPaidMaterial,
+            priceZmw: isDirectPublisher && isPaidMaterial ? parsedPaidPrice : null,
+            uploadedBy: profile.id,
+            contributorId: profile.id,
+            submittedByUserId: profile.id,
+            submittedByRole: profile.role,
+            rewardGranted: false,
+            originScope,
+            approvalStatus,
+            uploadMode: 'separate',
+            bundleId: null,
+            fileCount: 1,
+            fileSha256: null,
           });
-          mediaUrl = uploadedVideo.url;
-          primaryVideoUrl = uploadedVideo.url;
-          externalUrl = null;
-          fileSizeBytes = vf.size;
-          attachmentsJson = [
-            {
-              ...uploadedVideo,
+        });
+
+        setUploadProgress(
+          isStudentContributor
+            ? `Submitting ${items.length} separate contributions for review…`
+            : `Saving ${items.length} separate study resources…`
+        );
+        const batchCreated = await createStudyResourcesBatch({
+          uploadMode: 'separate',
+          bundleId: null,
+          items,
+        });
+        createdList = batchCreated.map((row, idx) =>
+          hydrateRow(
+            row,
+            items[idx]?.sourceType ?? 'uploaded_file',
+            items[idx]?.fileSizeBytes ?? null,
+            'separate',
+            null,
+            1
+          )
+        );
+      } else {
+        let mediaUrl = '';
+        let primaryVideoUrl: string | null = null;
+        let externalUrl: string | null = null;
+        let resolvedThumbnailUrl: string | null = thumbnailUrl.trim() || null;
+        let durationSeconds: number | null = null;
+        let attachmentsJson: ResourceAttachment[] = [];
+        let sourceType: ResourceSourceType | null = null;
+        let fileSizeBytes: number | null = null;
+        let storageBucket: 'scholar-files' | 'social-hub-files' | null = null;
+        let mimeType: string | null = null;
+        const bundleId = isBundledMultiFile ? generateResourceBundleId() : null;
+
+        if (hubType === 'file') {
+          const uploadedList: ResourceAttachment[] = [];
+          for (let i = 0; i < selectedFiles.length; i += 1) {
+            const f = selectedFiles[i];
+            setUploadProgress(`Uploading file ${i + 1} of ${selectedFiles.length}: ${f.name}…`);
+            const uploaded = await uploadFileToScholarFiles({
+              file: f,
+              institutionShortCode: shortCode,
+              courseCode,
+            });
+            uploadedList.push({
+              ...uploaded,
               is_external: false,
               institution_tag: effectiveInstitutionTag,
-            },
-          ];
-        } else {
-          const cleanLink = activeVideoUrls[0];
-          const parsed = parseYouTubeUrl(cleanLink);
-          const resolvedPlayUrl = parsed.isYouTube ? parsed.embedUrl : cleanLink;
-          const resolvedExternalUrl = toYouTubeWatchUrl(cleanLink) ?? cleanLink;
-          mediaUrl = resolvedPlayUrl;
-          primaryVideoUrl = resolvedExternalUrl;
-          externalUrl = resolvedExternalUrl;
-          fileSizeBytes = null;
-          if (parsed.thumbnailUrl && !resolvedThumbnailUrl) {
-            resolvedThumbnailUrl = parsed.thumbnailUrl;
+            });
           }
-          attachmentsJson = [
-            {
-              name: title.trim(),
-              url: resolvedExternalUrl,
-              type: 'video/external',
-              size_bytes: 0,
-              is_external: true,
-              institution_tag: effectiveInstitutionTag,
-            },
-          ];
+
+          const linkAttachments: ResourceAttachment[] = cleanedExternalLinks.map((rawUrl, idx) => ({
+            name: deriveLinkDisplayName(rawUrl, title, idx),
+            url: rawUrl,
+            type: guessLinkMimeType(rawUrl),
+            size_bytes: 0,
+            is_external: true,
+            institution_tag: effectiveInstitutionTag,
+          }));
+
+          attachmentsJson = [...uploadedList, ...linkAttachments];
+          mediaUrl = uploadedList[0]?.url ?? linkAttachments[0]?.url ?? '';
+          externalUrl = linkAttachments[0]?.url ?? null;
+          sourceType = uploadedList.length > 0 ? 'uploaded_file' : 'external_link';
+          fileSizeBytes =
+            uploadedList.reduce((sum, item) => sum + (item.size_bytes || 0), 0) || null;
+          storageBucket = uploadedList.length > 0 ? 'scholar-files' : null;
+          mimeType = uploadedList[0]?.type ?? linkAttachments[0]?.type ?? null;
+          resolvedThumbnailUrl = null;
+        } else {
+          sourceType = videoSourceMode;
+
+          if (videoSourceMode === 'uploaded_file') {
+            const vf = activeVideoFiles[0];
+            if (vf.size > MAX_VIDEO_FILE_SIZE_BYTES) {
+              throw new Error(
+                `"${vf.name}" (${formatFileSize(vf.size)}) exceeds the 50 MB direct upload limit. Switch to the Large-File External Link tab instead.`
+              );
+            }
+            setUploadProgress(`Uploading video file (${formatFileSize(vf.size)}): ${vf.name}…`);
+            const uploadedVideo = await uploadVideoToSocialHubFiles({
+              file: vf,
+              institutionShortCode: shortCode,
+              courseCode,
+            });
+            mediaUrl = uploadedVideo.url;
+            primaryVideoUrl = uploadedVideo.url;
+            externalUrl = null;
+            fileSizeBytes = vf.size;
+            storageBucket = 'social-hub-files';
+            mimeType = uploadedVideo.type;
+            attachmentsJson = [
+              {
+                ...uploadedVideo,
+                is_external: false,
+                institution_tag: effectiveInstitutionTag,
+              },
+            ];
+          } else {
+            const cleanLink = activeVideoUrls[0];
+            const parsed = parseYouTubeUrl(cleanLink);
+            const resolvedPlayUrl = parsed.isYouTube ? parsed.embedUrl : cleanLink;
+            const resolvedExternalUrl = toYouTubeWatchUrl(cleanLink) ?? cleanLink;
+            mediaUrl = resolvedPlayUrl;
+            primaryVideoUrl = resolvedExternalUrl;
+            externalUrl = resolvedExternalUrl;
+            fileSizeBytes = null;
+            storageBucket = null;
+            mimeType = 'video/external';
+            if (parsed.thumbnailUrl && !resolvedThumbnailUrl) {
+              resolvedThumbnailUrl = parsed.thumbnailUrl;
+            }
+            attachmentsJson = [
+              {
+                name: title.trim(),
+                url: resolvedExternalUrl,
+                type: 'video/external',
+                size_bytes: 0,
+                is_external: true,
+                institution_tag: effectiveInstitutionTag,
+              },
+            ];
+          }
+
+          if (durationMinutes.trim()) {
+            durationSeconds = Math.round(Number(durationMinutes) * 60);
+          }
         }
 
-        if (durationMinutes.trim()) {
-          durationSeconds = Math.round(Number(durationMinutes) * 60);
+        const guaranteedMediaUrl =
+          mediaUrl.trim() ||
+          primaryVideoUrl?.trim() ||
+          externalUrl?.trim() ||
+          attachmentsJson.find((item) => item.url?.trim())?.url?.trim() ||
+          'https://myscholar.app';
+
+        setUploadProgress(
+          isStudentContributor ? 'Submitting contribution for review…' : 'Saving resource metadata…'
+        );
+
+        const resolvedMode: ResourceUploadMode = isBundledMultiFile ? 'bundle' : 'separate';
+        const resolvedFileCount = isBundledMultiFile ? Math.max(selectedFiles.length, attachmentsJson.length) : 1;
+
+        const singleInput: CreateStudyResourceInput = {
+          title,
+          hubType,
+          category,
+          institutionId: effectiveInstitutionId || null,
+          programId: effectiveProgramId || null,
+          courseCode,
+          academicYear: parsedAcademicYear,
+          mediaUrl: guaranteedMediaUrl,
+          videoUrl: primaryVideoUrl,
+          playlistItemsJson: [],
+          thumbnailUrl: resolvedThumbnailUrl,
+          durationSeconds,
+          extractedText,
+          attachmentsJson,
+          externalUrl,
+          sourceType,
+          fileSizeBytes,
+          storageBucket,
+          mimeType,
+          isPaid: isDirectPublisher && isPaidMaterial,
+          priceZmw: isDirectPublisher && isPaidMaterial ? parsedPaidPrice : null,
+          uploadedBy: profile.id,
+          contributorId: profile.id,
+          submittedByUserId: profile.id,
+          submittedByRole: profile.role,
+          rewardGranted: false,
+          originScope,
+          approvalStatus,
+          uploadMode: resolvedMode,
+          bundleId,
+          fileCount: resolvedFileCount,
+          fileSha256,
+        };
+
+        if (isBundledMultiFile) {
+          const batchCreated = await createStudyResourcesBatch({
+            uploadMode: 'bundle',
+            bundleId,
+            items: [singleInput],
+          });
+          createdList = batchCreated.map((row) =>
+            hydrateRow(row, sourceType, fileSizeBytes, 'bundle', bundleId, resolvedFileCount)
+          );
+        } else {
+          const created = await createStudyResource(singleInput);
+          createdList = [hydrateRow(created, sourceType, fileSizeBytes, 'separate', null, 1)];
         }
       }
 
-      const guaranteedMediaUrl =
-        mediaUrl.trim() ||
-        primaryVideoUrl?.trim() ||
-        externalUrl?.trim() ||
-        attachmentsJson.find((item) => item.url?.trim())?.url?.trim() ||
-        'https://myscholar.app';
-
-      setUploadProgress(
-        isStudentContributor ? 'Submitting contribution for review…' : 'Saving resource metadata…'
-      );
-      const created = await createStudyResource({
-        title,
-        hubType,
-        category,
-        institutionId: effectiveInstitutionId || null,
-        programId: effectiveProgramId || null,
-        courseCode,
-        academicYear: parsedAcademicYear,
-        mediaUrl: guaranteedMediaUrl,
-        videoUrl: primaryVideoUrl,
-        playlistItemsJson: [],
-        thumbnailUrl: resolvedThumbnailUrl,
-        durationSeconds,
-        extractedText,
-        attachmentsJson,
-        externalUrl,
-        sourceType,
-        fileSizeBytes,
-        isPaid: isDirectPublisher && isPaidMaterial,
-        priceZmw: isDirectPublisher && isPaidMaterial ? parsedPaidPrice : null,
-        uploadedBy: profile.id,
-        contributorId: profile.id,
-        submittedByUserId: profile.id,
-        submittedByRole: profile.role,
-        rewardGranted: false,
-        originScope,
-        approvalStatus,
-        fileSha256,
-      });
-
-      const createdWithMeta: Resource = {
-        ...created,
-        institution_tag: effectiveInstitutionTag,
-        origin_scope: created.origin_scope ?? originScope,
-        approval_status: created.approval_status ?? approvalStatus,
-        source_type: created.source_type ?? sourceType,
-        file_size_bytes: created.file_size_bytes ?? fileSizeBytes,
-        submitted_by_user_id: created.submitted_by_user_id ?? profile.id,
-        submitted_by_role: created.submitted_by_role ?? profile.role,
-        reward_granted: created.reward_granted ?? false,
-      };
-
+      const primaryCreated = createdList[0];
+      const potentialDays = isSeparateMultiFile ? createdList.length * 2 : 2;
       setSuccessMessage(
         isStudentContributor
-          ? `"${created.title}" has been submitted for Admin review! Once approved, +2 free days will be added to your account.`
-          : `"${created.title}" has been published to the ${hubType === 'file' ? 'File Hub' : 'Video Hub'}.`
+          ? isSeparateMultiFile
+            ? `Submitted ${createdList.length} separate files for Admin review! Once approved, up to +${potentialDays} free days (+2 per approved file) will be added to your account.`
+            : isBundledMultiFile
+              ? `"${primaryCreated.title}" bundle (${primaryCreated.file_count ?? selectedFiles.length} files) has been submitted for Admin review! Once approved, +2 free days will be added to your account.`
+              : `"${primaryCreated.title}" has been submitted for Admin review! Once approved, +2 free days will be added to your account.`
+          : isSeparateMultiFile
+            ? `Published ${createdList.length} separate study materials to the File Hub.`
+            : isBundledMultiFile
+              ? `"${primaryCreated.title}" bundle (${primaryCreated.file_count ?? selectedFiles.length} files) has been published to the File Hub.`
+              : `"${primaryCreated.title}" has been published to the ${hubType === 'file' ? 'File Hub' : 'Video Hub'}.`
       );
       setTitle('');
       setCourseCode('');
       setSelectedFiles([]);
+      setUploadMode('separate');
       setExternalFileLinks(['']);
       setVideoUrl('');
       setSelectedVideoFiles([]);
@@ -571,7 +772,10 @@ export function ResourceUploadForm({
       setIsPaidMaterial(false);
       setPriceZmwInput('');
       setConfirmedRights(false);
-      onSuccess(createdWithMeta);
+      if (onSuccessBatch) {
+        onSuccessBatch(createdList);
+      }
+      onSuccess(primaryCreated);
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to upload study material.'
@@ -1161,6 +1365,78 @@ export function ResourceUploadForm({
                 </ul>
               )}
 
+              {selectedFiles.length > 1 && (
+                <fieldset className="mt-3 rounded-xl border border-[#1E3A5F]/20 bg-[#1E3A5F]/[0.03] p-3.5 space-y-2.5">
+                  <legend className="text-xs font-semibold text-slate-900 px-1">
+                    Upload Mode ({selectedFiles.length} files selected)
+                  </legend>
+                  <div className="grid grid-cols-1 gap-2">
+                    <label
+                      className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 cursor-pointer transition-colors ${
+                        uploadMode === 'separate'
+                          ? 'border-[#1E3A5F] bg-white text-slate-900'
+                          : 'border-slate-200 bg-white/70 text-slate-700 hover:border-slate-300'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="multi-file-upload-mode"
+                        value="separate"
+                        checked={uploadMode === 'separate'}
+                        onChange={() => setUploadMode('separate')}
+                        className="mt-0.5 h-4 w-4 text-[#1E3A5F] focus:ring-[#1E3A5F] shrink-0"
+                      />
+                      <span className="text-xs leading-relaxed">
+                        <strong className="block text-slate-900">
+                          {isStudentContributor
+                            ? 'Separate files (+2 days per approved file)'
+                            : 'Separate files (1 entry per file)'}
+                        </strong>
+                        <span className="text-slate-600">
+                          Creates {selectedFiles.length} individual entries, each with its own file link.
+                        </span>
+                      </span>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 cursor-pointer transition-colors ${
+                        uploadMode === 'bundle'
+                          ? 'border-[#1E3A5F] bg-white text-slate-900'
+                          : 'border-slate-200 bg-white/70 text-slate-700 hover:border-slate-300'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="multi-file-upload-mode"
+                        value="bundle"
+                        checked={uploadMode === 'bundle'}
+                        onChange={() => setUploadMode('bundle')}
+                        className="mt-0.5 h-4 w-4 text-[#1E3A5F] focus:ring-[#1E3A5F] shrink-0"
+                      />
+                      <span className="text-xs leading-relaxed">
+                        <strong className="block text-slate-900">
+                          One topic / bundle (group all files into 1 entry)
+                        </strong>
+                        <span className="text-slate-600">
+                          {isStudentContributor
+                            ? `Groups all ${selectedFiles.length} files under one bundle ID (+2 free days once for the bundle).`
+                            : `Groups all ${selectedFiles.length} files into a single bundled entry.`}
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+
+                  {isStudentContributor && (
+                    <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+                      <Award className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                      <span>
+                        <strong>Reward preview:</strong> {rewardPreview.summary}.
+                      </span>
+                    </div>
+                  )}
+                </fieldset>
+              )}
+
               {extractingText && extractionProgress && (
                 <p className="mt-2 inline-flex items-center gap-2 text-xs text-[#1E3A5F]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -1337,10 +1613,14 @@ export function ResourceUploadForm({
               <Upload className="h-4 w-4" aria-hidden="true" />
               <span>
                 {isStudentContributor
-                  ? 'Submit Contribution (+2 Days Reward)'
+                  ? `Submit Contribution (+${effectivePreviewRewardDays} Days Reward)`
                   : hubType === 'video'
                     ? 'Add Video Lesson'
-                    : 'Publish Study Material'}
+                    : isMultiFileUpload && uploadMode === 'separate'
+                      ? `Publish ${selectedFiles.length} Separate Files`
+                      : isMultiFileUpload && uploadMode === 'bundle'
+                        ? `Publish Bundle (${selectedFiles.length} Files)`
+                        : 'Publish Study Material'}
               </span>
             </>
           )}

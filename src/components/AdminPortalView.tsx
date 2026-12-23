@@ -31,6 +31,7 @@ import {
   clearFlaggedSocialPost,
   clearFlaggedVideoReport,
   decidePaymentByAdmin,
+  decideResourceBundleContribution,
   decideResourceContribution,
   deleteResourceByAdmin,
   deleteShortCourseByAdmin,
@@ -61,6 +62,7 @@ import {
   VIDEO_HUB_CATEGORIES,
   formatCategoryLabel,
   getContributionStatusBadge,
+  groupResourcesByBundle,
   normalizeResourceAttachments,
   normalizeResourceVideos,
   type ApprovalStatus,
@@ -267,6 +269,11 @@ export function AdminPortalView({
     [allResources]
   );
 
+  const pendingContributionGroups = useMemo(
+    () => groupResourcesByBundle(pendingContributions),
+    [pendingContributions]
+  );
+
   const duplicateSha256Set = useMemo(() => {
     const counts = new Map<string, number>();
     for (const r of allResources) {
@@ -309,6 +316,8 @@ export function AdminPortalView({
         r.category ?? '',
         r.institution_tag ?? '',
         r.origin_scope ?? '',
+        r.bundle_id ?? '',
+        r.upload_mode ?? '',
         r.file_sha256 ?? '',
         r.contributor?.username ?? '',
         r.contributor?.full_name ?? '',
@@ -319,6 +328,11 @@ export function AdminPortalView({
         .includes(q);
     });
   }, [allResources, contentFilter, contentStatusFilter, onlyLecturerResources, contentSearch]);
+
+  const filteredResourceGroups = useMemo(
+    () => groupResourcesByBundle(filteredResources),
+    [filteredResources]
+  );
 
   const filteredShortCourses = useMemo(() => {
     if (contentFilter === 'files' || contentFilter === 'videos' || contentFilter === 'social') {
@@ -467,7 +481,9 @@ export function AdminPortalView({
         setNoticeMessage(
           result.daysAwarded > 0
             ? `Approved "${resource.title}" — +${result.daysAwarded} days rewarded to ${contributorHandle}.`
-            : `Approved "${resource.title}" and published it to the hub.`
+            : result.bundleAlreadyRewarded
+              ? `Approved "${resource.title}" (bundle reward already granted once).`
+              : `Approved "${resource.title}" and published it to the hub.`
         );
       } else {
         setNoticeMessage(`Rejected contribution "${resource.title}".`);
@@ -475,6 +491,43 @@ export function AdminPortalView({
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to process contribution decision.'
+      );
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  const handleBundleDecision = async (
+    bundleId: string,
+    items: AdminResourceRow[],
+    decision: 'approve' | 'reject'
+  ) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(`bundle:${bundleId}`);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const result = await decideResourceBundleContribution(tok, bundleId, decision);
+      if (result.rewardedProfile) {
+        onProfileMutated?.(result.rewardedProfile);
+      }
+      await loadOverview();
+      const contributorHandle = items[0]?.contributor?.username
+        ? `@${items[0].contributor.username}`
+        : 'contributor';
+      if (decision === 'approve') {
+        setNoticeMessage(
+          result.daysAwarded > 0
+            ? `Approved all ${items.length} entries in bundle (${bundleId.slice(0, 14)}) — +${result.daysAwarded} days rewarded once to ${contributorHandle}.`
+            : `Approved all ${items.length} entries in bundle (${bundleId.slice(0, 14)}).`
+        );
+      } else {
+        setNoticeMessage(`Rejected bundle (${bundleId.slice(0, 14)}).`);
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to process bundle decision.'
       );
     } finally {
       setActingId(null);
@@ -610,7 +663,7 @@ export function AdminPortalView({
     async (
       rawUrlOrPath: string,
       title: string,
-      preferredBucket: 'scholar-files' | 'lecturer-credentials' = 'scholar-files',
+      preferredBucket: 'scholar-files' | 'social-hub-files' | 'lecturer-credentials' = 'scholar-files',
       docKey?: string
     ) => {
       const cleaned = rawUrlOrPath.trim();
@@ -1473,150 +1526,242 @@ export function AdminPortalView({
                         </p>
                       ) : (
                         <div className="space-y-3">
-                          {pendingContributions.map((item) => {
-                            const busy = actingId === item.id;
-                            const isInternational = item.origin_scope === 'international';
-                            const previewItems =
-                              item.hub_type === 'video'
-                                ? normalizeResourceVideos(item).map((v) => ({
-                                    label: v.label,
-                                    href: v.externalUrl || v.playUrl,
-                                  }))
-                                : normalizeResourceAttachments(item).map((a) => ({
-                                    label: a.name,
-                                    href: a.url,
-                                  }));
-                            const safePreviewItems = previewItems.filter((p) =>
-                              isSafeProofUrl(p.href)
-                            );
-                            const contributorDisplay = item.contributor
-                              ? `${item.contributor.full_name || item.contributor.username} (@${item.contributor.username})`
-                              : item.submitted_by_role === 'lecturer'
-                                ? 'Lecturer contributor'
-                                : 'Student contributor';
+                          {pendingContributionGroups.map((group) => {
+                            const bundleBusy =
+                              group.bundleId !== null && actingId === `bundle:${group.bundleId}`;
+                            const isMultiRowBundle = Boolean(group.bundleId && group.items.length > 1);
 
-                            return (
-                              <article
-                                key={`pending-${item.id}`}
-                                className="rounded-xl border border-amber-200 bg-amber-50/40 p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4"
-                              >
-                                <div className="min-w-0 space-y-1.5">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <span className="inline-flex items-center gap-1 rounded-md bg-white border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-800">
-                                      {item.hub_type === 'video' ? (
-                                        <Film className="h-3 w-3 text-[#1E3A5F]" aria-hidden="true" />
-                                      ) : (
-                                        <FileText className="h-3 w-3 text-[#1E3A5F]" aria-hidden="true" />
-                                      )}
-                                      <span>{item.hub_type === 'video' ? 'Video Hub' : 'File Hub'}</span>
-                                    </span>
+                            const renderPendingCard = (item: AdminResourceRow, insideGroup = false) => {
+                              const busy = actingId === item.id || bundleBusy;
+                              const isInternational = item.origin_scope === 'international';
+                              const isBundleRow =
+                                item.upload_mode === 'bundle' || Boolean(item.bundle_id);
+                              const attachedCount = Math.max(
+                                item.file_count ?? 1,
+                                normalizeResourceAttachments(item).length || 1
+                              );
+                              const previewItems =
+                                item.hub_type === 'video'
+                                  ? normalizeResourceVideos(item).map((v) => ({
+                                      label: v.label,
+                                      href: v.externalUrl || v.playUrl,
+                                    }))
+                                  : normalizeResourceAttachments(item).map((a) => ({
+                                      label: a.name,
+                                      href: a.url,
+                                    }));
+                              const safePreviewItems = previewItems.filter((p) =>
+                                isSafeProofUrl(p.href)
+                              );
+                              const contributorDisplay = item.contributor
+                                ? `${item.contributor.full_name || item.contributor.username} (@${item.contributor.username})`
+                                : item.submitted_by_role === 'lecturer'
+                                  ? 'Lecturer contributor'
+                                  : 'Student contributor';
 
-                                    <span
-                                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                                        isInternational
-                                          ? 'bg-sky-50 border border-sky-200 text-sky-900'
-                                          : 'bg-emerald-50 border border-emerald-200 text-emerald-900'
-                                      }`}
-                                    >
-                                      {isInternational ? (
-                                        <Globe className="h-3 w-3" aria-hidden="true" />
-                                      ) : (
-                                        <MapPin className="h-3 w-3" aria-hidden="true" />
-                                      )}
-                                      <span>{isInternational ? 'International' : 'Local (Zambian)'}</span>
-                                    </span>
-
-                                    <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 border border-amber-300 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
-                                      <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                      <span>Pending Admin Approval — +2 Days Reward on Approval</span>
-                                    </span>
-
-                                    {item.course_code && (
-                                      <span className="font-mono text-xs font-semibold text-[#1E3A5F]">
-                                        {item.course_code}
+                              return (
+                                <article
+                                  key={`pending-${item.id}`}
+                                  className={`rounded-xl border p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 ${
+                                    insideGroup
+                                      ? 'border-slate-200 bg-white'
+                                      : 'border-amber-200 bg-amber-50/40'
+                                  }`}
+                                >
+                                  <div className="min-w-0 space-y-1.5">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-white border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-800">
+                                        {item.hub_type === 'video' ? (
+                                          <Film className="h-3 w-3 text-[#1E3A5F]" aria-hidden="true" />
+                                        ) : (
+                                          <FileText className="h-3 w-3 text-[#1E3A5F]" aria-hidden="true" />
+                                        )}
+                                        <span>{item.hub_type === 'video' ? 'Video Hub' : 'File Hub'}</span>
                                       </span>
-                                    )}
-                                  </div>
 
-                                  <h3 className="font-medium text-sm text-slate-900">
-                                    {item.title}
-                                  </h3>
+                                      {isBundleRow ? (
+                                        <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-semibold text-indigo-900">
+                                          <span>Bundle ({attachedCount} file{attachedCount === 1 ? '' : 's'})</span>
+                                          {item.bundle_id && (
+                                            <span className="font-mono text-[10px] text-indigo-700">
+                                              {item.bundle_id.slice(0, 14)}
+                                            </span>
+                                          )}
+                                        </span>
+                                      ) : (
+                                        <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                                          Separate file
+                                        </span>
+                                      )}
 
-                                  <p className="text-xs text-slate-600">
-                                    Submitted by <span className="font-medium text-slate-800">{contributorDisplay}</span>
-                                    {' · '}
-                                    {formatCategoryLabel(item.category)}
-                                    {item.academic_year ? ` · ${item.academic_year}` : ''}
-                                    {item.institution_tag ? ` · ${item.institution_tag}` : ''}
-                                  </p>
-
-                                  {item.file_sha256 && (
-                                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                                      <span className="inline-flex items-center rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-600">
-                                        SHA-256: {item.file_sha256.slice(0, 12)}
+                                      <span
+                                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                          isInternational
+                                            ? 'bg-sky-50 border border-sky-200 text-sky-900'
+                                            : 'bg-emerald-50 border border-emerald-200 text-emerald-900'
+                                        }`}
+                                      >
+                                        {isInternational ? (
+                                          <Globe className="h-3 w-3" aria-hidden="true" />
+                                        ) : (
+                                          <MapPin className="h-3 w-3" aria-hidden="true" />
+                                        )}
+                                        <span>{isInternational ? 'International' : 'Local (Zambian)'}</span>
                                       </span>
-                                      {duplicateSha256Set.has(item.file_sha256.trim().toLowerCase()) && (
-                                        <span className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700">
-                                          <AlertCircle className="h-3 w-3" aria-hidden="true" />
-                                          <span>Duplicate Hash</span>
+
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 border border-amber-300 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                                        <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                        <span>
+                                          {isBundleRow
+                                            ? 'Pending — +2 Days Total for Bundle'
+                                            : 'Pending Admin Approval — +2 Days Reward on Approval'}
+                                        </span>
+                                      </span>
+
+                                      {item.course_code && (
+                                        <span className="font-mono text-xs font-semibold text-[#1E3A5F]">
+                                          {item.course_code}
                                         </span>
                                       )}
                                     </div>
-                                  )}
 
-                                  {safePreviewItems.length > 0 && (
-                                    <div className="flex flex-wrap gap-2 pt-1">
-                                      {safePreviewItems.map((link, idx) => {
-                                        const docKey = `pending-${item.id}-${idx}`;
-                                        return (
-                                          <button
-                                            key={docKey}
-                                            type="button"
-                                            disabled={openingDocKey === docKey}
-                                            onClick={() =>
-                                              void openAdminDocument(
-                                                link.href,
-                                                `${item.title} — ${link.label}`,
-                                                'scholar-files',
-                                                docKey
-                                              )
-                                            }
-                                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50 disabled:opacity-60"
-                                          >
-                                            <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                            <span className="max-w-[200px] truncate">{link.label}</span>
-                                            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-                                </div>
+                                    <h3 className="font-medium text-sm text-slate-900">
+                                      {item.title}
+                                    </h3>
 
-                                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() => handleContributionDecision(item, 'reject')}
-                                    className="rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
-                                  >
-                                    Reject
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() => handleContributionDecision(item, 'approve')}
-                                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
-                                  >
-                                    {busy ? (
-                                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                                    ) : (
-                                      <Award className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <p className="text-xs text-slate-600">
+                                      Submitted by <span className="font-medium text-slate-800">{contributorDisplay}</span>
+                                      {' · '}
+                                      {formatCategoryLabel(item.category)}
+                                      {item.academic_year ? ` · ${item.academic_year}` : ''}
+                                      {item.institution_tag ? ` · ${item.institution_tag}` : ''}
+                                    </p>
+
+                                    {item.file_sha256 && (
+                                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                        <span className="inline-flex items-center rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-600">
+                                          SHA-256: {item.file_sha256.slice(0, 12)}
+                                        </span>
+                                        {duplicateSha256Set.has(item.file_sha256.trim().toLowerCase()) && (
+                                          <span className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700">
+                                            <AlertCircle className="h-3 w-3" aria-hidden="true" />
+                                            <span>Duplicate Hash</span>
+                                          </span>
+                                        )}
+                                      </div>
                                     )}
-                                    <span>Approve (+2 Days Reward)</span>
-                                  </button>
+
+                                    {safePreviewItems.length > 0 && (
+                                      <div className="flex flex-wrap gap-2 pt-1">
+                                        {safePreviewItems.map((link, idx) => {
+                                          const docKey = `pending-${item.id}-${idx}`;
+                                          return (
+                                            <button
+                                              key={docKey}
+                                              type="button"
+                                              disabled={openingDocKey === docKey}
+                                              onClick={() =>
+                                                void openAdminDocument(
+                                                  link.href,
+                                                  `${item.title} — ${link.label}`,
+                                                  item.hub_type === 'video' ? 'social-hub-files' : 'scholar-files',
+                                                  docKey
+                                                )
+                                              }
+                                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50 disabled:opacity-60"
+                                            >
+                                              <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                              <span className="max-w-[200px] truncate">{link.label}</span>
+                                              <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => handleContributionDecision(item, 'reject')}
+                                      className="rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                                    >
+                                      Reject
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => handleContributionDecision(item, 'approve')}
+                                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
+                                    >
+                                      {busy ? (
+                                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                      ) : (
+                                        <Award className="h-3.5 w-3.5" aria-hidden="true" />
+                                      )}
+                                      <span>
+                                        {insideGroup ? 'Approve File' : 'Approve (+2 Days Reward)'}
+                                      </span>
+                                    </button>
+                                  </div>
+                                </article>
+                              );
+                            };
+
+                            if (!isMultiRowBundle || !group.bundleId) {
+                              return renderPendingCard(group.items[0], false);
+                            }
+
+                            return (
+                              <div
+                                key={group.key}
+                                className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3.5 space-y-2.5"
+                              >
+                                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 px-1">
+                                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                                    <span className="inline-flex items-center rounded-md bg-indigo-700 px-2 py-0.5 font-semibold text-white">
+                                      Bundle · {group.items.length} entries
+                                    </span>
+                                    <span className="font-mono text-[11px] text-indigo-900">
+                                      {group.bundleId}
+                                    </span>
+                                    <span className="text-indigo-800">
+                                      Single +2 day reward for this bundle
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                    <button
+                                      type="button"
+                                      disabled={bundleBusy}
+                                      onClick={() =>
+                                        handleBundleDecision(group.bundleId!, group.items, 'reject')
+                                      }
+                                      className="rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                                    >
+                                      Reject Bundle
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={bundleBusy}
+                                      onClick={() =>
+                                        handleBundleDecision(group.bundleId!, group.items, 'approve')
+                                      }
+                                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-800 disabled:opacity-60 whitespace-nowrap"
+                                    >
+                                      {bundleBusy ? (
+                                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                      ) : (
+                                        <Award className="h-3.5 w-3.5" aria-hidden="true" />
+                                      )}
+                                      <span>Approve All in Bundle (+2 Days)</span>
+                                    </button>
+                                  </div>
                                 </div>
-                              </article>
+                                <div className="space-y-2">
+                                  {group.items.map((item) => renderPendingCard(item, true))}
+                                </div>
+                              </div>
                             );
                           })}
                         </div>
@@ -1671,206 +1816,270 @@ export function AdminPortalView({
                       </div>
 
                       <div className="divide-y divide-slate-100">
-                        {filteredResources.length === 0 ? (
+                        {filteredResourceGroups.length === 0 ? (
                           <p className="px-5 py-8 text-center text-sm text-slate-500">
                             No study materials or video lessons match your filter.
                           </p>
                         ) : (
-                          filteredResources.map((res) => {
-                            const isFeatured = featuredIds.includes(res.id);
-                            const busy = actingId === res.id;
-                            const isConfirming = confirmDeleteContentId === res.id;
-                            const isInternational = res.origin_scope === 'international';
-                            const status = res.approval_status ?? 'approved';
-                            const isLecturerUpload =
-                              res.submitted_by_role === 'lecturer' ||
-                              res.contributor?.role === 'lecturer';
-                            const cleanHash = (res.file_sha256 ?? '').trim().toLowerCase();
-                            const isDuplicateHash =
-                              /^[a-f0-9]{64}$/.test(cleanHash) && duplicateSha256Set.has(cleanHash);
-                            const docLinks =
-                              res.hub_type === 'video'
-                                ? normalizeResourceVideos(res)
-                                    .map((v) => ({
-                                      label: v.label || 'Open Video',
-                                      href: v.externalUrl || v.playUrl,
-                                    }))
-                                    .filter((d) => isSafeProofUrl(d.href))
-                                : normalizeResourceAttachments(res)
-                                    .map((a) => ({
-                                      label: a.name || 'Open Document',
-                                      href: a.url,
-                                    }))
-                                    .filter((d) => isSafeProofUrl(d.href));
-                            return (
-                              <div
-                                key={res.id}
-                                className="px-5 py-3.5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 hover:bg-slate-50/70"
-                              >
-                                <div className="min-w-0 space-y-1.5">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    {res.hub_type === 'video' ? (
-                                      <Film className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />
-                                    ) : (
-                                      <FileText className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />
-                                    )}
-                                    <span className="font-medium text-sm text-slate-900 truncate">
-                                      {res.title}
-                                    </span>
-                                    {isLecturerUpload && (
-                                      <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-medium text-indigo-800">
-                                        <GraduationCap className="h-3 w-3" aria-hidden="true" />
-                                        <span>Lecturer Post</span>
+                          filteredResourceGroups.map((group) => {
+                            const isMultiRowBundle = Boolean(group.bundleId && group.items.length > 1);
+                            const hasPendingInBundle = group.items.some(
+                              (r) => (r.approval_status ?? 'approved') === 'pending'
+                            );
+                            const bundleBusy =
+                              group.bundleId !== null && actingId === `bundle:${group.bundleId}`;
+
+                            const renderResourceRow = (res: AdminResourceRow) => {
+                              const isFeatured = featuredIds.includes(res.id);
+                              const busy = actingId === res.id || bundleBusy;
+                              const isConfirming = confirmDeleteContentId === res.id;
+                              const isInternational = res.origin_scope === 'international';
+                              const status = res.approval_status ?? 'approved';
+                              const isBundleRow =
+                                res.upload_mode === 'bundle' || Boolean(res.bundle_id);
+                              const attachedCount = Math.max(
+                                res.file_count ?? 1,
+                                normalizeResourceAttachments(res).length || 1
+                              );
+                              const isLecturerUpload =
+                                res.submitted_by_role === 'lecturer' ||
+                                res.contributor?.role === 'lecturer';
+                              const cleanHash = (res.file_sha256 ?? '').trim().toLowerCase();
+                              const isDuplicateHash =
+                                /^[a-f0-9]{64}$/.test(cleanHash) && duplicateSha256Set.has(cleanHash);
+                              const docLinks =
+                                res.hub_type === 'video'
+                                  ? normalizeResourceVideos(res)
+                                      .map((v) => ({
+                                        label: v.label || 'Open Video',
+                                        href: v.externalUrl || v.playUrl,
+                                      }))
+                                      .filter((d) => isSafeProofUrl(d.href))
+                                  : normalizeResourceAttachments(res)
+                                      .map((a) => ({
+                                        label: a.name || 'Open Document',
+                                        href: a.url,
+                                      }))
+                                      .filter((d) => isSafeProofUrl(d.href));
+                              return (
+                                <div
+                                  key={res.id}
+                                  className="px-5 py-3.5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 hover:bg-slate-50/70"
+                                >
+                                  <div className="min-w-0 space-y-1.5">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      {res.hub_type === 'video' ? (
+                                        <Film className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />
+                                      ) : (
+                                        <FileText className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />
+                                      )}
+                                      <span className="font-medium text-sm text-slate-900 truncate">
+                                        {res.title}
                                       </span>
-                                    )}
-                                    <span
-                                      className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                                        isInternational
-                                          ? 'bg-sky-50 border border-sky-200 text-sky-900'
-                                          : 'bg-slate-100 text-slate-700'
-                                      }`}
-                                    >
-                                      {isInternational ? 'International' : 'Local'}
-                                    </span>
-                                    {(status !== 'approved' ||
-                                      res.reward_granted === true ||
-                                      res.submitted_by_role === 'student') && (
+                                      {isBundleRow && (
+                                        <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-medium text-indigo-900">
+                                          <span>Bundle ({attachedCount} file{attachedCount === 1 ? '' : 's'})</span>
+                                          {res.bundle_id && (
+                                            <span className="font-mono text-[10px] text-indigo-700">
+                                              {res.bundle_id.slice(0, 12)}
+                                            </span>
+                                          )}
+                                        </span>
+                                      )}
+                                      {isLecturerUpload && (
+                                        <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-medium text-indigo-800">
+                                          <GraduationCap className="h-3 w-3" aria-hidden="true" />
+                                          <span>Lecturer Post</span>
+                                        </span>
+                                      )}
                                       <span
-                                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                                          status === 'pending'
-                                            ? 'bg-amber-50 border border-amber-200 text-amber-800'
-                                            : status === 'rejected'
-                                              ? 'bg-red-50 border border-red-200 text-red-700'
-                                              : 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                          isInternational
+                                            ? 'bg-sky-50 border border-sky-200 text-sky-900'
+                                            : 'bg-slate-100 text-slate-700'
                                         }`}
                                       >
-                                        {status === 'pending' ? (
-                                          <Clock className="h-3 w-3" aria-hidden="true" />
-                                        ) : status === 'approved' ? (
-                                          <Award className="h-3 w-3" aria-hidden="true" />
-                                        ) : null}
-                                        <span>{getContributionStatusBadge(res).label}</span>
+                                        {isInternational ? 'International' : 'Local'}
                                       </span>
-                                    )}
-                                    {cleanHash && (
-                                      <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">
-                                        SHA-256: {cleanHash.slice(0, 8)}
+                                      {(status !== 'approved' ||
+                                        res.reward_granted === true ||
+                                        res.submitted_by_role === 'student') && (
+                                        <span
+                                          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                            status === 'pending'
+                                              ? 'bg-amber-50 border border-amber-200 text-amber-800'
+                                              : status === 'rejected'
+                                                ? 'bg-red-50 border border-red-200 text-red-700'
+                                                : 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                                          }`}
+                                        >
+                                          {status === 'pending' ? (
+                                            <Clock className="h-3 w-3" aria-hidden="true" />
+                                          ) : status === 'approved' ? (
+                                            <Award className="h-3 w-3" aria-hidden="true" />
+                                          ) : null}
+                                          <span>{getContributionStatusBadge(res).label}</span>
+                                        </span>
+                                      )}
+                                      {cleanHash && (
+                                        <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">
+                                          SHA-256: {cleanHash.slice(0, 8)}
+                                        </span>
+                                      )}
+                                      {isDuplicateHash && (
+                                        <span className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[11px] font-semibold text-red-700">
+                                          <AlertCircle className="h-3 w-3" aria-hidden="true" />
+                                          <span>Duplicate Hash</span>
+                                        </span>
+                                      )}
+                                      {isFeatured && (
+                                        <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                                          <Star className="h-3 w-3 fill-amber-500 text-amber-500" aria-hidden="true" />
+                                          <span>Featured</span>
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="text-xs text-slate-600">
+                                      <span className="font-mono font-medium text-slate-800">
+                                        {res.course_code || 'NO CODE'}
                                       </span>
-                                    )}
-                                    {isDuplicateHash && (
-                                      <span className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[11px] font-semibold text-red-700">
-                                        <AlertCircle className="h-3 w-3" aria-hidden="true" />
-                                        <span>Duplicate Hash</span>
-                                      </span>
-                                    )}
-                                    {isFeatured && (
-                                      <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-medium text-amber-800">
-                                        <Star className="h-3 w-3 fill-amber-500 text-amber-500" aria-hidden="true" />
-                                        <span>Featured</span>
-                                      </span>
+                                      {' · '}
+                                      {res.hub_type === 'video' ? 'Video Hub' : 'File Hub'}
+                                      {' · '}
+                                      {formatCategoryLabel(res.category)}
+                                      {res.academic_year ? ` · ${res.academic_year}` : ''}
+                                      {res.institution_tag ? ` · ${res.institution_tag}` : ''}
+                                      {res.contributor
+                                        ? ` · ${res.contributor.full_name || `@${res.contributor.username}`}`
+                                        : ''}
+                                    </p>
+                                    {docLinks.length > 0 && (
+                                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                        {docLinks.map((doc, idx) => {
+                                          const docKey = `res-${res.id}-doc-${idx}`;
+                                          const isBusyDoc = openingDocKey === docKey;
+                                          return (
+                                            <button
+                                              key={docKey}
+                                              type="button"
+                                              disabled={isBusyDoc}
+                                              onClick={() =>
+                                                void openAdminDocument(
+                                                  doc.href,
+                                                  `${res.title} — ${doc.label}`,
+                                                  res.hub_type === 'video' ? 'social-hub-files' : 'scholar-files',
+                                                  docKey
+                                                )
+                                              }
+                                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50 disabled:opacity-60"
+                                            >
+                                              {isBusyDoc ? (
+                                                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                                              ) : (
+                                                <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                              )}
+                                              <span className="max-w-[210px] truncate">{doc.label}</span>
+                                              <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
                                     )}
                                   </div>
-                                  <p className="text-xs text-slate-600">
-                                    <span className="font-mono font-medium text-slate-800">
-                                      {res.course_code || 'NO CODE'}
-                                    </span>
-                                    {' · '}
-                                    {res.hub_type === 'video' ? 'Video Hub' : 'File Hub'}
-                                    {' · '}
-                                    {formatCategoryLabel(res.category)}
-                                    {res.academic_year ? ` · ${res.academic_year}` : ''}
-                                    {res.institution_tag ? ` · ${res.institution_tag}` : ''}
-                                    {res.contributor
-                                      ? ` · ${res.contributor.full_name || `@${res.contributor.username}`}`
-                                      : ''}
-                                  </p>
-                                  {docLinks.length > 0 && (
-                                    <div className="flex flex-wrap gap-1.5 pt-0.5">
-                                      {docLinks.map((doc, idx) => {
-                                        const docKey = `res-${res.id}-doc-${idx}`;
-                                        const isBusyDoc = openingDocKey === docKey;
-                                        return (
-                                          <button
-                                            key={docKey}
-                                            type="button"
-                                            disabled={isBusyDoc}
-                                            onClick={() =>
-                                              void openAdminDocument(
-                                                doc.href,
-                                                `${res.title} — ${doc.label}`,
-                                                'scholar-files',
-                                                docKey
-                                              )
-                                            }
-                                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-slate-50 disabled:opacity-60"
-                                          >
-                                            {isBusyDoc ? (
-                                              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                                            ) : (
-                                              <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                            )}
-                                            <span className="max-w-[210px] truncate">{doc.label}</span>
-                                            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-                                </div>
 
-                                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleToggleFeatured(res.id, res.title)}
-                                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${
-                                      isFeatured
-                                        ? 'border-amber-300 bg-amber-50 text-amber-900'
-                                        : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                                    }`}
-                                  >
-                                    <Star className="h-3.5 w-3.5" aria-hidden="true" />
-                                    <span>{isFeatured ? 'Featured' : 'Feature'}</span>
-                                  </button>
+                                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleToggleFeatured(res.id, res.title)}
+                                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+                                        isFeatured
+                                          ? 'border-amber-300 bg-amber-50 text-amber-900'
+                                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                                      }`}
+                                    >
+                                      <Star className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>{isFeatured ? 'Featured' : 'Feature'}</span>
+                                    </button>
 
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() => openEditResource(res)}
-                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                                  >
-                                    <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
-                                    <span>Edit</span>
-                                  </button>
-
-                                  {isConfirming ? (
-                                    <div className="inline-flex items-center gap-1">
-                                      <button
-                                        type="button"
-                                        disabled={busy}
-                                        onClick={() => handleDeleteResource(res)}
-                                        className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700"
-                                      >
-                                        Confirm Delete
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setConfirmDeleteContentId(null)}
-                                        className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-600"
-                                      >
-                                        Cancel
-                                      </button>
-                                    </div>
-                                  ) : (
                                     <button
                                       type="button"
                                       disabled={busy}
-                                      onClick={() => setConfirmDeleteContentId(res.id)}
-                                      className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                                      onClick={() => openEditResource(res)}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                                     >
-                                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                      <span>Remove</span>
+                                      <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>Edit</span>
+                                    </button>
+
+                                    {isConfirming ? (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={busy}
+                                          onClick={() => handleDeleteResource(res)}
+                                          className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700"
+                                        >
+                                          Confirm Delete
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmDeleteContentId(null)}
+                                          className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-600"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => setConfirmDeleteContentId(res.id)}
+                                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                        <span>Remove</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            };
+
+                            if (!isMultiRowBundle || !group.bundleId) {
+                              return renderResourceRow(group.items[0]);
+                            }
+
+                            return (
+                              <div key={group.key} className="bg-indigo-50/40">
+                                <div className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-indigo-100">
+                                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                                    <span className="inline-flex items-center rounded-md bg-indigo-700 px-2 py-0.5 font-semibold text-white">
+                                      Bundle · {group.items.length} entries
+                                    </span>
+                                    <span className="font-mono text-[11px] text-indigo-900">
+                                      {group.bundleId}
+                                    </span>
+                                  </div>
+                                  {hasPendingInBundle && (
+                                    <button
+                                      type="button"
+                                      disabled={bundleBusy}
+                                      onClick={() =>
+                                        handleBundleDecision(group.bundleId!, group.items, 'approve')
+                                      }
+                                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-700 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-800 disabled:opacity-60 whitespace-nowrap"
+                                    >
+                                      {bundleBusy ? (
+                                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                      ) : (
+                                        <Award className="h-3.5 w-3.5" aria-hidden="true" />
+                                      )}
+                                      <span>Approve All in Bundle</span>
                                     </button>
                                   )}
+                                </div>
+                                <div className="divide-y divide-indigo-100">
+                                  {group.items.map((item) => renderResourceRow(item))}
                                 </div>
                               </div>
                             );

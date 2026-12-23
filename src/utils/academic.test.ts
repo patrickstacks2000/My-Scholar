@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import {
   buildLecturerCredentialPath,
   buildScholarStoragePath,
+  calculateContributionRewardPreview,
   canContributeToHub,
   canUploadResources,
+  computeApprovalRewardDays,
+  deriveSeparateResourceTitle,
   extendExpiryByDays,
   FILE_HUB_CATEGORIES,
   VIDEO_HUB_CATEGORIES,
@@ -14,7 +17,9 @@ import {
   findMatchingInstitution,
   formatCategoryLabel,
   formatDurationSeconds,
+  generateResourceBundleId,
   getContributionStatusBadge,
+  groupResourcesByBundle,
   getEmbeddableVideoInfo,
   getFileKindForPreview,
   getSavedCoursesForProfile,
@@ -861,4 +866,120 @@ test('normalizeCourseEntries, getSavedCoursesForProfile, and resourceMatchesSave
   );
 });
 
+test('multi-file reward preview calculates separate files vs single bundle reward', () => {
+  const separate = calculateContributionRewardPreview({
+    fileCount: 3,
+    uploadMode: 'separate',
+  });
+  assert.equal(separate.entriesCount, 3);
+  assert.equal(separate.rewardDays, 6);
+  assert.match(separate.summary, /3 separate files.*6 free days/i);
 
+  const separateWithLink = calculateContributionRewardPreview({
+    fileCount: 2,
+    linkCount: 1,
+    uploadMode: 'separate',
+  });
+  assert.equal(separateWithLink.entriesCount, 3);
+  assert.equal(separateWithLink.rewardDays, 6);
+
+  const bundle = calculateContributionRewardPreview({
+    fileCount: 4,
+    uploadMode: 'bundle',
+  });
+  assert.equal(bundle.entriesCount, 1);
+  assert.equal(bundle.rewardDays, 2);
+  assert.match(bundle.summary, /1 bundled entry.*2 free days/i);
+});
+
+test('deriveSeparateResourceTitle builds clean unique titles for separate files', () => {
+  assert.equal(
+    deriveSeparateResourceTitle('Lecture 1 Slides', 'Lecture_1_Slides.pdf', 'Lecture_1_Slides.pdf'),
+    'Lecture 1 Slides'
+  );
+  assert.equal(
+    deriveSeparateResourceTitle('Lecture 1 Slides', 'Lecture_2_Notes.docx', 'Lecture_1_Slides.pdf'),
+    'Lecture 2 Notes'
+  );
+  assert.equal(
+    deriveSeparateResourceTitle('EC201 Pack', 'Exam_2024.pdf', 'Lecture_1_Slides.pdf'),
+    'EC201 Pack — Exam 2024'
+  );
+});
+
+test('computeApprovalRewardDays is idempotent for separate rows and single-credit per bundle_id', () => {
+  assert.equal(
+    computeApprovalRewardDays({
+      approval_status: 'pending',
+      reward_granted: false,
+      submitted_by_role: 'student',
+      bundle_id: null,
+    }),
+    2
+  );
+  assert.equal(
+    computeApprovalRewardDays({
+      approval_status: 'approved',
+      reward_granted: true,
+      submitted_by_role: 'student',
+      bundle_id: null,
+    }),
+    0
+  );
+  assert.equal(
+    computeApprovalRewardDays(
+      {
+        approval_status: 'pending',
+        reward_granted: false,
+        submitted_by_role: 'student',
+        bundle_id: 'bundle_abc',
+      },
+      { bundleAlreadyRewarded: true }
+    ),
+    0
+  );
+  assert.equal(
+    computeApprovalRewardDays({
+      approval_status: 'pending',
+      reward_granted: false,
+      submitted_by_role: 'lecturer',
+      bundle_id: null,
+    }),
+    0
+  );
+});
+
+test('groupResourcesByBundle groups rows sharing bundle_id and keeps separate rows individual', () => {
+  const mk = (overrides: Partial<Resource>): Resource => ({
+    id: 'r0',
+    title: 'Sample',
+    hub_type: 'file',
+    category: 'past_paper',
+    course_code: 'EC201',
+    academic_year: 2026,
+    media_url: 'https://example.com/file.pdf',
+    thumbnail_url: null,
+    duration_seconds: null,
+    program_id: null,
+    institution_id: null,
+    created_at: '2026-12-23T00:00:00Z',
+    ...overrides,
+  });
+
+  const bundleId = generateResourceBundleId();
+  assert.match(bundleId, /^bundle_[A-Za-z0-9_-]+$/);
+
+  const grouped = groupResourcesByBundle([
+    mk({ id: 'r1', bundle_id: bundleId, upload_mode: 'bundle' }),
+    mk({ id: 'r2', bundle_id: null, upload_mode: 'separate' }),
+    mk({ id: 'r3', bundle_id: bundleId, upload_mode: 'bundle' }),
+  ]);
+
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].bundleId, bundleId);
+  assert.equal(grouped[0].isGroupedBundle, true);
+  assert.deepEqual(grouped[0].items.map((i) => i.id), ['r1', 'r3']);
+  assert.equal(grouped[1].bundleId, null);
+  assert.equal(grouped[1].isGroupedBundle, false);
+  assert.deepEqual(grouped[1].items.map((i) => i.id), ['r2']);
+});

@@ -5,7 +5,9 @@ import {
   formatStorageUploadError,
   isNonAdminDirectoryProfile,
   isRlsStorageError,
+  isVideoUploadFile,
   resolveBucketForHubType,
+  resolveBucketForUpload,
   resolveUploadContentType,
 } from './fileTypes.ts';
 
@@ -134,3 +136,48 @@ test('isRlsStorageError detects RLS violations and appends migration hint', () =
   assert.match(formatted, /scholar-files/);
   assert.match(formatted, /20261223010000_storage_buckets_and_rls\.sql/);
 });
+
+test('resolveUploadContentType normalizes canonical video extensions even when browser supplies non-canonical MIME types', () => {
+  assert.equal(
+    resolveUploadContentType({ name: 'lecture.mp4', type: 'video/x-mp4' }),
+    'video/mp4'
+  );
+  assert.equal(
+    resolveUploadContentType({ name: 'demo.webm', type: 'audio/webm' }),
+    'video/webm'
+  );
+  assert.equal(
+    resolveUploadContentType({ name: 'clip.MOV', type: 'video/mov' }),
+    'video/quicktime'
+  );
+  assert.equal(
+    resolveUploadContentType({ name: 'rec.m4v', type: 'application/octet-stream' }),
+    'video/x-m4v'
+  );
+});
+
+test('isVideoUploadFile and resolveBucketForUpload hard-route video files to social-hub-files', () => {
+  assert.equal(isVideoUploadFile({ name: 'lesson.mp4', type: '' }), true);
+  assert.equal(isVideoUploadFile({ name: 'lesson.webm', type: 'audio/webm' }), true);
+  assert.equal(isVideoUploadFile({ name: 'lesson.mov', type: 'video/mov' }), true);
+  assert.equal(isVideoUploadFile({ name: 'clip.bin', type: 'video/mp4' }), true);
+  assert.equal(isVideoUploadFile({ name: 'notes.docx', type: '' }), false);
+
+  assert.equal(resolveBucketForUpload('file', { name: 'lesson.mp4', type: 'video/mp4' }), 'social-hub-files');
+  assert.equal(resolveBucketForUpload('file', { name: 'lesson.webm', type: '' }), 'social-hub-files');
+  assert.equal(resolveBucketForUpload('file', { name: 'lesson.mov', type: 'video/mov' }), 'social-hub-files');
+  assert.equal(resolveBucketForUpload('video', { name: 'lesson.mp4', type: '' }), 'social-hub-files');
+  assert.equal(resolveBucketForUpload('file', { name: 'notes.pdf', type: 'application/pdf' }), 'scholar-files');
+});
+
+test('formatStorageUploadError includes statusCode when provided for 415 InvalidMimeType diagnostics', () => {
+  assert.equal(
+    formatStorageUploadError('social-hub-files', 'InvalidMimeType', {
+      path: 'videos/lecture.mov',
+      contentType: 'video/quicktime',
+      statusCode: 415,
+    }),
+    'Storage upload failed { bucket: "social-hub-files", path: "videos/lecture.mov", contentType: "video/quicktime", statusCode: 415, message: "InvalidMimeType" }'
+  );
+});
+

@@ -1347,12 +1347,32 @@ export function FileHubView({ profile }: FileHubViewProps) {
           profile={profile}
           initialHubType="file"
           onClose={() => setUploadOpen(false)}
+          onUploadedBatch={(createdList) => {
+            const fileItems = createdList.filter((c) => c.hub_type === 'file');
+            const pendingItems = fileItems.filter((c) => c.approval_status === 'pending');
+            const liveItems = fileItems.filter((c) => c.approval_status !== 'pending');
+            if (pendingItems.length > 0) {
+              setMyContributions((prev) => {
+                const ids = new Set(pendingItems.map((p) => p.id));
+                return [...pendingItems, ...prev.filter((r) => !ids.has(r.id))];
+              });
+            }
+            if (liveItems.length > 0) {
+              setFiles((prev) => {
+                const ids = new Set(liveItems.map((p) => p.id));
+                return [...liveItems, ...prev.filter((r) => !ids.has(r.id))];
+              });
+            }
+          }}
           onUploaded={(created) => {
             if (created.hub_type === 'file') {
               if (created.approval_status === 'pending') {
-                setMyContributions((prev) => [created, ...prev]);
+                setMyContributions((prev) => [
+                  created,
+                  ...prev.filter((r) => r.id !== created.id),
+                ]);
               } else {
-                setFiles((prev) => [created, ...prev]);
+                setFiles((prev) => [created, ...prev.filter((r) => r.id !== created.id)]);
               }
             }
           }}

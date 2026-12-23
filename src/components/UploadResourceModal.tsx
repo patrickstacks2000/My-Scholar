@@ -9,6 +9,7 @@ interface UploadResourceModalProps {
   initialHubType?: HubType;
   onClose: () => void;
   onUploaded: (created: Resource) => void;
+  onUploadedBatch?: (created: Resource[]) => void;
 }
 
 export function UploadResourceModal({
@@ -17,6 +18,7 @@ export function UploadResourceModal({
   initialHubType = 'file',
   onClose,
   onUploaded,
+  onUploadedBatch,
 }: UploadResourceModalProps) {
   useEffect(() => {
     if (!open) return;
@@ -76,6 +78,7 @@ export function UploadResourceModal({
             profile={profile}
             initialHubType={initialHubType}
             onCancel={onClose}
+            onSuccessBatch={onUploadedBatch}
             onSuccess={(created) => {
               onUploaded(created);
               onClose();

@@ -97,6 +97,7 @@ export interface ResourceAttachment {
 
 export type OriginScope = 'local' | 'international';
 export type ApprovalStatus = 'approved' | 'pending' | 'rejected';
+export type ResourceUploadMode = 'separate' | 'bundle';
 
 export interface Resource {
   id: string;
@@ -127,6 +128,9 @@ export interface Resource {
   submitted_by_user_id?: string | null;
   submitted_by_role?: UserRole | null;
   reward_granted?: boolean | null;
+  upload_mode?: ResourceUploadMode | null;
+  bundle_id?: string | null;
+  file_count?: number | null;
   file_sha256?: string | null;
   is_demo?: boolean | null;
   program_id: string | null;
@@ -257,14 +261,137 @@ export interface ContributionStatusBadge {
   tone: 'pending' | 'approved' | 'rejected';
 }
 
+export const REWARD_DAYS_PER_APPROVED_ENTRY = 2;
+
+export function cleanFileBaseName(fileName: string): string {
+  return fileName
+    .replace(/\.[a-z0-9]+$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function deriveSeparateResourceTitle(
+  baseTitle: string,
+  fileName: string,
+  firstFileName?: string | null
+): string {
+  const cleanFile = cleanFileBaseName(fileName) || fileName.trim() || 'Study Material';
+  const trimmedBase = baseTitle.trim();
+  if (!trimmedBase) return cleanFile;
+  const cleanFirst = firstFileName ? cleanFileBaseName(firstFileName) : '';
+  if (cleanFirst && trimmedBase.toLowerCase() === cleanFirst.toLowerCase()) {
+    return cleanFile;
+  }
+  if (trimmedBase.toLowerCase() === cleanFile.toLowerCase()) {
+    return cleanFile;
+  }
+  return `${trimmedBase} — ${cleanFile}`;
+}
+
+export function generateResourceBundleId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `bundle_${globalThis.crypto.randomUUID()}`;
+  }
+  return `bundle_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function calculateContributionRewardPreview(params: {
+  fileCount: number;
+  linkCount?: number;
+  uploadMode: ResourceUploadMode;
+}): {
+  entriesCount: number;
+  rewardDays: number;
+  summary: string;
+} {
+  const totalItems = Math.max(0, Math.floor(params.fileCount)) + Math.max(0, Math.floor(params.linkCount ?? 0));
+  if (totalItems === 0) {
+    return {
+      entriesCount: 0,
+      rewardDays: 0,
+      summary: '+2 free days per approved submission',
+    };
+  }
+  if (params.uploadMode === 'bundle') {
+    return {
+      entriesCount: 1,
+      rewardDays: REWARD_DAYS_PER_APPROVED_ENTRY,
+      summary: `1 bundled entry (${totalItems} file${totalItems === 1 ? '' : 's'}) = +${REWARD_DAYS_PER_APPROVED_ENTRY} free days once approved`,
+    };
+  }
+  const rewardDays = totalItems * REWARD_DAYS_PER_APPROVED_ENTRY;
+  return {
+    entriesCount: totalItems,
+    rewardDays,
+    summary: `${totalItems} separate file${totalItems === 1 ? '' : 's'} × +${REWARD_DAYS_PER_APPROVED_ENTRY} days = +${rewardDays} free days once approved`,
+  };
+}
+
+export function computeApprovalRewardDays(
+  resource: Pick<Resource, 'reward_granted' | 'submitted_by_role' | 'approval_status' | 'bundle_id'>,
+  options?: {
+    contributorRole?: string | null;
+    bundleAlreadyRewarded?: boolean;
+  }
+): number {
+  if (resource.reward_granted === true) return 0;
+  if (options?.bundleAlreadyRewarded) return 0;
+  if (!isStudentRewardEligible(resource, options?.contributorRole)) return 0;
+  return REWARD_DAYS_PER_APPROVED_ENTRY;
+}
+
+export interface ResourceDisplayGroup<T extends Resource> {
+  key: string;
+  bundleId: string | null;
+  items: T[];
+  isGroupedBundle: boolean;
+}
+
+export function groupResourcesByBundle<T extends Resource>(rows: T[]): ResourceDisplayGroup<T>[] {
+  const groups: ResourceDisplayGroup<T>[] = [];
+  const bundleIndex = new Map<string, number>();
+
+  for (const row of rows) {
+    const rawBundleId = typeof row.bundle_id === 'string' ? row.bundle_id.trim() : '';
+    if (rawBundleId) {
+      const existingIdx = bundleIndex.get(rawBundleId);
+      if (existingIdx !== undefined) {
+        groups[existingIdx].items.push(row);
+        groups[existingIdx].isGroupedBundle = true;
+      } else {
+        bundleIndex.set(rawBundleId, groups.length);
+        groups.push({
+          key: `bundle:${rawBundleId}`,
+          bundleId: rawBundleId,
+          items: [row],
+          isGroupedBundle: row.upload_mode === 'bundle',
+        });
+      }
+    } else {
+      groups.push({
+        key: `row:${row.id}`,
+        bundleId: null,
+        items: [row],
+        isGroupedBundle: false,
+      });
+    }
+  }
+
+  return groups;
+}
+
 export function getContributionStatusBadge(
-  resource: Pick<Resource, 'approval_status' | 'reward_granted' | 'submitted_by_role'>,
+  resource: Pick<Resource, 'approval_status' | 'reward_granted' | 'submitted_by_role' | 'upload_mode' | 'bundle_id'>,
   options?: { isStudentContribution?: boolean }
 ): ContributionStatusBadge {
   const status = resource.approval_status ?? 'approved';
   if (status === 'pending') {
+    const isBundle = resource.upload_mode === 'bundle' || Boolean(resource.bundle_id);
     return {
-      label: 'Pending Admin Approval — +2 Days Reward on Approval',
+      label: isBundle
+        ? 'Pending Admin Approval — +2 Days Reward (Bundle)'
+        : 'Pending Admin Approval — +2 Days Reward on Approval',
       tone: 'pending',
     };
   }
@@ -274,11 +401,22 @@ export function getContributionStatusBadge(
       tone: 'rejected',
     };
   }
+  if (resource.reward_granted === true) {
+    return {
+      label: 'Approved (+2 Days Granted)',
+      tone: 'approved',
+    };
+  }
   if (
     options?.isStudentContribution ||
-    resource.reward_granted === true ||
     resource.submitted_by_role === 'student'
   ) {
+    if (resource.bundle_id) {
+      return {
+        label: 'Approved (Bundle Rewarded Once)',
+        tone: 'approved',
+      };
+    }
     return {
       label: 'Approved (+2 Days Granted)',
       tone: 'approved',
@@ -1061,9 +1199,10 @@ export function validateStudyMaterialFile(file: File): string | null {
 
 export function validateVideoUploadFile(file: File): string | null {
   const lower = file.name.toLowerCase();
-  const mime = (file.type || '').toLowerCase();
+  const mime = (file.type || '').trim().toLowerCase();
   const hasAllowedExt = /\.(mp4|webm|mov|m4v|ogg)$/i.test(lower);
-  const hasAllowedMime = !mime || mime.startsWith('video/');
+  const hasAllowedMime =
+    !mime || mime === 'application/octet-stream' || mime.startsWith('video/');
   if (!hasAllowedExt || !hasAllowedMime) {
     return `"${file.name}" is not a supported video file. Use MP4, WebM, or MOV.`;
   }

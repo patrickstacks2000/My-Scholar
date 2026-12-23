@@ -637,7 +637,11 @@ function resolveAdminStorageDocTarget(
   docUrlOrPath: string,
   preferredBucket?: string
 ):
-  | { kind: 'storage'; bucket: 'lecturer-credentials' | 'scholar-files'; path: string }
+  | {
+      kind: 'storage';
+      bucket: 'lecturer-credentials' | 'scholar-files' | 'social-hub-files';
+      path: string;
+    }
   | { kind: 'external'; url: string }
   | null {
   const trimmed = docUrlOrPath.trim();
@@ -648,6 +652,27 @@ function resolveAdminStorageDocTarget(
   if (scholarPath) {
     if (scholarPath.split('/').some((seg) => seg === '..')) return null;
     return { kind: 'storage', bucket: 'scholar-files', path: scholarPath };
+  }
+
+  const socialMarkers = [
+    '/storage/v1/object/public/social-hub-files/',
+    '/storage/v1/object/sign/social-hub-files/',
+    '/storage/v1/object/authenticated/social-hub-files/',
+    '/storage/v1/object/social-hub-files/',
+  ];
+  for (const marker of socialMarkers) {
+    const idx = trimmed.indexOf(marker);
+    if (idx !== -1) {
+      const rest = trimmed.slice(idx + marker.length).split('?')[0];
+      let decoded = rest;
+      try {
+        decoded = decodeURIComponent(rest);
+      } catch {
+        decoded = rest;
+      }
+      if (!decoded || decoded.split('/').some((seg) => seg === '..')) return null;
+      return { kind: 'storage', bucket: 'social-hub-files', path: decoded };
+    }
   }
 
   const credMarkers = [
@@ -689,13 +714,22 @@ function resolveAdminStorageDocTarget(
     const rest = clean.slice('scholar-files/'.length);
     return rest ? { kind: 'storage', bucket: 'scholar-files', path: rest } : null;
   }
+  if (clean.startsWith('social-hub-files/')) {
+    const rest = clean.slice('social-hub-files/'.length);
+    return rest ? { kind: 'storage', bucket: 'social-hub-files', path: rest } : null;
+  }
   if (clean.startsWith('lecturer-credentials/')) {
     const rest = clean.slice('lecturer-credentials/'.length);
     return rest ? { kind: 'storage', bucket: 'lecturer-credentials', path: rest } : null;
   }
   return {
     kind: 'storage',
-    bucket: preferredBucket === 'scholar-files' ? 'scholar-files' : 'lecturer-credentials',
+    bucket:
+      preferredBucket === 'scholar-files'
+        ? 'scholar-files'
+        : preferredBucket === 'social-hub-files'
+          ? 'social-hub-files'
+          : 'lecturer-credentials',
     path: clean,
   };
 }
@@ -854,11 +888,26 @@ async function startServer() {
         return;
       }
 
-      const contentType =
+      const rawContentType =
         String(req.headers['content-type'] ?? '')
           .split(';')[0]
           .trim()
           .toLowerCase() || 'application/octet-stream';
+      const lowerPath = rawPath.toLowerCase();
+      const canonicalVideoMime = lowerPath.endsWith('.mp4')
+        ? 'video/mp4'
+        : lowerPath.endsWith('.webm')
+          ? 'video/webm'
+          : lowerPath.endsWith('.mov')
+            ? 'video/quicktime'
+            : lowerPath.endsWith('.m4v')
+              ? 'video/x-m4v'
+              : null;
+      const contentType = canonicalVideoMime || rawContentType;
+      const resolvedBucket =
+        bucket === 'scholar-files' && (canonicalVideoMime || contentType.startsWith('video/'))
+          ? 'social-hub-files'
+          : bucket;
 
       const blockedMimeTypes = new Set([
         'text/html',
@@ -884,7 +933,7 @@ async function startServer() {
 
       try {
         const upstream = await fetch(
-          `${SUPABASE_URL}/storage/v1/object/${bucket}/${encodedPath}`,
+          `${SUPABASE_URL}/storage/v1/object/${resolvedBucket}/${encodedPath}`,
           {
             method: 'POST',
             headers: {
@@ -908,23 +957,24 @@ async function startServer() {
           } catch {
             // Keep raw text message
           }
-          logServerError('storage.upload', new Error(`[${bucket}/${rawPath}] ${message}`));
+          logServerError('storage.upload', new Error(`[${resolvedBucket}/${rawPath}] (${upstream.status}) ${message}`));
           res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 500).json({
             error: message,
-            bucket,
+            bucket: resolvedBucket,
             path: rawPath,
             contentType,
+            statusCode: upstream.status,
             usingServiceRole,
           });
           return;
         }
 
-        const publicUrl = `${SUPABASE_URL}/storage/v1/object/public/${bucket}/${encodedPath}`;
+        const publicUrl = `${SUPABASE_URL}/storage/v1/object/public/${resolvedBucket}/${encodedPath}`;
         res.json({
           ok: true,
-          bucket,
-          path: rawPath,
+          bucket: resolvedBucket,
           contentType,
+          path: rawPath,
           publicUrl,
         });
       } catch (err) {
@@ -1172,7 +1222,7 @@ async function startServer() {
           { headers }
         ),
         fetch(
-          `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,submitted_by_user_id,submitted_by_role,reward_granted,file_sha256,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
+          `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,submitted_by_user_id,submitted_by_role,reward_granted,upload_mode,bundle_id,file_count,file_sha256,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
           { headers }
         ),
         fetch(
@@ -1315,14 +1365,22 @@ async function startServer() {
         rawResources = (await resourcesRes.json()) as Array<Record<string, unknown>>;
       } else {
         logIfFailed('resources', resourcesRes);
-        const legacyResourcesRes = await fetch(
-          `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
+        const midResourcesRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,submitted_by_user_id,submitted_by_role,reward_granted,file_sha256,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
           { headers }
         );
-        if (legacyResourcesRes.ok) {
-          rawResources = (await legacyResourcesRes.json()) as Array<Record<string, unknown>>;
+        if (midResourcesRes.ok) {
+          rawResources = (await midResourcesRes.json()) as Array<Record<string, unknown>>;
         } else {
-          logIfFailed('resources_legacy', legacyResourcesRes);
+          const legacyResourcesRes = await fetch(
+            `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
+            { headers }
+          );
+          if (legacyResourcesRes.ok) {
+            rawResources = (await legacyResourcesRes.json()) as Array<Record<string, unknown>>;
+          } else {
+            logIfFailed('resources_legacy', legacyResourcesRes);
+          }
         }
       }
       const adminTransactions = adminTxRes.ok
@@ -2649,8 +2707,17 @@ async function startServer() {
           const contributor = contributorId
             ? await fetchContributorProfile(contributorId, headers)
             : undefined;
+          const bundleId =
+            typeof existing.bundle_id === 'string' && existing.bundle_id.trim()
+              ? existing.bundle_id.trim()
+              : null;
+          const bundleAlreadyRewarded =
+            bundleId && fetchRes.hasBundleColumns
+              ? await hasBundleAlreadyBeenRewarded(bundleId, headers)
+              : false;
           const alreadyRewarded =
             existing.reward_granted === true ||
+            bundleAlreadyRewarded ||
             (!fetchRes.hasRewardColumns && existing.approval_status === 'approved');
           const isStudentSubmission =
             existing.submitted_by_role === 'student' || contributor?.role === 'student';
@@ -2721,7 +2788,24 @@ async function startServer() {
   async function fetchResourceWithRewardTracking(
     resourceId: string,
     headers: Record<string, string>
-  ): Promise<{ resource?: Record<string, unknown>; hasRewardColumns: boolean }> {
+  ): Promise<{
+    resource?: Record<string, unknown>;
+    hasRewardColumns: boolean;
+    hasBundleColumns: boolean;
+  }> {
+    const bundleRes = await fetch(
+      `${SUPABASE_URL}/rest/v1/resources?id=eq.${encodeURIComponent(resourceId)}&select=id,title,hub_type,approval_status,contributor_id,uploaded_by,submitted_by_user_id,submitted_by_role,reward_granted,upload_mode,bundle_id,file_count`,
+      { headers }
+    );
+    if (bundleRes.ok) {
+      const rows = (await bundleRes.json()) as Array<Record<string, unknown>>;
+      return {
+        resource: Array.isArray(rows) ? rows[0] : undefined,
+        hasRewardColumns: true,
+        hasBundleColumns: true,
+      };
+    }
+
     const fullRes = await fetch(
       `${SUPABASE_URL}/rest/v1/resources?id=eq.${encodeURIComponent(resourceId)}&select=id,title,hub_type,approval_status,contributor_id,uploaded_by,submitted_by_user_id,submitted_by_role,reward_granted`,
       { headers }
@@ -2731,6 +2815,7 @@ async function startServer() {
       return {
         resource: Array.isArray(rows) ? rows[0] : undefined,
         hasRewardColumns: true,
+        hasBundleColumns: false,
       };
     }
 
@@ -2739,13 +2824,28 @@ async function startServer() {
       { headers }
     );
     if (!legacyRes.ok) {
-      return { resource: undefined, hasRewardColumns: false };
+      return { resource: undefined, hasRewardColumns: false, hasBundleColumns: false };
     }
     const legacyRows = (await legacyRes.json()) as Array<Record<string, unknown>>;
     return {
       resource: Array.isArray(legacyRows) ? legacyRows[0] : undefined,
       hasRewardColumns: false,
+      hasBundleColumns: false,
     };
+  }
+
+  async function hasBundleAlreadyBeenRewarded(
+    bundleId: string,
+    headers: Record<string, string>
+  ): Promise<boolean> {
+    if (!bundleId || !/^[A-Za-z0-9_-]{1,128}$/.test(bundleId)) return false;
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/resources?bundle_id=eq.${encodeURIComponent(bundleId)}&reward_granted=eq.true&select=id&limit=1`,
+      { headers }
+    );
+    if (!res.ok) return false;
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    return Array.isArray(rows) && rows.length > 0;
   }
 
   function resolveResourceContributorId(resource: Record<string, unknown>): string {
@@ -2867,10 +2967,8 @@ async function startServer() {
     };
 
     try {
-      const { resource: existing, hasRewardColumns } = await fetchResourceWithRewardTracking(
-        resourceId,
-        headers
-      );
+      const { resource: existing, hasRewardColumns, hasBundleColumns } =
+        await fetchResourceWithRewardTracking(resourceId, headers);
       if (!existing) {
         res.status(404).json({ error: 'Resource contribution not found.' });
         return;
@@ -2883,9 +2981,19 @@ async function startServer() {
           ? await fetchContributorProfile(contributorId, headers)
           : undefined;
 
-      // Strictly prevent double-granting +2 days for the same resource
+      const bundleId =
+        typeof existing.bundle_id === 'string' && existing.bundle_id.trim()
+          ? existing.bundle_id.trim()
+          : null;
+      const bundleAlreadyRewarded =
+        decision === 'approve' && bundleId && hasBundleColumns
+          ? await hasBundleAlreadyBeenRewarded(bundleId, headers)
+          : false;
+
+      // Strictly prevent double-granting +2 days for the same resource or bundle_id
       const alreadyRewarded =
         existing.reward_granted === true ||
+        bundleAlreadyRewarded ||
         (!hasRewardColumns && existing.approval_status === 'approved');
       const isStudentSubmission =
         existing.submitted_by_role === 'student' || contributor?.role === 'student';
@@ -3005,12 +3113,186 @@ async function startServer() {
         resource: updatedResources[0],
         rewardedProfile,
         daysAwarded,
+        bundleAlreadyRewarded,
       });
     } catch (err) {
       logServerError('admin.resources.decision', err);
       res.status(500).json({
         error: 'Unable to process contribution decision.',
       });
+    }
+  });
+
+  app.post('/api/admin/resources/bundle/:bundleId/decision', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req.headers.authorization);
+    if (!auth.valid) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const bundleId = String(req.params.bundleId || '').trim();
+    if (!bundleId || !/^[A-Za-z0-9_-]{1,128}$/.test(bundleId)) {
+      res.status(400).json({ error: 'Invalid bundle ID.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { decision?: string };
+    const decision =
+      body.decision === 'approve' ? 'approve' : body.decision === 'reject' ? 'reject' : null;
+    if (!decision) {
+      res.status(400).json({ error: 'Decision must be "approve" or "reject".' });
+      return;
+    }
+
+    const { key, usingServiceRole } = getSupabaseServerKey();
+    const headers = {
+      apikey: key,
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      const fetchRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/resources?bundle_id=eq.${encodeURIComponent(bundleId)}&select=id,title,hub_type,approval_status,contributor_id,uploaded_by,submitted_by_user_id,submitted_by_role,reward_granted,upload_mode,bundle_id,file_count&order=created_at.asc`,
+        { headers }
+      );
+      if (!fetchRes.ok) {
+        const errPayload = (await fetchRes.json().catch(() => ({}))) as { message?: string };
+        res.status(fetchRes.status).json({
+          error: errPayload?.message || 'Unable to load bundle resources.',
+        });
+        return;
+      }
+
+      const bundleRows = (await fetchRes.json()) as Array<Record<string, unknown>>;
+      if (!Array.isArray(bundleRows) || bundleRows.length === 0) {
+        res.status(404).json({ error: 'No resources found for this bundle.' });
+        return;
+      }
+
+      if (decision === 'reject') {
+        const patchRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/resources?bundle_id=eq.${encodeURIComponent(bundleId)}&approval_status=neq.approved`,
+          {
+            method: 'PATCH',
+            headers: {
+              ...headers,
+              Prefer: 'return=representation',
+            },
+            body: JSON.stringify({ approval_status: 'rejected' }),
+          }
+        );
+        const rejectedRows = (await patchRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        if (!patchRes.ok) {
+          res.status(patchRes.status).json({ error: 'Unable to reject bundle resources.' });
+          return;
+        }
+        res.json({
+          bundleId,
+          resources: rejectedRows,
+          rewardedProfile: null,
+          daysAwarded: 0,
+        });
+        return;
+      }
+
+      // Approve all non-approved rows in the bundle, awarding +2 days at most ONCE per bundle_id
+      const alreadyRewarded = bundleRows.some((r) => r.reward_granted === true);
+      const firstRow = bundleRows[0];
+      const contributorId = resolveResourceContributorId(firstRow);
+      const contributor = contributorId
+        ? await fetchContributorProfile(contributorId, headers)
+        : undefined;
+      const isStudentBundle =
+        bundleRows.some((r) => r.submitted_by_role === 'student') || contributor?.role === 'student';
+      const canGrantBundleReward =
+        !alreadyRewarded &&
+        Boolean(contributor) &&
+        contributor?.role !== 'admin' &&
+        isStudentBundle;
+
+      let rewardClaimed = false;
+      const updatedRows: Array<Record<string, unknown>> = [];
+
+      for (const row of bundleRows) {
+        const rowId = String(row.id ?? '');
+        if (!rowId) continue;
+
+        if (canGrantBundleReward && !rewardClaimed) {
+          const claimRes = await fetch(
+            `${SUPABASE_URL}/rest/v1/resources?id=eq.${encodeURIComponent(rowId)}&or=(reward_granted.is.false,reward_granted.is.null)`,
+            {
+              method: 'PATCH',
+              headers: {
+                ...headers,
+                Prefer: 'return=representation',
+              },
+              body: JSON.stringify({ approval_status: 'approved', reward_granted: true }),
+            }
+          );
+          if (claimRes.ok) {
+            const claimBody = (await claimRes.json()) as Array<Record<string, unknown>>;
+            if (Array.isArray(claimBody) && claimBody.length > 0) {
+              rewardClaimed = true;
+              updatedRows.push(claimBody[0]);
+              continue;
+            }
+          }
+        }
+
+        if (row.approval_status !== 'approved') {
+          const patchRes = await fetch(
+            `${SUPABASE_URL}/rest/v1/resources?id=eq.${encodeURIComponent(rowId)}`,
+            {
+              method: 'PATCH',
+              headers: {
+                ...headers,
+                Prefer: 'return=representation',
+              },
+              body: JSON.stringify({ approval_status: 'approved' }),
+            }
+          );
+          if (patchRes.ok) {
+            const patched = (await patchRes.json()) as Array<Record<string, unknown>>;
+            if (Array.isArray(patched) && patched[0]) {
+              updatedRows.push(patched[0]);
+            }
+          }
+        } else {
+          updatedRows.push(row);
+        }
+      }
+
+      if (updatedRows.length === 0 && !usingServiceRole) {
+        res.status(403).json({
+          error: 'Administrator server permissions blocked this bundle approval.',
+        });
+        return;
+      }
+
+      let rewardedProfile: Record<string, unknown> | null = null;
+      let daysAwarded = 0;
+      if (rewardClaimed && contributorId && contributor) {
+        const updatedProfile = await extendContributorExpiryByTwoDays(
+          contributorId,
+          contributor,
+          headers
+        );
+        if (updatedProfile) {
+          rewardedProfile = updatedProfile;
+          daysAwarded = 2;
+        }
+      }
+
+      res.json({
+        bundleId,
+        resources: updatedRows,
+        rewardedProfile,
+        daysAwarded,
+      });
+    } catch (err) {
+      logServerError('admin.resources.bundle.decision', err);
+      res.status(500).json({ error: 'Unable to process bundle decision.' });
     }
   });
 
@@ -3068,24 +3350,37 @@ async function startServer() {
 
     const isAdminToken = verifyAdminToken(authHeader).valid || identity.isAdmin === true;
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const title = typeof body.title === 'string' ? body.title.trim() : '';
-    if (!title) {
-      res.status(400).json({ error: 'Resource title is required.' });
+
+    const isBatchRequest = Array.isArray(body.items);
+    const rawItems = isBatchRequest
+      ? (body.items as Array<Record<string, unknown>>)
+      : [body];
+
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'At least one resource item is required.' });
+      return;
+    }
+    if (rawItems.length > 25) {
+      res.status(400).json({ error: 'Maximum of 25 files can be submitted in one request.' });
       return;
     }
 
-    let fileSha256: string | null = null;
-    if (typeof body.file_sha256 === 'string' && body.file_sha256.trim()) {
-      const normalizedSha = body.file_sha256.trim().toLowerCase();
-      if (!/^[a-f0-9]{64}$/.test(normalizedSha)) {
-        res.status(400).json({ error: 'Invalid SHA-256 file fingerprint.' });
-        return;
-      }
-      fileSha256 = normalizedSha;
-    }
+    const normalizeUploadMode = (raw: unknown): 'separate' | 'bundle' =>
+      String(raw ?? '').trim().toLowerCase() === 'bundle' ? 'bundle' : 'separate';
 
-    const rawHubValue = String(body.hub_type ?? body.hub ?? 'file').toLowerCase();
-    const hubType = rawHubValue === 'video' || rawHubValue === 'video_hub' ? 'video' : 'file';
+    const sanitizeBundleId = (raw: unknown): string | null => {
+      if (typeof raw !== 'string') return null;
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(trimmed)) return null;
+      return trimmed;
+    };
+
+    const topUploadMode = normalizeUploadMode(body.upload_mode);
+    const topBundleId =
+      topUploadMode === 'bundle'
+        ? sanitizeBundleId(body.bundle_id) ?? `bundle_${crypto.randomUUID()}`
+        : sanitizeBundleId(body.bundle_id);
 
     // Derive role and approval_status from verified identity + profile instead of trusting client claims.
     const { key } = getSupabaseServerKey();
@@ -3113,85 +3408,272 @@ async function startServer() {
     }
     const isDirect = isAdminToken || verifiedRole === 'admin' || verifiedRole === 'lecturer';
     const approvalStatus = isDirect ? 'approved' : 'pending';
-
-    const attachmentsJson = Array.isArray(body.attachments_json) ? body.attachments_json : [];
-    const playlistItemsJson =
-      hubType === 'video'
-        ? []
-        : Array.isArray(body.playlist_items_json)
-          ? body.playlist_items_json
-          : [];
-    const courseCode =
-      typeof body.course_code === 'string' ? body.course_code.trim().toUpperCase() : '';
-    const candidateMedia =
-      typeof body.media_url === 'string' && body.media_url.trim()
-        ? body.media_url.trim()
-        : typeof body.file_url === 'string' && body.file_url.trim()
-          ? body.file_url.trim()
-          : typeof body.storage_path === 'string' && body.storage_path.trim()
-            ? body.storage_path.trim()
-            : '';
-    const mediaUrl = candidateMedia || 'https://myscholar.app';
-    const videoUrl = typeof body.video_url === 'string' ? body.video_url.trim() : null;
-    const externalUrl = typeof body.external_url === 'string' ? body.external_url.trim() : null;
-
-    const rawFileSize =
-      body.file_size_bytes !== undefined && body.file_size_bytes !== null
-        ? Number(body.file_size_bytes)
-        : null;
-    const fileSizeBytes =
-      rawFileSize !== null && Number.isFinite(rawFileSize) && rawFileSize >= 0
-        ? Math.round(rawFileSize)
-        : null;
+    const safeOwnerId =
+      identity.userId && !identity.userId.startsWith('admin:') ? identity.userId : null;
 
     const isStorageVideoUrl = (url: string | null | undefined) =>
       Boolean(
         url &&
           (extractScholarFilesBucketPath(url) ||
-            url.includes('/storage/v1/object/') && url.includes('/social-hub-files/'))
+            (url.includes('/storage/v1/object/') && url.includes('/social-hub-files/')))
       );
 
-    const inferredSourceType: 'uploaded_file' | 'external_link' | null =
-      hubType === 'video'
-        ? body.source_type === 'external_link'
-          ? 'external_link'
-          : body.source_type === 'uploaded_file'
-            ? 'uploaded_file'
-            : isStorageVideoUrl(mediaUrl) || isStorageVideoUrl(videoUrl)
-              ? 'uploaded_file'
-              : 'external_link'
-        : null;
+    interface NormalizedResourceInsert {
+      minimalPayload: Record<string, unknown>;
+      basePayload: Record<string, unknown>;
+      fullPayload: Record<string, unknown>;
+      courseCode: string;
+      fileSha256: string | null;
+      candidateFileNames: string[];
+      candidateUrls: string[];
+      uploadMode: 'separate' | 'bundle';
+      bundleId: string | null;
+      fileCount: number;
+      storageBucket: string | null;
+      mimeType: string | null;
+    }
 
-    if (hubType === 'video') {
-      if (
-        inferredSourceType === 'uploaded_file' &&
-        fileSizeBytes !== null &&
-        fileSizeBytes > MAX_VIDEO_FILE_SIZE_BYTES
-      ) {
-        res.status(413).json({
-          error:
-            'Uploaded video files must be 50 MB or less. Use the Large-File External Link option for files over 50 MB.',
-          code: 'VIDEO_TOO_LARGE',
-        });
+    const normalizedItems: NormalizedResourceInsert[] = [];
+    for (let idx = 0; idx < rawItems.length; idx += 1) {
+      const item = rawItems[idx] ?? {};
+      const title = typeof item.title === 'string' ? item.title.trim() : '';
+      if (!title) {
+        res.status(400).json({ error: `Resource title is required for item ${idx + 1}.` });
         return;
       }
 
-      if (inferredSourceType === 'external_link') {
-        const candidateLink = externalUrl || videoUrl || (mediaUrl !== 'https://myscholar.app' ? mediaUrl : '');
-        if (!/^https?:\/\//i.test(candidateLink)) {
-          res.status(400).json({
-            error: 'Provide a valid HTTP/HTTPS link for external video resources.',
+      let fileSha256: string | null = null;
+      if (typeof item.file_sha256 === 'string' && item.file_sha256.trim()) {
+        const normalizedSha = item.file_sha256.trim().toLowerCase();
+        if (!/^[a-f0-9]{64}$/.test(normalizedSha)) {
+          res.status(400).json({ error: `Invalid SHA-256 file fingerprint for "${title}".` });
+          return;
+        }
+        fileSha256 = normalizedSha;
+      }
+
+      const rawHubValue = String(item.hub_type ?? item.hub ?? body.hub_type ?? body.hub ?? 'file').toLowerCase();
+      const hubType = rawHubValue === 'video' || rawHubValue === 'video_hub' ? 'video' : 'file';
+
+      const attachmentsJson = Array.isArray(item.attachments_json) ? item.attachments_json : [];
+      const playlistItemsJson =
+        hubType === 'video'
+          ? []
+          : Array.isArray(item.playlist_items_json)
+            ? item.playlist_items_json
+            : [];
+      const courseCode =
+        typeof item.course_code === 'string' ? item.course_code.trim().toUpperCase() : '';
+      const candidateMedia =
+        typeof item.media_url === 'string' && item.media_url.trim()
+          ? item.media_url.trim()
+          : typeof item.file_url === 'string' && item.file_url.trim()
+            ? item.file_url.trim()
+            : typeof item.storage_path === 'string' && item.storage_path.trim()
+              ? item.storage_path.trim()
+              : '';
+      const mediaUrl = candidateMedia || 'https://myscholar.app';
+      const videoUrl = typeof item.video_url === 'string' ? item.video_url.trim() : null;
+      const externalUrl = typeof item.external_url === 'string' ? item.external_url.trim() : null;
+
+      const rawFileSize =
+        item.file_size_bytes !== undefined && item.file_size_bytes !== null
+          ? Number(item.file_size_bytes)
+          : null;
+      const fileSizeBytes =
+        rawFileSize !== null && Number.isFinite(rawFileSize) && rawFileSize >= 0
+          ? Math.round(rawFileSize)
+          : null;
+
+      const inferredSourceType: 'uploaded_file' | 'external_link' | null =
+        hubType === 'video'
+          ? item.source_type === 'external_link'
+            ? 'external_link'
+            : item.source_type === 'uploaded_file'
+              ? 'uploaded_file'
+              : isStorageVideoUrl(mediaUrl) || isStorageVideoUrl(videoUrl)
+                ? 'uploaded_file'
+                : 'external_link'
+          : null;
+
+      if (hubType === 'video') {
+        if (
+          inferredSourceType === 'uploaded_file' &&
+          fileSizeBytes !== null &&
+          fileSizeBytes > MAX_VIDEO_FILE_SIZE_BYTES
+        ) {
+          res.status(413).json({
+            error:
+              'Uploaded video files must be 50 MB or less. Use the Large-File External Link option for files over 50 MB.',
+            code: 'VIDEO_TOO_LARGE',
           });
           return;
         }
-      }
-    }
 
-    const isPaid = body.is_paid === true;
-    const rawPriceZmw = Number(body.price_zmw ?? 0);
-    const priceZmw = isPaid && Number.isFinite(rawPriceZmw) && rawPriceZmw > 0
-      ? Math.round(rawPriceZmw * 100) / 100
-      : 0;
+        if (inferredSourceType === 'external_link') {
+          const candidateLink =
+            externalUrl || videoUrl || (mediaUrl !== 'https://myscholar.app' ? mediaUrl : '');
+          if (!/^https?:\/\//i.test(candidateLink)) {
+            res.status(400).json({
+              error: 'Provide a valid HTTP/HTTPS link for external video resources.',
+            });
+            return;
+          }
+        }
+      }
+
+      const isPaid = item.is_paid === true;
+      const rawPriceZmw = Number(item.price_zmw ?? 0);
+      const priceZmw =
+        isPaid && Number.isFinite(rawPriceZmw) && rawPriceZmw > 0
+          ? Math.round(rawPriceZmw * 100) / 100
+          : 0;
+
+      const rawAcademicYear = Number(item.academic_year);
+      const academicYear =
+        Number.isFinite(rawAcademicYear) && rawAcademicYear >= 1990 && rawAcademicYear <= 2100
+          ? Math.round(rawAcademicYear)
+          : new Date().getFullYear();
+      const category =
+        typeof item.category === 'string' && item.category.trim()
+          ? item.category.trim()
+          : hubType === 'video'
+            ? 'lecture_recording'
+            : 'past_paper';
+      const institutionId =
+        typeof item.institution_id === 'string' && item.institution_id.trim()
+          ? item.institution_id.trim()
+          : null;
+      const programId =
+        typeof item.program_id === 'string' && item.program_id.trim()
+          ? item.program_id.trim()
+          : null;
+      const originScope =
+        item.origin_scope === 'international' ||
+        String(item.scope ?? '').toLowerCase().includes('international')
+          ? 'international'
+          : 'local';
+
+      const itemUploadMode =
+        item.upload_mode !== undefined ? normalizeUploadMode(item.upload_mode) : topUploadMode;
+      const itemBundleId =
+        itemUploadMode === 'bundle'
+          ? sanitizeBundleId(item.bundle_id) ?? topBundleId ?? `bundle_${crypto.randomUUID()}`
+          : null;
+      const rawFileCount = Number(item.file_count);
+      const inferredAttachmentCount = Math.max(1, attachmentsJson.length || 1);
+      const itemFileCount =
+        itemUploadMode === 'separate'
+          ? 1
+          : Number.isFinite(rawFileCount) && rawFileCount >= 1
+            ? Math.round(rawFileCount)
+            : inferredAttachmentCount;
+
+      const candidateFileNames = [
+        ...attachmentsJson
+          .filter(
+            (a): a is { name?: string; is_external?: boolean } =>
+              Boolean(a && typeof a === 'object' && !(a as { is_external?: boolean }).is_external)
+          )
+          .map((a) => String(a.name || '')),
+        ...playlistItemsJson
+          .filter(
+            (a): a is { name?: string; is_external?: boolean } =>
+              Boolean(a && typeof a === 'object' && !(a as { is_external?: boolean }).is_external)
+          )
+          .map((a) => String(a.name || '')),
+      ].filter(Boolean);
+
+      const candidateUrls = [
+        videoUrl,
+        externalUrl,
+        ...(mediaUrl !== 'https://myscholar.app' ? [mediaUrl] : []),
+        ...attachmentsJson
+          .map((a) => (a && typeof a === 'object' ? String((a as { url?: string }).url || '') : ''))
+          .filter(Boolean),
+        ...playlistItemsJson
+          .map((a) => (a && typeof a === 'object' ? String((a as { url?: string }).url || '') : ''))
+          .filter(Boolean),
+      ].filter((u): u is string => Boolean(u));
+
+      const minimalPayload: Record<string, unknown> = {
+        title,
+        hub_type: hubType,
+        category,
+        institution_id: institutionId,
+        program_id: programId,
+        course_code: courseCode,
+        academic_year: academicYear,
+        media_url: mediaUrl,
+        external_url: externalUrl,
+        attachments_json: attachmentsJson,
+        approval_status: approvalStatus,
+        uploaded_by: safeOwnerId,
+      };
+
+      const basePayload: Record<string, unknown> = {
+        ...minimalPayload,
+        video_url: videoUrl,
+        playlist_items_json: playlistItemsJson,
+        thumbnail_url: typeof item.thumbnail_url === 'string' ? item.thumbnail_url.trim() : null,
+        duration_seconds:
+          typeof item.duration_seconds === 'number' ? item.duration_seconds : null,
+        extracted_text: typeof item.extracted_text === 'string' ? item.extracted_text.trim() : null,
+        contributor_id: safeOwnerId,
+        submitted_by_user_id: safeOwnerId,
+        submitted_by_role: verifiedRole,
+        reward_granted: false,
+        origin_scope: originScope,
+        is_demo: false,
+      };
+
+      const rawStorageBucket =
+        typeof item.storage_bucket === 'string' ? item.storage_bucket.trim() : '';
+      const storageBucket =
+        rawStorageBucket === 'social-hub-files' || rawStorageBucket === 'scholar-files'
+          ? rawStorageBucket
+          : inferredSourceType === 'uploaded_file' && hubType === 'video'
+            ? 'social-hub-files'
+            : hubType === 'file' && candidateUrls.some((u) => u.includes('/scholar-files/'))
+              ? 'scholar-files'
+              : null;
+      const rawMimeType =
+        typeof item.mime_type === 'string' ? item.mime_type.trim().toLowerCase() : '';
+      const mimeType =
+        rawMimeType && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(rawMimeType)
+          ? rawMimeType
+          : typeof (attachmentsJson[0] as { type?: unknown } | undefined)?.type === 'string'
+            ? String((attachmentsJson[0] as { type?: string }).type).trim().toLowerCase()
+            : null;
+
+      const fullPayload: Record<string, unknown> = {
+        ...basePayload,
+        upload_mode: itemUploadMode,
+        bundle_id: itemBundleId,
+        file_count: itemFileCount,
+        ...(storageBucket ? { storage_bucket: storageBucket } : {}),
+        ...(mimeType ? { mime_type: mimeType } : {}),
+        ...(fileSha256 ? { file_sha256: fileSha256 } : {}),
+        ...(inferredSourceType ? { source_type: inferredSourceType } : {}),
+        ...(fileSizeBytes !== null ? { file_size_bytes: fileSizeBytes } : {}),
+        ...(isPaid ? { is_paid: true, price_zmw: priceZmw } : {}),
+      };
+
+      normalizedItems.push({
+        minimalPayload,
+        basePayload,
+        fullPayload,
+        courseCode,
+        fileSha256,
+        candidateFileNames,
+        candidateUrls,
+        uploadMode: itemUploadMode,
+        bundleId: itemBundleId,
+        fileCount: itemFileCount,
+        storageBucket,
+        mimeType,
+      });
+    }
 
     // Duplicate guard for contributions and hub resources (SHA-256 hash, file name + course code, OR URL)
     try {
@@ -3228,117 +3710,36 @@ async function startServer() {
           attachments_json?: Array<{ name?: string; url?: string; is_external?: boolean }> | null;
           playlist_items_json?: Array<{ name?: string; url?: string; is_external?: boolean }> | null;
         }>;
-        const candidateFileNames = [
-          ...attachmentsJson
-            .filter(
-              (a): a is { name?: string; is_external?: boolean } =>
-                Boolean(a && typeof a === 'object' && !(a as { is_external?: boolean }).is_external)
-            )
-            .map((a) => String(a.name || '')),
-          ...playlistItemsJson
-            .filter(
-              (a): a is { name?: string; is_external?: boolean } =>
-                Boolean(a && typeof a === 'object' && !(a as { is_external?: boolean }).is_external)
-            )
-            .map((a) => String(a.name || '')),
-        ].filter(Boolean);
 
-        const candidateUrls = [
-          videoUrl,
-          externalUrl,
-          ...(mediaUrl !== 'https://myscholar.app' ? [mediaUrl] : []),
-          ...attachmentsJson
-            .map((a) => (a && typeof a === 'object' ? String((a as { url?: string }).url || '') : ''))
-            .filter(Boolean),
-          ...playlistItemsJson
-            .map((a) => (a && typeof a === 'object' ? String((a as { url?: string }).url || '') : ''))
-            .filter(Boolean),
-        ].filter((u): u is string => Boolean(u));
+        for (const item of normalizedItems) {
+          const dup = findDuplicateUploadMatch(
+            {
+              courseCode: item.courseCode,
+              fileNames: item.candidateFileNames,
+              urls: item.candidateUrls,
+              fileSha256: item.fileSha256,
+            },
+            existingResources
+          );
 
-        const dup = findDuplicateUploadMatch(
-          {
-            courseCode,
-            fileNames: candidateFileNames,
-            urls: candidateUrls,
-            fileSha256,
-          },
-          existingResources
-        );
-
-        if (dup) {
-          res.status(409).json({
-            error:
-              dup.detail ||
-              'This study material or link has already been submitted for this course.',
-            reason: dup.reason,
-          });
-          return;
+          if (dup) {
+            res.status(409).json({
+              error:
+                dup.detail ||
+                'This study material or link has already been submitted for this course.',
+              reason: dup.reason,
+            });
+            return;
+          }
         }
       }
     } catch {
       // Non-fatal if pre-check query cannot run
     }
 
-    const safeOwnerId =
-      identity.userId && !identity.userId.startsWith('admin:') ? identity.userId : null;
-    const rawAcademicYear = Number(body.academic_year);
-    const academicYear =
-      Number.isFinite(rawAcademicYear) && rawAcademicYear >= 1990 && rawAcademicYear <= 2100
-        ? Math.round(rawAcademicYear)
-        : new Date().getFullYear();
-    const category =
-      typeof body.category === 'string' && body.category.trim()
-        ? body.category.trim()
-        : hubType === 'video'
-          ? 'lecture_recording'
-          : 'past_paper';
-    const institutionId = typeof body.institution_id === 'string' && body.institution_id.trim() ? body.institution_id.trim() : null;
-    const programId = typeof body.program_id === 'string' && body.program_id.trim() ? body.program_id.trim() : null;
-    const originScope =
-      body.origin_scope === 'international' || String(body.scope ?? '').toLowerCase().includes('international')
-        ? 'international'
-        : 'local';
-
-    const minimalPayload: Record<string, unknown> = {
-      title,
-      hub_type: hubType,
-      category,
-      institution_id: institutionId,
-      program_id: programId,
-      course_code: courseCode,
-      academic_year: academicYear,
-      media_url: mediaUrl,
-      external_url: externalUrl,
-      attachments_json: attachmentsJson,
-      approval_status: approvalStatus,
-      uploaded_by: safeOwnerId,
-    };
-
-    const basePayload: Record<string, unknown> = {
-      ...minimalPayload,
-      video_url: videoUrl,
-      playlist_items_json: playlistItemsJson,
-      thumbnail_url: typeof body.thumbnail_url === 'string' ? body.thumbnail_url.trim() : null,
-      duration_seconds:
-        typeof body.duration_seconds === 'number' ? body.duration_seconds : null,
-      extracted_text: typeof body.extracted_text === 'string' ? body.extracted_text.trim() : null,
-      contributor_id: safeOwnerId,
-      submitted_by_user_id: safeOwnerId,
-      submitted_by_role: verifiedRole,
-      reward_granted: false,
-      origin_scope: originScope,
-      is_demo: false,
-    };
-
-    const fullPayload: Record<string, unknown> = {
-      ...basePayload,
-      ...(fileSha256 ? { file_sha256: fileSha256 } : {}),
-      ...(inferredSourceType ? { source_type: inferredSourceType } : {}),
-      ...(fileSizeBytes !== null ? { file_size_bytes: fileSizeBytes } : {}),
-      ...(isPaid ? { is_paid: true, price_zmw: priceZmw } : {}),
-    };
-
-    const verifiedSelect =
+    const verifiedSelectWithBundle =
+      'id, title, hub_type, category, course_code, academic_year, media_url, external_url, attachments_json, approval_status, upload_mode, bundle_id, file_count, program_id, institution_id, created_at';
+    const verifiedSelectLegacy =
       'id, title, hub_type, category, course_code, academic_year, media_url, external_url, attachments_json, approval_status, program_id, institution_id, created_at';
 
     const isMissingColumnErr = (err: { code?: string; message?: string; details?: string } | null) => {
@@ -3349,25 +3750,25 @@ async function startServer() {
     };
 
     try {
-      let result = await supabaseAdmin
-        .from('resources')
-        .insert(fullPayload)
-        .select(verifiedSelect)
-        .single();
+      const insertBatch = async (payloads: Array<Record<string, unknown>>, selectCols: string) =>
+        supabaseAdmin.from('resources').insert(payloads).select(selectCols);
+
+      let result = await insertBatch(
+        normalizedItems.map((i) => i.fullPayload),
+        verifiedSelectWithBundle
+      );
 
       if (result.error && isMissingColumnErr(result.error)) {
-        result = await supabaseAdmin
-          .from('resources')
-          .insert(basePayload)
-          .select(verifiedSelect)
-          .single();
+        result = await insertBatch(
+          normalizedItems.map((i) => i.basePayload),
+          verifiedSelectLegacy
+        );
       }
       if (result.error && isMissingColumnErr(result.error)) {
-        result = await supabaseAdmin
-          .from('resources')
-          .insert(minimalPayload)
-          .select(verifiedSelect)
-          .single();
+        result = await insertBatch(
+          normalizedItems.map((i) => i.minimalPayload),
+          verifiedSelectLegacy
+        );
       }
 
       if (result.error) {
@@ -3393,7 +3794,29 @@ async function startServer() {
         return;
       }
 
-      res.status(201).json({ resource: result.data });
+      const rawCreatedRows = (Array.isArray(result.data) ? result.data : []) as unknown as Array<
+        Record<string, unknown>
+      >;
+      const createdRows = rawCreatedRows.map((row, index) => {
+        const meta = normalizedItems[index];
+        return {
+          ...row,
+          upload_mode: row.upload_mode ?? meta?.uploadMode ?? topUploadMode,
+          bundle_id: row.bundle_id !== undefined ? row.bundle_id : (meta?.bundleId ?? null),
+          file_count: row.file_count ?? meta?.fileCount ?? 1,
+          storage_bucket:
+            row.storage_bucket !== undefined ? row.storage_bucket : (meta?.storageBucket ?? null),
+          mime_type: row.mime_type !== undefined ? row.mime_type : (meta?.mimeType ?? null),
+        };
+      });
+
+      res.status(201).json({
+        resource: createdRows[0] ?? null,
+        resources: createdRows,
+        upload_mode: topUploadMode,
+        bundle_id: topBundleId ?? null,
+        count: createdRows.length,
+      });
     } catch (err) {
       logServerError('resources.create', err);
       res.status(500).json({

@@ -2,6 +2,7 @@ import { createClient } from '@supabase/supabase-js';
 import {
   buildLecturerCredentialPath,
   buildScholarStoragePath,
+  MAX_VIDEO_FILE_SIZE_BYTES,
   normalizeCourseEntries,
   normalizeUsername,
   toSyntheticEmail,
@@ -40,6 +41,8 @@ import {
   formatStorageUploadError,
   isNonAdminDirectoryProfile,
   isRlsStorageError,
+  isVideoUploadFile,
+  resolveBucketForUpload,
   resolveUploadContentType,
   type PeerRelationshipStatus,
   type StorageBucketName,
@@ -939,8 +942,20 @@ export async function uploadObjectWithRlsFallback(params: {
   file: File | Blob;
   contentType: string;
   upsert?: boolean;
-}): Promise<{ publicUrl: string }> {
-  const { bucket, storagePath, file, contentType, upsert = false } = params;
+}): Promise<{ publicUrl: string; bucket: StorageBucketName; contentType: string }> {
+  const { storagePath, file, upsert = false } = params;
+  const fileName = file instanceof File ? file.name : storagePath;
+  const normalizedContentType = resolveUploadContentType({
+    name: fileName,
+    type: params.contentType || (file instanceof File ? file.type : ''),
+  });
+  // Hard-route video files away from scholar-files so they never hit 415 InvalidMimeType.
+  const bucket: StorageBucketName =
+    params.bucket === 'scholar-files' &&
+    isVideoUploadFile({ name: fileName, type: normalizedContentType })
+      ? 'social-hub-files'
+      : params.bucket;
+
   const {
     data: { session },
   } = await supabase.auth.getSession();
@@ -951,7 +966,7 @@ export async function uploadObjectWithRlsFallback(params: {
   const { error: uploadError } = await supabase.storage
     .from(bucket)
     .upload(storagePath, file, {
-      contentType,
+      contentType: normalizedContentType,
       upsert,
       cacheControl: '3600',
     });
@@ -961,8 +976,17 @@ export async function uploadObjectWithRlsFallback(params: {
     if (!data?.publicUrl) {
       throw new Error(`Uploaded file to "${bucket}", but could not generate public URL.`);
     }
-    return { publicUrl: data.publicUrl };
+    return { publicUrl: data.publicUrl, bucket, contentType: normalizedContentType };
   }
+
+  const rawErrMeta = uploadError as {
+    statusCode?: string | number;
+    status?: number;
+    message: string;
+  };
+  let finalStatusCode: string | number | null =
+    rawErrMeta.statusCode ?? rawErrMeta.status ?? null;
+  let finalErrorMessage = uploadError.message;
 
   if (isRlsStorageError(uploadError.message)) {
     try {
@@ -971,35 +995,40 @@ export async function uploadObjectWithRlsFallback(params: {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${session.access_token}`,
-          'Content-Type': contentType,
+          'Content-Type': normalizedContentType,
         },
         body: file,
       });
       if (resp.ok) {
         const payload = (await resp.json().catch(() => ({}))) as { publicUrl?: string };
         if (payload.publicUrl) {
-          return { publicUrl: payload.publicUrl };
+          return { publicUrl: payload.publicUrl, bucket, contentType: normalizedContentType };
         }
         const { data } = supabase.storage.from(bucket).getPublicUrl(storagePath);
         if (data?.publicUrl) {
-          return { publicUrl: data.publicUrl };
+          return { publicUrl: data.publicUrl, bucket, contentType: normalizedContentType };
         }
       } else {
-        const payload = (await resp.json().catch(() => ({}))) as { error?: string };
+        const payload = (await resp.json().catch(() => ({}))) as {
+          error?: string;
+          statusCode?: number | string;
+        };
+        finalStatusCode = payload.statusCode ?? resp.status;
+        finalErrorMessage = payload.error || uploadError.message;
         console.error('[storage.upload.fallback] failed', {
           bucket,
           path: storagePath,
-          contentType,
-          status: resp.status,
-          error: payload.error || uploadError.message,
+          contentType: normalizedContentType,
+          statusCode: finalStatusCode,
+          message: finalErrorMessage,
         });
       }
     } catch (fallbackErr) {
       console.error('[storage.upload.fallback] network error', {
         bucket,
         path: storagePath,
-        contentType,
-        error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+        contentType: normalizedContentType,
+        message: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
       });
     }
   }
@@ -1007,13 +1036,15 @@ export async function uploadObjectWithRlsFallback(params: {
   console.error('[storage.upload] failed', {
     bucket,
     path: storagePath,
-    contentType,
-    error: uploadError.message,
+    contentType: normalizedContentType,
+    statusCode: finalStatusCode,
+    message: finalErrorMessage,
   });
   throw new Error(
-    formatStorageUploadError(bucket, uploadError.message, {
+    formatStorageUploadError(bucket, finalErrorMessage, {
       path: storagePath,
-      contentType,
+      contentType: normalizedContentType,
+      statusCode: finalStatusCode,
     })
   );
 }
@@ -1233,7 +1264,7 @@ const RESOURCE_SELECT_LEGACY =
   'id, title, hub_type, category, course_code, academic_year, media_url, video_url, playlist_items_json, thumbnail_url, duration_seconds, extracted_text, attachments_json, external_url, institution_tag, uploaded_by, contributor_id, origin_scope, approval_status, is_demo, program_id, institution_id, created_at';
 
 const RESOURCE_SELECT_FULL =
-  `${RESOURCE_SELECT_LEGACY}, submitted_by_user_id, submitted_by_role, reward_granted, file_sha256, source_type, file_size_bytes, is_paid, price_zmw`;
+  `${RESOURCE_SELECT_LEGACY}, submitted_by_user_id, submitted_by_role, reward_granted, upload_mode, bundle_id, file_count, file_sha256, source_type, file_size_bytes, is_paid, price_zmw`;
 
 const RESOURCE_SELECT_DASHBOARD_LEGACY =
   'id, title, hub_type, category, course_code, academic_year, media_url, external_url, attachments_json, institution_tag, duration_seconds, uploaded_by, contributor_id, origin_scope, approval_status, is_demo, program_id, institution_id, created_at';
@@ -1250,6 +1281,9 @@ function isMissingResourceTrackingColumnError(err: { code?: string; message?: st
     msg.includes('submitted_by_user_id') ||
     msg.includes('submitted_by_role') ||
     msg.includes('reward_granted') ||
+    msg.includes('upload_mode') ||
+    msg.includes('bundle_id') ||
+    msg.includes('file_count') ||
     msg.includes('file_sha256') ||
     msg.includes('source_type') ||
     msg.includes('file_size_bytes') ||
@@ -1494,7 +1528,7 @@ export async function uploadFileToScholarFiles(params: {
   institutionShortCode: string | null | undefined;
   courseCode: string;
 }): Promise<ResourceAttachment> {
-  const bucket = 'scholar-files';
+  const bucket = resolveBucketForUpload('file', params.file);
   const storagePath = buildScholarStoragePath(
     params.institutionShortCode,
     params.courseCode,
@@ -1523,7 +1557,13 @@ export async function uploadVideoToSocialHubFiles(params: {
   institutionShortCode: string | null | undefined;
   courseCode: string;
 }): Promise<ResourceAttachment> {
-  const bucket = 'social-hub-files';
+  if (params.file.size > MAX_VIDEO_FILE_SIZE_BYTES) {
+    throw new Error(
+      `"${params.file.name}" exceeds the 50 MB direct upload limit. Use the Large-File External Link tab instead.`
+    );
+  }
+
+  const bucket: StorageBucketName = 'social-hub-files';
   const storagePath = `videos/${buildScholarStoragePath(
     params.institutionShortCode,
     params.courseCode,
@@ -1556,7 +1596,7 @@ export async function uploadPdfToScholarFiles(params: {
   return uploaded.url;
 }
 
-export async function createStudyResource(params: {
+export interface CreateStudyResourceInput {
   title: string;
   hubType: HubType;
   category?: string | null;
@@ -1574,6 +1614,8 @@ export async function createStudyResource(params: {
   externalUrl?: string | null;
   sourceType?: ResourceSourceType | null;
   fileSizeBytes?: number | null;
+  storageBucket?: StorageBucketName | null;
+  mimeType?: string | null;
   isPaid?: boolean;
   priceZmw?: number | null;
   uploadedBy?: string | null;
@@ -1583,8 +1625,13 @@ export async function createStudyResource(params: {
   rewardGranted?: boolean;
   originScope?: OriginScope;
   approvalStatus?: ApprovalStatus;
+  uploadMode?: 'separate' | 'bundle';
+  bundleId?: string | null;
+  fileCount?: number;
   fileSha256?: string | null;
-}): Promise<Resource> {
+}
+
+function buildResourcePayloads(params: CreateStudyResourceInput) {
   const safeUserId =
     params.uploadedBy && params.uploadedBy !== ADMIN_SESSION_PROFILE_ID
       ? params.uploadedBy
@@ -1622,6 +1669,14 @@ export async function createStudyResource(params: {
     normalizedIsPaid && typeof params.priceZmw === 'number' && Number.isFinite(params.priceZmw) && params.priceZmw > 0
       ? Math.round(params.priceZmw * 100) / 100
       : null;
+  const normalizedUploadMode: 'separate' | 'bundle' =
+    params.uploadMode === 'bundle' ? 'bundle' : 'separate';
+  const normalizedBundleId =
+    normalizedUploadMode === 'bundle' && params.bundleId?.trim() ? params.bundleId.trim() : null;
+  const normalizedFileCount =
+    normalizedUploadMode === 'separate'
+      ? 1
+      : Math.max(1, Math.round(params.fileCount ?? (params.attachmentsJson?.length || 1)));
 
   const basePayload: Record<string, unknown> = {
     title: params.title.trim(),
@@ -1651,16 +1706,75 @@ export async function createStudyResource(params: {
     is_demo: false,
   };
 
+  const resolvedStorageBucket =
+    params.storageBucket ??
+    (params.sourceType === 'external_link'
+      ? null
+      : params.hubType === 'video'
+        ? 'social-hub-files'
+        : 'scholar-files');
+  const resolvedMimeType =
+    params.mimeType?.trim() || params.attachmentsJson?.[0]?.type || null;
+
   const fullPayload: Record<string, unknown> = {
     ...basePayload,
+    hub: params.hubType === 'video' ? 'video_hub' : 'file_hub',
     submitted_by_user_id: safeSubmittedByUserId,
     submitted_by_role: safeSubmittedByRole,
     reward_granted: params.rewardGranted === true ? true : false,
+    upload_mode: normalizedUploadMode,
+    bundle_id: normalizedBundleId,
+    file_count: normalizedFileCount,
+    ...(resolvedStorageBucket ? { storage_bucket: resolvedStorageBucket } : {}),
+    ...(resolvedMimeType ? { mime_type: resolvedMimeType } : {}),
     ...(params.sourceType ? { source_type: params.sourceType } : {}),
     ...(normalizedSizeBytes !== null ? { file_size_bytes: normalizedSizeBytes } : {}),
     ...(normalizedIsPaid ? { is_paid: true, price_zmw: normalizedPriceZmw } : { is_paid: false }),
     ...(cleanFileSha256 ? { file_sha256: cleanFileSha256 } : {}),
   };
+
+  return {
+    basePayload,
+    fullPayload,
+    safeSubmittedByUserId,
+    safeSubmittedByRole,
+    cleanFileSha256,
+    normalizedSizeBytes,
+    normalizedIsPaid,
+    normalizedPriceZmw,
+    normalizedUploadMode,
+    normalizedBundleId,
+    normalizedFileCount,
+  };
+}
+
+function hydrateCreatedResource(
+  raw: Record<string, unknown>,
+  params: CreateStudyResourceInput,
+  meta: ReturnType<typeof buildResourcePayloads>
+): Resource {
+  const row = raw as unknown as Resource;
+  return {
+    ...row,
+    submitted_by_user_id: row.submitted_by_user_id ?? meta.safeSubmittedByUserId,
+    submitted_by_role: row.submitted_by_role ?? meta.safeSubmittedByRole,
+    file_sha256: row.file_sha256 ?? meta.cleanFileSha256,
+    source_type: row.source_type ?? params.sourceType ?? null,
+    file_size_bytes: row.file_size_bytes ?? meta.normalizedSizeBytes,
+    is_paid: row.is_paid ?? meta.normalizedIsPaid,
+    price_zmw: row.price_zmw ?? meta.normalizedPriceZmw,
+    upload_mode: row.upload_mode ?? meta.normalizedUploadMode,
+    bundle_id: row.bundle_id !== undefined ? row.bundle_id : meta.normalizedBundleId,
+    file_count: row.file_count ?? meta.normalizedFileCount,
+    reward_granted:
+      typeof row.reward_granted === 'boolean'
+        ? row.reward_granted
+        : params.rewardGranted === true,
+  };
+}
+
+export async function createStudyResource(params: CreateStudyResourceInput): Promise<Resource> {
+  const meta = buildResourcePayloads(params);
 
   let data: Record<string, unknown> | null = null;
   let error: { code?: string; message?: string } | null = null;
@@ -1673,7 +1787,7 @@ export async function createStudyResource(params: {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
-      body: JSON.stringify(fullPayload),
+      body: JSON.stringify(meta.fullPayload),
     });
 
     const resJson = (await serverRes.json().catch(() => ({}))) as {
@@ -1700,7 +1814,7 @@ export async function createStudyResource(params: {
 
     const fallbackRes = await supabase
       .from('resources')
-      .insert(basePayload)
+      .insert(meta.basePayload)
       .select(RESOURCE_SELECT_MINIMAL)
       .single();
     data = (fallbackRes.data as unknown as Record<string, unknown> | null) ?? null;
@@ -1721,33 +1835,111 @@ export async function createStudyResource(params: {
   }
 
   invalidateClientCache('resources:');
-  const created = {
-    ...(data as unknown as Resource),
-    submitted_by_user_id:
-      (data as unknown as Resource).submitted_by_user_id ?? safeSubmittedByUserId,
-    submitted_by_role:
-      (data as unknown as Resource).submitted_by_role ?? safeSubmittedByRole,
-    file_sha256: (data as unknown as Resource).file_sha256 ?? cleanFileSha256,
-    source_type: (data as unknown as Resource).source_type ?? params.sourceType ?? null,
-    file_size_bytes:
-      (data as unknown as Resource).file_size_bytes ?? normalizedSizeBytes,
-    is_paid: (data as unknown as Resource).is_paid ?? normalizedIsPaid,
-    price_zmw: (data as unknown as Resource).price_zmw ?? normalizedPriceZmw,
-    reward_granted:
-      typeof (data as unknown as Resource).reward_granted === 'boolean'
-        ? (data as unknown as Resource).reward_granted
-        : params.rewardGranted === true,
-  };
+  const created = hydrateCreatedResource(data, params, meta);
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
       new CustomEvent('myscholar:resources-updated', {
-        detail: { resource: created, hubType: created.hub_type ?? params.hubType },
+        detail: {
+          resource: created,
+          resources: [created],
+          hubType: created.hub_type ?? params.hubType,
+        },
       })
     );
   }
 
   return created;
+}
+
+export async function createStudyResourcesBatch(params: {
+  uploadMode: 'separate' | 'bundle';
+  bundleId?: string | null;
+  items: CreateStudyResourceInput[];
+}): Promise<Resource[]> {
+  if (!params.items.length) {
+    throw new Error('At least one file or link is required.');
+  }
+
+  const built = params.items.map((item) => ({
+    item,
+    meta: buildResourcePayloads({
+      ...item,
+      uploadMode: params.uploadMode,
+      bundleId: params.uploadMode === 'bundle' ? (params.bundleId ?? item.bundleId ?? null) : null,
+    }),
+  }));
+
+  let rawRows: Array<Record<string, unknown>> = [];
+
+  try {
+    const token = await getSupabaseAccessToken();
+    const serverRes = await fetch('/api/resources', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        upload_mode: params.uploadMode,
+        bundle_id: params.uploadMode === 'bundle' ? (params.bundleId ?? null) : null,
+        items: built.map((entry) => entry.meta.fullPayload),
+      }),
+    });
+
+    const resJson = (await serverRes.json().catch(() => ({}))) as {
+      resources?: Resource[];
+      resource?: Resource;
+      error?: string;
+    };
+
+    if (serverRes.ok && Array.isArray(resJson.resources) && resJson.resources.length > 0) {
+      rawRows = resJson.resources as unknown as Array<Record<string, unknown>>;
+    } else if (serverRes.ok && resJson.resource) {
+      rawRows = [resJson.resource as unknown as Record<string, unknown>];
+    } else {
+      throw new Error(
+        resJson.error || `Failed to save study resources (HTTP ${serverRes.status}).`
+      );
+    }
+  } catch (apiErr) {
+    const isNetworkError =
+      apiErr instanceof TypeError &&
+      /fetch|network/i.test(apiErr.message || '');
+    if (!isNetworkError) {
+      throw apiErr instanceof Error ? apiErr : new Error('Failed to save study resources.');
+    }
+
+    const fallbackRes = await supabase
+      .from('resources')
+      .insert(built.map((entry) => entry.meta.basePayload))
+      .select(RESOURCE_SELECT_MINIMAL);
+
+    if (fallbackRes.error || !Array.isArray(fallbackRes.data)) {
+      throw new Error(fallbackRes.error?.message || 'Failed to save study resources.');
+    }
+    rawRows = fallbackRes.data as unknown as Array<Record<string, unknown>>;
+  }
+
+  invalidateClientCache('resources:');
+  const createdList = rawRows.map((row, idx) => {
+    const source = built[idx] ?? built[0];
+    return hydrateCreatedResource(row, source.item, source.meta);
+  });
+
+  if (typeof window !== 'undefined' && createdList[0]) {
+    window.dispatchEvent(
+      new CustomEvent('myscholar:resources-updated', {
+        detail: {
+          resource: createdList[0],
+          resources: createdList,
+          hubType: createdList[0].hub_type ?? params.items[0].hubType,
+        },
+      })
+    );
+  }
+
+  return createdList;
 }
 
 export interface SignedResourceAccessResponse {
@@ -3703,7 +3895,7 @@ export async function fetchAdminOverview(adminToken: string): Promise<AdminOverv
 export async function fetchSignedCredentialUrl(
   adminToken: string,
   docUrlOrPath: string,
-  bucket?: 'lecturer-credentials' | 'scholar-files'
+  bucket?: 'lecturer-credentials' | 'scholar-files' | 'social-hub-files'
 ): Promise<string> {
   const res = await resilientFetch('/api/admin/signed-doc-url', {
     method: 'POST',
@@ -3834,6 +4026,7 @@ export async function decideResourceContribution(
   resource: Resource;
   rewardedProfile: Profile | null;
   daysAwarded: number;
+  bundleAlreadyRewarded?: boolean;
 }> {
   const res = await fetch(`/api/admin/resources/${encodeURIComponent(resourceId)}/decision`, {
     method: 'POST',
@@ -3847,6 +4040,7 @@ export async function decideResourceContribution(
     resource?: Resource;
     rewardedProfile?: Profile | null;
     daysAwarded?: number;
+    bundleAlreadyRewarded?: boolean;
     error?: string;
   };
   if (!res.ok || !data.resource) {
@@ -3854,6 +4048,46 @@ export async function decideResourceContribution(
   }
   return {
     resource: data.resource,
+    rewardedProfile: data.rewardedProfile ?? null,
+    daysAwarded: typeof data.daysAwarded === 'number' ? data.daysAwarded : 0,
+    bundleAlreadyRewarded: Boolean(data.bundleAlreadyRewarded),
+  };
+}
+
+export async function decideResourceBundleContribution(
+  adminToken: string,
+  bundleId: string,
+  decision: 'approve' | 'reject'
+): Promise<{
+  bundleId: string;
+  resources: Resource[];
+  rewardedProfile: Profile | null;
+  daysAwarded: number;
+}> {
+  const res = await fetch(
+    `/api/admin/resources/bundle/${encodeURIComponent(bundleId)}/decision`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ decision }),
+    }
+  );
+  const data = (await res.json()) as {
+    bundleId?: string;
+    resources?: Resource[];
+    rewardedProfile?: Profile | null;
+    daysAwarded?: number;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to process bundle decision.');
+  }
+  return {
+    bundleId: data.bundleId ?? bundleId,
+    resources: Array.isArray(data.resources) ? data.resources : [],
     rewardedProfile: data.rewardedProfile ?? null,
     daysAwarded: typeof data.daysAwarded === 'number' ? data.daysAwarded : 0,
   };
