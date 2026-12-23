@@ -1,4 +1,4 @@
-const CACHE_NAME = 'myscholar-pwa-cache-v7';
+const CACHE_NAME = 'myscholar-pwa-cache-v8';
 const OFFLINE_URL = '/offline.html';
 const PRECACHE_ASSETS = [
   OFFLINE_URL,
@@ -49,11 +49,17 @@ function shouldBypassCache(request, url) {
     return true;
   }
 
-  // NEVER cache Digital Asset Links, auth paths, or the service worker script itself
+  // NEVER cache Digital Asset Links, auth paths, dev/Vite modules, or the service worker script itself
   if (
     p.startsWith('/.well-known/') ||
     p === '/sw.js' ||
-    p.includes('/auth/')
+    p.includes('/auth/') ||
+    p.startsWith('/src/') ||
+    p.startsWith('/@vite/') ||
+    p.startsWith('/@fs/') ||
+    p.startsWith('/@id/') ||
+    p === '/@react-refresh' ||
+    p.startsWith('/node_modules/')
   ) {
     return true;
   }

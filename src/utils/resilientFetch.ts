@@ -99,10 +99,35 @@ export async function resilientFetch(
     }
 
     try {
-      return await fetch(input, {
+      const response = await fetch(input, {
         ...init,
         signal: controller.signal,
       });
+      if (response.status === 402 && typeof window !== 'undefined') {
+        const urlStr =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.pathname
+              : input.url;
+        if (urlStr.includes('/api/')) {
+          void response
+            .clone()
+            .json()
+            .then((body: { error?: string; redirectTab?: string } | null) => {
+              if (
+                body?.error === 'SUBSCRIPTION_EXPIRED' ||
+                body?.redirectTab === 'payments'
+              ) {
+                window.dispatchEvent(new CustomEvent('myscholar:subscription-expired'));
+              }
+            })
+            .catch(() => {
+              // Ignore non-JSON 402 bodies
+            });
+        }
+      }
+      return response;
     } catch (err) {
       // Do not retry if caller explicitly cancelled their own AbortSignal
       if (externalSignal?.aborted && !timedOut) {

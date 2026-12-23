@@ -330,41 +330,8 @@ export function useAccessState(
 
     window.addEventListener('myscholar:subscription-expired', handleExpiredEvent);
 
-    // Intercept same-origin /api/* 402 SUBSCRIPTION_EXPIRED responses so every protected route
-    // automatically engages the payments-only lock without modifying every individual fetch call.
-    const originalFetch = window.fetch.bind(window);
-    window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-      const response = await originalFetch(input, init);
-      if (response.status === 402) {
-        const urlStr =
-          typeof input === 'string'
-            ? input
-            : input instanceof URL
-              ? input.pathname
-              : input.url;
-        if (urlStr.includes('/api/')) {
-          void response
-            .clone()
-            .json()
-            .then((body: { error?: string; redirectTab?: string } | null) => {
-              if (
-                body?.error === 'SUBSCRIPTION_EXPIRED' ||
-                body?.redirectTab === 'payments'
-              ) {
-                window.dispatchEvent(new CustomEvent('myscholar:subscription-expired'));
-              }
-            })
-            .catch(() => {
-              // ignore non-JSON 402 bodies
-            });
-        }
-      }
-      return response;
-    };
-
     return () => {
       window.removeEventListener('myscholar:subscription-expired', handleExpiredEvent);
-      window.fetch = originalFetch;
     };
   }, [profile?.id, profile?.role, refresh]);
 
