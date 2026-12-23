@@ -47,16 +47,35 @@ export function resolveUploadContentType(file: {
   return rawType || 'application/octet-stream';
 }
 
+export const ALLOWED_STORAGE_BUCKETS: ReadonlyArray<StorageBucketName> = [
+  'scholar-files',
+  'social-hub-files',
+  'lecturer-credentials',
+];
+
+export function isRlsStorageError(errorMessage?: string | null): boolean {
+  const msg = String(errorMessage ?? '').toLowerCase();
+  return (
+    msg.includes('row-level security') ||
+    msg.includes('violates row-level security') ||
+    msg.includes('42501') ||
+    msg.includes('new row violates')
+  );
+}
+
 export function formatStorageUploadError(
   bucket: string,
   errorMessage?: string | null,
   details?: { path?: string; contentType?: string }
 ): string {
   const message = (errorMessage ?? '').trim() || 'Unknown storage error';
+  const rlsHint = isRlsStorageError(message)
+    ? ' — Storage RLS policy blocked this upload. Run supabase/migrations/20261223010000_storage_buckets_and_rls.sql in Supabase SQL Editor.'
+    : '';
   if (details?.path || details?.contentType) {
-    return `Storage upload failed { bucket: "${bucket}", path: "${details.path ?? ''}", contentType: "${details.contentType ?? ''}", message: "${message}" }`;
+    return `Storage upload failed { bucket: "${bucket}", path: "${details.path ?? ''}", contentType: "${details.contentType ?? ''}", message: "${message}" }${rlsHint}`;
   }
-  return `Storage upload to "${bucket}" failed: ${message}`;
+  return `Storage upload to "${bucket}" failed: ${message}${rlsHint}`;
 }
 
 export function isNonAdminDirectoryProfile(

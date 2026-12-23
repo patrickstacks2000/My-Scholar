@@ -733,6 +733,148 @@ async function startServer() {
     }
   });
 
+  // Authenticated binary upload fallback for scholar-files, social-hub-files, and lecturer-credentials.
+  // Validates caller identity, bucket allowlist, path safety, size cap, and MIME type before writing.
+  app.post(
+    '/api/storage/upload',
+    express.raw({ type: '*/*', limit: '55mb' }),
+    async (req: Request, res: Response) => {
+      const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+      if (!identity.valid || !identity.userId) {
+        res.status(401).json({ error: 'Authentication required before uploading files.' });
+        return;
+      }
+
+      const bucket = String(req.query.bucket ?? '').trim();
+      if (
+        bucket !== 'scholar-files' &&
+        bucket !== 'social-hub-files' &&
+        bucket !== 'lecturer-credentials'
+      ) {
+        res.status(400).json({ error: 'Invalid storage bucket.' });
+        return;
+      }
+
+      const rawPath = String(req.query.path ?? '').trim();
+      if (
+        !rawPath ||
+        rawPath.length > 512 ||
+        rawPath.startsWith('/') ||
+        rawPath.includes('..') ||
+        rawPath.includes('\\') ||
+        rawPath.includes('//') ||
+        !/^[A-Za-z0-9._\-/()]+$/.test(rawPath)
+      ) {
+        res.status(400).json({ error: 'Invalid storage object path.' });
+        return;
+      }
+
+      if (bucket === 'lecturer-credentials' && !rawPath.startsWith(`${identity.userId}/`)) {
+        res.status(403).json({
+          error: 'Credential uploads must be stored inside your own account folder.',
+        });
+        return;
+      }
+
+      const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (bodyBuf.length === 0) {
+        res.status(400).json({ error: 'Upload payload is empty.' });
+        return;
+      }
+
+      const maxBytes = bucket === 'lecturer-credentials' ? 10 * 1024 * 1024 : 50 * 1024 * 1024;
+      if (bodyBuf.length > maxBytes) {
+        res.status(413).json({
+          error: `File exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB upload limit.`,
+        });
+        return;
+      }
+
+      const contentType =
+        String(req.headers['content-type'] ?? '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase() || 'application/octet-stream';
+
+      const blockedMimeTypes = new Set([
+        'text/html',
+        'application/xhtml+xml',
+        'image/svg+xml',
+        'application/javascript',
+        'text/javascript',
+        'application/x-sh',
+        'application/x-msdownload',
+      ]);
+      if (blockedMimeTypes.has(contentType)) {
+        res.status(400).json({ error: `File type "${contentType}" is not permitted.` });
+        return;
+      }
+
+      const upsert = String(req.query.upsert ?? 'false').toLowerCase() === 'true';
+      const { key, usingServiceRole } = getSupabaseServerKey();
+      const callerBearer = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim();
+      const encodedPath = rawPath
+        .split('/')
+        .map((segment) => encodeURIComponent(segment))
+        .join('/');
+
+      try {
+        const upstream = await fetch(
+          `${SUPABASE_URL}/storage/v1/object/${bucket}/${encodedPath}`,
+          {
+            method: 'POST',
+            headers: {
+              apikey: usingServiceRole ? key : SUPABASE_PUBLISHABLE_KEY,
+              Authorization: `Bearer ${usingServiceRole ? key : callerBearer}`,
+              'Content-Type': contentType,
+              'x-upsert': upsert ? 'true' : 'false',
+              'cache-control': '3600',
+            },
+            body: new Uint8Array(bodyBuf),
+            signal: AbortSignal.timeout(75_000),
+          }
+        );
+
+        if (!upstream.ok) {
+          const errText = await upstream.text().catch(() => '');
+          let message = errText || `Storage upload failed (${upstream.status})`;
+          try {
+            const parsed = JSON.parse(errText) as { message?: string; error?: string };
+            message = parsed.message || parsed.error || message;
+          } catch {
+            // Keep raw text message
+          }
+          logServerError('storage.upload', new Error(`[${bucket}/${rawPath}] ${message}`));
+          res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 500).json({
+            error: message,
+            bucket,
+            path: rawPath,
+            contentType,
+            usingServiceRole,
+          });
+          return;
+        }
+
+        const publicUrl = `${SUPABASE_URL}/storage/v1/object/public/${bucket}/${encodedPath}`;
+        res.json({
+          ok: true,
+          bucket,
+          path: rawPath,
+          contentType,
+          publicUrl,
+        });
+      } catch (err) {
+        logServerError('storage.upload', err);
+        res.status(502).json({
+          error: 'Unable to upload file to storage right now. Please try again.',
+          bucket,
+          path: rawPath,
+          contentType,
+        });
+      }
+    }
+  );
+
   app.use(
     express.json({
       limit: '100mb',

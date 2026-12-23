@@ -39,8 +39,10 @@ import {
   derivePeerRelationshipStatus,
   formatStorageUploadError,
   isNonAdminDirectoryProfile,
+  isRlsStorageError,
   resolveUploadContentType,
   type PeerRelationshipStatus,
+  type StorageBucketName,
 } from '../utils/fileTypes';
 import type {
   CommissionLedgerEntry,
@@ -931,40 +933,107 @@ export async function fetchInstitutionsAndPrograms(options?: {
   );
 }
 
+export async function uploadObjectWithRlsFallback(params: {
+  bucket: StorageBucketName;
+  storagePath: string;
+  file: File | Blob;
+  contentType: string;
+  upsert?: boolean;
+}): Promise<{ publicUrl: string }> {
+  const { bucket, storagePath, file, contentType, upsert = false } = params;
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+  if (!session?.access_token) {
+    throw new Error('Your session expired. Please sign in again before uploading.');
+  }
+
+  const { error: uploadError } = await supabase.storage
+    .from(bucket)
+    .upload(storagePath, file, {
+      contentType,
+      upsert,
+      cacheControl: '3600',
+    });
+
+  if (!uploadError) {
+    const { data } = supabase.storage.from(bucket).getPublicUrl(storagePath);
+    if (!data?.publicUrl) {
+      throw new Error(`Uploaded file to "${bucket}", but could not generate public URL.`);
+    }
+    return { publicUrl: data.publicUrl };
+  }
+
+  if (isRlsStorageError(uploadError.message)) {
+    try {
+      const url = `/api/storage/upload?bucket=${encodeURIComponent(bucket)}&path=${encodeURIComponent(storagePath)}&upsert=${upsert ? 'true' : 'false'}`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': contentType,
+        },
+        body: file,
+      });
+      if (resp.ok) {
+        const payload = (await resp.json().catch(() => ({}))) as { publicUrl?: string };
+        if (payload.publicUrl) {
+          return { publicUrl: payload.publicUrl };
+        }
+        const { data } = supabase.storage.from(bucket).getPublicUrl(storagePath);
+        if (data?.publicUrl) {
+          return { publicUrl: data.publicUrl };
+        }
+      } else {
+        const payload = (await resp.json().catch(() => ({}))) as { error?: string };
+        console.error('[storage.upload.fallback] failed', {
+          bucket,
+          path: storagePath,
+          contentType,
+          status: resp.status,
+          error: payload.error || uploadError.message,
+        });
+      }
+    } catch (fallbackErr) {
+      console.error('[storage.upload.fallback] network error', {
+        bucket,
+        path: storagePath,
+        contentType,
+        error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+      });
+    }
+  }
+
+  console.error('[storage.upload] failed', {
+    bucket,
+    path: storagePath,
+    contentType,
+    error: uploadError.message,
+  });
+  throw new Error(
+    formatStorageUploadError(bucket, uploadError.message, {
+      path: storagePath,
+      contentType,
+    })
+  );
+}
+
 export async function uploadLecturerCredentialDoc(params: {
   userId: string;
   file: File;
 }): Promise<{ docUrl: string; docName: string }> {
   const storagePath = buildLecturerCredentialPath(params.userId, params.file.name);
   const contentType = resolveUploadContentType(params.file);
-  const { error: uploadError } = await supabase.storage
-    .from('lecturer-credentials')
-    .upload(storagePath, params.file, {
-      contentType,
-      upsert: true,
-    });
-
-  if (uploadError) {
-    console.error('[storage.upload] failed', {
-      bucket: 'lecturer-credentials',
-      path: storagePath,
-      contentType,
-      error: uploadError.message,
-    });
-    throw new Error(
-      formatStorageUploadError('lecturer-credentials', uploadError.message, {
-        path: storagePath,
-        contentType,
-      })
-    );
-  }
-
-  const { data } = supabase.storage
-    .from('lecturer-credentials')
-    .getPublicUrl(storagePath);
+  const { publicUrl } = await uploadObjectWithRlsFallback({
+    bucket: 'lecturer-credentials',
+    storagePath,
+    file: params.file,
+    contentType,
+    upsert: true,
+  });
 
   return {
-    docUrl: data?.publicUrl || storagePath,
+    docUrl: publicUrl || storagePath,
     docName: params.file.name,
   };
 }
@@ -1433,36 +1502,17 @@ export async function uploadFileToScholarFiles(params: {
   );
 
   const contentType = resolveUploadContentType(params.file);
-  const { error: uploadError } = await supabase.storage
-    .from(bucket)
-    .upload(storagePath, params.file, {
-      contentType,
-      upsert: false,
-    });
-
-  if (uploadError) {
-    console.error('[storage.upload] failed', {
-      bucket,
-      path: storagePath,
-      contentType,
-      error: uploadError.message,
-    });
-    throw new Error(
-      formatStorageUploadError(bucket, uploadError.message, {
-        path: storagePath,
-        contentType,
-      })
-    );
-  }
-
-  const { data } = supabase.storage.from(bucket).getPublicUrl(storagePath);
-  if (!data?.publicUrl) {
-    throw new Error(`Uploaded file to "${bucket}", but could not generate public URL.`);
-  }
+  const { publicUrl } = await uploadObjectWithRlsFallback({
+    bucket,
+    storagePath,
+    file: params.file,
+    contentType,
+    upsert: false,
+  });
 
   return {
     name: params.file.name,
-    url: data.publicUrl,
+    url: publicUrl,
     type: contentType,
     size_bytes: params.file.size,
   };
@@ -1481,36 +1531,17 @@ export async function uploadVideoToSocialHubFiles(params: {
   )}`;
 
   const contentType = resolveUploadContentType(params.file);
-  const { error: uploadError } = await supabase.storage
-    .from(bucket)
-    .upload(storagePath, params.file, {
-      contentType,
-      upsert: false,
-    });
-
-  if (uploadError) {
-    console.error('[storage.upload] failed', {
-      bucket,
-      path: storagePath,
-      contentType,
-      error: uploadError.message,
-    });
-    throw new Error(
-      formatStorageUploadError(bucket, uploadError.message, {
-        path: storagePath,
-        contentType,
-      })
-    );
-  }
-
-  const { data } = supabase.storage.from(bucket).getPublicUrl(storagePath);
-  if (!data?.publicUrl) {
-    throw new Error(`Uploaded video to "${bucket}", but could not generate public URL.`);
-  }
+  const { publicUrl } = await uploadObjectWithRlsFallback({
+    bucket,
+    storagePath,
+    file: params.file,
+    contentType,
+    upsert: false,
+  });
 
   return {
     name: params.file.name,
-    url: data.publicUrl,
+    url: publicUrl,
     type: contentType,
     size_bytes: params.file.size,
   };
@@ -4321,35 +4352,16 @@ export async function uploadSocialHubFile(
   const sanitizedName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_');
   const storagePath = `${userId}/${Date.now()}_${sanitizedName}`;
   const contentType = resolveUploadContentType(file);
-  const { error: uploadError } = await supabase.storage
-    .from(bucket)
-    .upload(storagePath, file, {
-      contentType,
-      upsert: false,
-    });
-
-  if (uploadError) {
-    console.error('[storage.upload] failed', {
-      bucket,
-      path: storagePath,
-      contentType,
-      error: uploadError.message,
-    });
-    throw new Error(
-      formatStorageUploadError(bucket, uploadError.message, {
-        path: storagePath,
-        contentType,
-      })
-    );
-  }
-
-  const { data } = supabase.storage.from(bucket).getPublicUrl(storagePath);
-  if (!data?.publicUrl) {
-    throw new Error(`File uploaded to "${bucket}", but could not retrieve public URL.`);
-  }
+  const { publicUrl } = await uploadObjectWithRlsFallback({
+    bucket,
+    storagePath,
+    file,
+    contentType,
+    upsert: false,
+  });
 
   return {
-    url: data.publicUrl,
+    url: publicUrl,
     name: file.name,
     type: contentType,
   };

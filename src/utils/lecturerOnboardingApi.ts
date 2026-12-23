@@ -1,4 +1,8 @@
-import { getSupabaseAccessToken, supabase } from '../lib/supabase';
+import {
+  getSupabaseAccessToken,
+  supabase,
+  uploadObjectWithRlsFallback,
+} from '../lib/supabase';
 import type { Profile } from './academic';
 import type {
   AiScreeningResult,
@@ -12,7 +16,7 @@ import {
 } from './lecturerOnboarding';
 import { cachedAsync, invalidateClientCache, setClientCacheValue } from './clientCache';
 import { resilientFetch, toFriendlyFetchError } from './resilientFetch';
-import { formatStorageUploadError, resolveUploadContentType } from './fileTypes';
+import { resolveUploadContentType } from './fileTypes';
 
 async function getAccessToken(): Promise<string> {
   const token = await getSupabaseAccessToken();
@@ -289,17 +293,13 @@ export async function uploadLecturerProofFile(params: {
   const objectPath = `${params.userId}/${Date.now()}_${safeName}`;
   try {
     const contentType = resolveUploadContentType(params.file);
-    const { error } = await supabase.storage
-      .from('lecturer-credentials')
-      .upload(objectPath, params.file, {
-        cacheControl: '3600',
-        upsert: true,
-        contentType,
-      });
-
-    if (error) {
-      throw new Error(formatStorageUploadError('lecturer-credentials', error.message));
-    }
+    await uploadObjectWithRlsFallback({
+      bucket: 'lecturer-credentials',
+      storagePath: objectPath,
+      file: params.file,
+      contentType,
+      upsert: true,
+    });
     return { path: objectPath, name: params.file.name };
   } catch (uploadErr) {
     throw toFriendlyFetchError(

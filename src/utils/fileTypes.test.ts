@@ -4,6 +4,7 @@ import {
   derivePeerRelationshipStatus,
   formatStorageUploadError,
   isNonAdminDirectoryProfile,
+  isRlsStorageError,
   resolveBucketForHubType,
   resolveUploadContentType,
 } from './fileTypes.ts';
@@ -118,4 +119,18 @@ test('derivePeerRelationshipStatus returns none, pending_sent, pending_received,
     'accepted'
   );
   assert.equal(derivePeerRelationshipStatus([], me, me), 'none');
+});
+
+test('isRlsStorageError detects RLS violations and appends migration hint', () => {
+  assert.equal(isRlsStorageError('new row violates row-level security policy'), true);
+  assert.equal(isRlsStorageError('permission denied (42501)'), true);
+  assert.equal(isRlsStorageError('mime type not supported'), false);
+
+  const formatted = formatStorageUploadError(
+    'scholar-files',
+    'new row violates row-level security policy',
+    { path: 'UNZA/CS101/file.pdf', contentType: 'application/pdf' }
+  );
+  assert.match(formatted, /scholar-files/);
+  assert.match(formatted, /20261223010000_storage_buckets_and_rls\.sql/);
 });
