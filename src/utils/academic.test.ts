@@ -232,6 +232,10 @@ test('buildScholarStoragePath and buildLecturerCredentialPath format bucket path
   const path = buildScholarStoragePath('UNZA', 'ec201', 'Microeconomics Paper 2024.pdf', 1700000000000);
   assert.equal(path, 'UNZA/EC201/1700000000000_Microeconomics_Paper_2024.pdf');
   assert.equal(
+    buildScholarStoragePath('Other', '', 'demo video.mp4', 1798000000000),
+    'OTHER/1798000000000_demo_video.mp4'
+  );
+  assert.equal(
     buildLecturerCredentialPath('user-123', 'PhD Certificate Final.pdf'),
     'user-123/PhD_Certificate_Final.pdf'
   );

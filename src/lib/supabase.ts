@@ -42,6 +42,7 @@ import {
   isNonAdminDirectoryProfile,
   isRlsStorageError,
   isVideoUploadFile,
+  normalizeStorageObjectPath,
   resolveBucketForUpload,
   resolveUploadContentType,
   type PeerRelationshipStatus,
@@ -942,8 +943,9 @@ export async function uploadObjectWithRlsFallback(params: {
   file: File | Blob;
   contentType: string;
   upsert?: boolean;
-}): Promise<{ publicUrl: string; bucket: StorageBucketName; contentType: string }> {
-  const { storagePath, file, upsert = false } = params;
+}): Promise<{ publicUrl: string; bucket: StorageBucketName; contentType: string; storagePath: string }> {
+  const { file, upsert = false } = params;
+  const storagePath = normalizeStorageObjectPath(params.storagePath);
   const fileName = file instanceof File ? file.name : storagePath;
   const normalizedContentType = resolveUploadContentType({
     name: fileName,
@@ -955,6 +957,12 @@ export async function uploadObjectWithRlsFallback(params: {
     isVideoUploadFile({ name: fileName, type: normalizedContentType })
       ? 'social-hub-files'
       : params.bucket;
+  let projectHost = SUPABASE_URL;
+  try {
+    projectHost = new URL(SUPABASE_URL).host;
+  } catch {
+    // keep raw SUPABASE_URL
+  }
 
   const {
     data: { session },
@@ -976,16 +984,19 @@ export async function uploadObjectWithRlsFallback(params: {
     if (!data?.publicUrl) {
       throw new Error(`Uploaded file to "${bucket}", but could not generate public URL.`);
     }
-    return { publicUrl: data.publicUrl, bucket, contentType: normalizedContentType };
+    return { publicUrl: data.publicUrl, bucket, contentType: normalizedContentType, storagePath };
   }
 
   const rawErrMeta = uploadError as {
     statusCode?: string | number;
     status?: number;
+    error?: string;
+    name?: string;
     message: string;
   };
   let finalStatusCode: string | number | null =
     rawErrMeta.statusCode ?? rawErrMeta.status ?? null;
+  let finalErrorName: string | null = rawErrMeta.error ?? rawErrMeta.name ?? null;
   let finalErrorMessage = uploadError.message;
 
   if (isRlsStorageError(uploadError.message)) {
@@ -993,6 +1004,7 @@ export async function uploadObjectWithRlsFallback(params: {
       const url = `/api/storage/upload?bucket=${encodeURIComponent(bucket)}&path=${encodeURIComponent(storagePath)}&upsert=${upsert ? 'true' : 'false'}`;
       const resp = await fetch(url, {
         method: 'POST',
+        cache: 'no-store',
         headers: {
           Authorization: `Bearer ${session.access_token}`,
           'Content-Type': normalizedContentType,
@@ -1002,32 +1014,39 @@ export async function uploadObjectWithRlsFallback(params: {
       if (resp.ok) {
         const payload = (await resp.json().catch(() => ({}))) as { publicUrl?: string };
         if (payload.publicUrl) {
-          return { publicUrl: payload.publicUrl, bucket, contentType: normalizedContentType };
+          return { publicUrl: payload.publicUrl, bucket, contentType: normalizedContentType, storagePath };
         }
         const { data } = supabase.storage.from(bucket).getPublicUrl(storagePath);
         if (data?.publicUrl) {
-          return { publicUrl: data.publicUrl, bucket, contentType: normalizedContentType };
+          return { publicUrl: data.publicUrl, bucket, contentType: normalizedContentType, storagePath };
         }
       } else {
         const payload = (await resp.json().catch(() => ({}))) as {
           error?: string;
+          message?: string;
           statusCode?: number | string;
         };
         finalStatusCode = payload.statusCode ?? resp.status;
-        finalErrorMessage = payload.error || uploadError.message;
+        finalErrorName = payload.error ?? finalErrorName;
+        finalErrorMessage = payload.message || payload.error || uploadError.message;
         console.error('[storage.upload.fallback] failed', {
           bucket,
+          project: projectHost,
           path: storagePath,
           contentType: normalizedContentType,
           statusCode: finalStatusCode,
+          error: finalErrorName,
           message: finalErrorMessage,
         });
       }
     } catch (fallbackErr) {
       console.error('[storage.upload.fallback] network error', {
         bucket,
+        project: projectHost,
         path: storagePath,
         contentType: normalizedContentType,
+        statusCode: finalStatusCode,
+        error: fallbackErr instanceof Error ? fallbackErr.name : 'NetworkError',
         message: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
       });
     }
@@ -1035,16 +1054,20 @@ export async function uploadObjectWithRlsFallback(params: {
 
   console.error('[storage.upload] failed', {
     bucket,
+    project: projectHost,
     path: storagePath,
     contentType: normalizedContentType,
     statusCode: finalStatusCode,
+    error: finalErrorName,
     message: finalErrorMessage,
   });
   throw new Error(
     formatStorageUploadError(bucket, finalErrorMessage, {
+      project: projectHost,
       path: storagePath,
       contentType: normalizedContentType,
       statusCode: finalStatusCode,
+      error: finalErrorName,
     })
   );
 }
@@ -1529,14 +1552,16 @@ export async function uploadFileToScholarFiles(params: {
   courseCode: string;
 }): Promise<ResourceAttachment> {
   const bucket = resolveBucketForUpload('file', params.file);
-  const storagePath = buildScholarStoragePath(
-    params.institutionShortCode,
-    params.courseCode,
-    params.file.name
+  const storagePath = normalizeStorageObjectPath(
+    buildScholarStoragePath(
+      params.institutionShortCode,
+      params.courseCode,
+      params.file.name
+    )
   );
 
   const contentType = resolveUploadContentType(params.file);
-  const { publicUrl } = await uploadObjectWithRlsFallback({
+  const { publicUrl, storagePath: finalPath } = await uploadObjectWithRlsFallback({
     bucket,
     storagePath,
     file: params.file,
@@ -1547,7 +1572,7 @@ export async function uploadFileToScholarFiles(params: {
   return {
     name: params.file.name,
     url: publicUrl,
-    storage_path: storagePath,
+    storage_path: finalPath,
     type: contentType,
     size_bytes: params.file.size,
   };
@@ -1565,14 +1590,16 @@ export async function uploadVideoToSocialHubFiles(params: {
   }
 
   const bucket: StorageBucketName = 'social-hub-files';
-  const storagePath = `videos/${buildScholarStoragePath(
-    params.institutionShortCode,
-    params.courseCode,
-    params.file.name
-  )}`;
+  const storagePath = normalizeStorageObjectPath(
+    `videos/${buildScholarStoragePath(
+      params.institutionShortCode,
+      params.courseCode,
+      params.file.name
+    )}`
+  );
 
   const contentType = resolveUploadContentType(params.file);
-  const { publicUrl } = await uploadObjectWithRlsFallback({
+  const { publicUrl, storagePath: finalPath } = await uploadObjectWithRlsFallback({
     bucket,
     storagePath,
     file: params.file,
@@ -1583,7 +1610,7 @@ export async function uploadVideoToSocialHubFiles(params: {
   return {
     name: params.file.name,
     url: publicUrl,
-    storage_path: storagePath,
+    storage_path: finalPath,
     type: contentType,
     size_bytes: params.file.size,
   };
@@ -1679,9 +1706,11 @@ function buildResourcePayloads(params: CreateStudyResourceInput) {
   const normalizedBundleId =
     normalizedUploadMode === 'bundle' && params.bundleId?.trim() ? params.bundleId.trim() : null;
   const safeAttachmentsJson =
-    normalizedUploadMode === 'separate'
-      ? (params.attachmentsJson ?? []).slice(0, 1)
-      : params.attachmentsJson ?? [];
+    normalizedUploadMode === 'separate' ? [] : params.attachmentsJson ?? [];
+  const safePlaylistItemsJson =
+    normalizedUploadMode === 'separate' || params.hubType === 'video'
+      ? []
+      : normalizedPlaylistItems;
   const normalizedFileCount =
     normalizedUploadMode === 'separate'
       ? 1
@@ -1695,9 +1724,11 @@ function buildResourcePayloads(params: CreateStudyResourceInput) {
     safeAttachmentsJson[0]?.url?.trim() ||
     resolvedMediaUrl;
   const resolvedStoragePath =
-    params.storagePath?.trim() ||
-    safeAttachmentsJson[0]?.storage_path?.trim() ||
-    null;
+    params.storagePath?.trim()
+      ? normalizeStorageObjectPath(params.storagePath)
+      : safeAttachmentsJson[0]?.storage_path?.trim()
+        ? normalizeStorageObjectPath(safeAttachmentsJson[0].storage_path)
+        : null;
 
   const basePayload: Record<string, unknown> = {
     title: params.title.trim(),
@@ -1714,7 +1745,7 @@ function buildResourcePayloads(params: CreateStudyResourceInput) {
         : new Date().getFullYear(),
     media_url: resolvedMediaUrl,
     video_url: params.videoUrl?.trim() || null,
-    playlist_items_json: normalizedPlaylistItems,
+    playlist_items_json: safePlaylistItemsJson,
     thumbnail_url: params.thumbnailUrl?.trim() || null,
     duration_seconds: params.durationSeconds ?? null,
     extracted_text: params.extractedText?.trim() || null,

@@ -6,6 +6,7 @@ import {
   isNonAdminDirectoryProfile,
   isRlsStorageError,
   isVideoUploadFile,
+  normalizeStorageObjectPath,
   resolveBucketForHubType,
   resolveBucketForUpload,
   resolveUploadContentType,
@@ -180,4 +181,29 @@ test('formatStorageUploadError includes statusCode when provided for 415 Invalid
     'Storage upload failed { bucket: "social-hub-files", path: "videos/lecture.mov", contentType: "video/quicktime", statusCode: 415, message: "InvalidMimeType" }'
   );
 });
+
+test('normalizeStorageObjectPath collapses repeated slashes and strips leading/trailing slashes', () => {
+  assert.equal(
+    normalizeStorageObjectPath('OTHER//1798000000_video.mp4'),
+    'OTHER/1798000000_video.mp4'
+  );
+  assert.equal(
+    normalizeStorageObjectPath('/videos///OTHER\\clip.mp4/'),
+    'videos/OTHER/clip.mp4'
+  );
+});
+
+test('formatStorageUploadError includes project and error code alongside bucket, path, contentType, statusCode, and message', () => {
+  assert.equal(
+    formatStorageUploadError('social-hub-files', 'mime type video/mp4 is not supported', {
+      project: 'vppnkktmckbnjehzpnbq.supabase.co',
+      path: 'videos/OTHER/1798_demo.mp4',
+      contentType: 'video/mp4',
+      statusCode: 415,
+      error: 'InvalidMimeType',
+    }),
+    'Storage upload failed { bucket: "social-hub-files", project: "vppnkktmckbnjehzpnbq.supabase.co", path: "videos/OTHER/1798_demo.mp4", contentType: "video/mp4", statusCode: 415, error: "InvalidMimeType", message: "mime type video/mp4 is not supported" }'
+  );
+});
+
 

@@ -1385,8 +1385,12 @@ export function buildScholarStoragePath(
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9_-]/g, '');
-  const safeFileName = fileName.trim().replace(/\s+/g, '_');
-  return `${shortCode}/${cleanCourse}/${timestamp}_${safeFileName}`;
+  const safeFileName = fileName.trim().replace(/[/\\]+/g, '_').replace(/\s+/g, '_');
+  return [shortCode, cleanCourse, `${timestamp}_${safeFileName}`]
+    .filter(Boolean)
+    .join('/')
+    .replace(/\/+/g, '/')
+    .replace(/^\/+/, '');
 }
 
 export interface ResourceUploadValidationInput {

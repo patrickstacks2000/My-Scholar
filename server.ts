@@ -853,17 +853,19 @@ async function startServer() {
         return;
       }
 
-      const rawPath = String(req.query.path ?? '').trim();
+      const rawPath = String(req.query.path ?? '')
+        .trim()
+        .replace(/\\+/g, '/')
+        .replace(/\/+/g, '/')
+        .replace(/^\/+/, '')
+        .replace(/\/+$/, '');
       if (
         !rawPath ||
         rawPath.length > 512 ||
-        rawPath.startsWith('/') ||
         rawPath.includes('..') ||
-        rawPath.includes('\\') ||
-        rawPath.includes('//') ||
         !/^[A-Za-z0-9._\-/()]+$/.test(rawPath)
       ) {
-        res.status(400).json({ error: 'Invalid storage object path.' });
+        res.status(400).json({ error: 'Invalid storage object path.', bucket, path: rawPath });
         return;
       }
 
@@ -950,17 +952,30 @@ async function startServer() {
 
         if (!upstream.ok) {
           const errText = await upstream.text().catch(() => '');
+          let errorCode = 'StorageUploadError';
           let message = errText || `Storage upload failed (${upstream.status})`;
           try {
             const parsed = JSON.parse(errText) as { message?: string; error?: string };
+            if (parsed.error) errorCode = String(parsed.error);
             message = parsed.message || parsed.error || message;
           } catch {
             // Keep raw text message
           }
-          logServerError('storage.upload', new Error(`[${resolvedBucket}/${rawPath}] (${upstream.status}) ${message}`));
+          let projectHost = SUPABASE_URL;
+          try {
+            projectHost = new URL(SUPABASE_URL).host;
+          } catch {
+            // keep raw URL
+          }
+          logServerError(
+            'storage.upload',
+            new Error(`[${projectHost}/${resolvedBucket}/${rawPath}] (${upstream.status} ${errorCode}) ${message}`)
+          );
           res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 500).json({
-            error: message,
+            error: errorCode,
+            message,
             bucket: resolvedBucket,
+            project: projectHost,
             path: rawPath,
             contentType,
             statusCode: upstream.status,
@@ -980,10 +995,12 @@ async function startServer() {
       } catch (err) {
         logServerError('storage.upload', err);
         res.status(502).json({
-          error: 'Unable to upload file to storage right now. Please try again.',
-          bucket,
+          error: 'StorageUploadNetworkError',
+          message: 'Unable to upload file to storage right now. Please try again.',
+          bucket: resolvedBucket,
           path: rawPath,
           contentType,
+          statusCode: 502,
         });
       }
     }
@@ -3564,8 +3581,9 @@ async function startServer() {
         itemUploadMode === 'bundle'
           ? sanitizeBundleId(item.bundle_id) ?? topBundleId ?? `bundle_${crypto.randomUUID()}`
           : null;
-      const safeAttachmentsJson =
-        itemUploadMode === 'separate' ? attachmentsJson.slice(0, 1) : attachmentsJson;
+      const safeAttachmentsJson = itemUploadMode === 'separate' ? [] : attachmentsJson;
+      const safePlaylistItemsJson =
+        itemUploadMode === 'separate' || hubType === 'video' ? [] : playlistItemsJson;
       const rawFileCount = Number(item.file_count);
       const inferredAttachmentCount = Math.max(1, safeAttachmentsJson.length || 1);
       const itemFileCount =
@@ -3581,12 +3599,15 @@ async function startServer() {
           : mediaUrl !== 'https://myscholar.app'
             ? mediaUrl
             : null;
-      const itemStoragePath =
+      const rawItemStoragePath =
         typeof item.storage_path === 'string' && item.storage_path.trim()
           ? item.storage_path.trim()
           : typeof (safeAttachmentsJson[0] as { storage_path?: unknown } | undefined)?.storage_path === 'string'
             ? String((safeAttachmentsJson[0] as { storage_path?: string }).storage_path).trim()
             : null;
+      const itemStoragePath = rawItemStoragePath
+        ? rawItemStoragePath.replace(/\\+/g, '/').replace(/\/+/g, '/').replace(/^\/+/, '').replace(/\/+$/, '')
+        : null;
 
       const candidateFileNames = [
         ...safeAttachmentsJson
@@ -3595,7 +3616,7 @@ async function startServer() {
               Boolean(a && typeof a === 'object' && !(a as { is_external?: boolean }).is_external)
           )
           .map((a) => String(a.name || '')),
-        ...playlistItemsJson
+        ...safePlaylistItemsJson
           .filter(
             (a): a is { name?: string; is_external?: boolean } =>
               Boolean(a && typeof a === 'object' && !(a as { is_external?: boolean }).is_external)
@@ -3610,7 +3631,7 @@ async function startServer() {
         ...safeAttachmentsJson
           .map((a) => (a && typeof a === 'object' ? String((a as { url?: string }).url || '') : ''))
           .filter(Boolean),
-        ...playlistItemsJson
+        ...safePlaylistItemsJson
           .map((a) => (a && typeof a === 'object' ? String((a as { url?: string }).url || '') : ''))
           .filter(Boolean),
       ].filter((u): u is string => Boolean(u));
@@ -3633,7 +3654,7 @@ async function startServer() {
       const basePayload: Record<string, unknown> = {
         ...minimalPayload,
         video_url: videoUrl,
-        playlist_items_json: playlistItemsJson,
+        playlist_items_json: safePlaylistItemsJson,
         thumbnail_url: typeof item.thumbnail_url === 'string' ? item.thumbnail_url.trim() : null,
         duration_seconds:
           typeof item.duration_seconds === 'number' ? item.duration_seconds : null,

@@ -83,6 +83,14 @@ export function resolveUploadContentType(file: {
   return rawType || 'application/octet-stream';
 }
 
+export function normalizeStorageObjectPath(rawPath: string): string {
+  return String(rawPath ?? '')
+    .replace(/\\+/g, '/')
+    .replace(/\/+/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '');
+}
+
 export const ALLOWED_STORAGE_BUCKETS: ReadonlyArray<StorageBucketName> = [
   'scholar-files',
   'social-hub-files',
@@ -102,7 +110,13 @@ export function isRlsStorageError(errorMessage?: string | null): boolean {
 export function formatStorageUploadError(
   bucket: string,
   errorMessage?: string | null,
-  details?: { path?: string; contentType?: string; statusCode?: number | string | null }
+  details?: {
+    path?: string;
+    contentType?: string;
+    statusCode?: number | string | null;
+    error?: string | null;
+    project?: string | null;
+  }
 ): string {
   const message = (errorMessage ?? '').trim() || 'Unknown storage error';
   const rlsHint = isRlsStorageError(message)
@@ -112,9 +126,17 @@ export function formatStorageUploadError(
     details?.statusCode !== undefined &&
     details?.statusCode !== null &&
     String(details.statusCode).trim() !== '';
-  if (details?.path || details?.contentType || hasStatus) {
-    const statusPart = hasStatus ? `, statusCode: ${details?.statusCode}` : '';
-    return `Storage upload failed { bucket: "${bucket}", path: "${details?.path ?? ''}", contentType: "${details?.contentType ?? ''}"${statusPart}, message: "${message}" }${rlsHint}`;
+  const cleanError = typeof details?.error === 'string' ? details.error.trim() : '';
+  const cleanProject = typeof details?.project === 'string' ? details.project.trim() : '';
+  if (details?.path || details?.contentType || hasStatus || cleanError || cleanProject) {
+    const parts: string[] = [`bucket: "${bucket}"`];
+    if (cleanProject) parts.push(`project: "${cleanProject}"`);
+    parts.push(`path: "${details?.path ?? ''}"`);
+    parts.push(`contentType: "${details?.contentType ?? ''}"`);
+    if (hasStatus) parts.push(`statusCode: ${details?.statusCode}`);
+    if (cleanError) parts.push(`error: "${cleanError}"`);
+    parts.push(`message: "${message}"`);
+    return `Storage upload failed { ${parts.join(', ')} }${rlsHint}`;
   }
   return `Storage upload to "${bucket}" failed: ${message}${rlsHint}`;
 }
