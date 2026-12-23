@@ -1196,6 +1196,9 @@ async function startServer() {
     res.json({ token, admin: { username: displayUser } });
   });
 
+  let adminOverviewCourseEnrollmentsSupported: boolean | null = null;
+  let adminOverviewShortCoursesStudioSupported: boolean | null = null;
+
   app.get('/api/admin/overview', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req.headers.authorization);
     if (!auth.valid) {
@@ -1208,6 +1211,10 @@ async function startServer() {
       apikey: key,
       Authorization: `Bearer ${key}`,
     };
+    const shortCoursesSelectUrl =
+      adminOverviewShortCoursesStudioSupported === false
+        ? `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,modules_json,created_at&order=created_at.desc`
+        : `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,slug,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,modules_json,created_at&order=created_at.desc`;
 
     try {
       const [
@@ -1234,10 +1241,7 @@ async function startServer() {
           `${SUPABASE_URL}/rest/v1/tuition_bookings?select=id,student_id,lecturer_id,course_code,session_date,duration_mins,gross_amount_zmw,status,session_mode,meeting_link_or_location,created_at&order=created_at.desc`,
           { headers }
         ),
-        fetch(
-          `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,slug,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,modules_json,created_at&order=created_at.desc`,
-          { headers }
-        ),
+        fetch(shortCoursesSelectUrl, { headers }),
         fetch(
           `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,submitted_by_user_id,submitted_by_role,reward_granted,upload_mode,bundle_id,file_count,file_sha256,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
           { headers }
@@ -1254,10 +1258,12 @@ async function startServer() {
           `${SUPABASE_URL}/rest/v1/short_course_enrollments?select=id,user_id,course_id,amount_paid_zmw,completed_modules,completed_at,enrolled_at&order=enrolled_at.desc`,
           { headers }
         ),
-        fetch(
-          `${SUPABASE_URL}/rest/v1/course_enrollments?select=id,user_id,course_id,payment_id,amount_paid_zmw,lecturer_credit_zmw,completed_modules,enrolled_at&order=enrolled_at.desc`,
-          { headers }
-        ).catch(() => null),
+        adminOverviewCourseEnrollmentsSupported === false
+          ? Promise.resolve(null)
+          : fetch(
+              `${SUPABASE_URL}/rest/v1/course_enrollments?select=id,user_id,course_id,payment_id,amount_paid_zmw,lecturer_credit_zmw,completed_modules,enrolled_at&order=enrolled_at.desc`,
+              { headers }
+            ).catch(() => null),
         fetch(
           `${SUPABASE_URL}/rest/v1/social_posts?select=id,author_id,course_code,group_id,post_type,body,shared_url,contact_handle_or_note,attachment_url,attachment_name,attachment_type,created_at&order=created_at.desc`,
           { headers }
@@ -1267,7 +1273,7 @@ async function startServer() {
           { headers }
         ).catch(() => null),
         fetch(
-          `${SUPABASE_URL}/rest/v1/subscriptions?select=*&order=created_at.desc`,
+          `${SUPABASE_URL}/rest/v1/subscriptions?select=*&order=updated_at.desc`,
           { headers }
         ).catch(() => null),
         fetch(
@@ -1343,7 +1349,14 @@ async function startServer() {
           pending_peer_requests_count: pendingPeerCountByUserId.get(id) ?? 0,
         };
       });
-      const logIfFailed = (table: string, resp: globalThis.Response | null) => {
+      const logIfFailed = (
+        table: string,
+        resp: globalThis.Response | null,
+        options?: { optional?: boolean }
+      ) => {
+        if (options?.optional && (!resp || resp.status === 404)) {
+          return;
+        }
         if (!resp || !resp.ok) {
           console.error('[admin.overview] Supabase query failed', {
             table,
@@ -1351,30 +1364,57 @@ async function startServer() {
           });
         }
       };
+      if (courseEnrollmentsRes && courseEnrollmentsRes.status === 404) {
+        adminOverviewCourseEnrollmentsSupported = false;
+      } else if (courseEnrollmentsRes && courseEnrollmentsRes.ok) {
+        adminOverviewCourseEnrollmentsSupported = true;
+      }
+
+      let resolvedSubscriptionsRes = subscriptionsRes;
+      if (resolvedSubscriptionsRes && !resolvedSubscriptionsRes.ok && resolvedSubscriptionsRes.status === 400) {
+        resolvedSubscriptionsRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/subscriptions?select=*`,
+          { headers }
+        ).catch(() => null);
+      }
+
       logIfFailed('tuition_bookings', bookingsRes);
       logIfFailed('admin_financial_transactions', adminTxRes);
       logIfFailed('commission_ledger', ledgerRes);
       logIfFailed('short_course_enrollments', enrollmentsRes);
-      logIfFailed('course_enrollments', courseEnrollmentsRes);
+      logIfFailed('course_enrollments', courseEnrollmentsRes, { optional: true });
       logIfFailed('social_posts', socialPostsRes);
       logIfFailed('payments', paymentsRes);
-      logIfFailed('subscriptions', subscriptionsRes);
-      logIfFailed('lecturer_ledger', lecturerLedgerRes);
+      logIfFailed('subscriptions', resolvedSubscriptionsRes);
+      logIfFailed('lecturer_ledger', lecturerLedgerRes, { optional: true });
 
       const bookings = bookingsRes.ok ? ((await bookingsRes.json()) as Array<Record<string, unknown>>) : [];
       let shortCourses: Array<Record<string, unknown>> = [];
       if (shortCoursesRes.ok) {
+        if (adminOverviewShortCoursesStudioSupported === null) {
+          adminOverviewShortCoursesStudioSupported = true;
+        }
         shortCourses = (await shortCoursesRes.json()) as Array<Record<string, unknown>>;
       } else {
-        logIfFailed('short_courses', shortCoursesRes);
+        if (shortCoursesRes.status === 400) {
+          adminOverviewShortCoursesStudioSupported = false;
+        }
         const legacyCoursesRes = await fetch(
-          `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,created_at&order=created_at.desc`,
+          `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,modules_json,created_at&order=created_at.desc`,
           { headers }
         ).catch(() => null);
         if (legacyCoursesRes && legacyCoursesRes.ok) {
           shortCourses = (await legacyCoursesRes.json()) as Array<Record<string, unknown>>;
         } else {
-          logIfFailed('short_courses_legacy', legacyCoursesRes);
+          const minimalCoursesRes = await fetch(
+            `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,created_at&order=created_at.desc`,
+            { headers }
+          ).catch(() => null);
+          if (minimalCoursesRes && minimalCoursesRes.ok) {
+            shortCourses = (await minimalCoursesRes.json()) as Array<Record<string, unknown>>;
+          } else {
+            logIfFailed('short_courses', minimalCoursesRes ?? legacyCoursesRes ?? shortCoursesRes);
+          }
         }
       }
       let rawResources: Array<Record<string, unknown>> = [];
@@ -1421,8 +1461,8 @@ async function startServer() {
           ? ((await paymentsRes.json()) as Array<Record<string, unknown>>)
           : [];
       const subscriptions =
-        subscriptionsRes && subscriptionsRes.ok
-          ? ((await subscriptionsRes.json()) as Array<Record<string, unknown>>)
+        resolvedSubscriptionsRes && resolvedSubscriptionsRes.ok
+          ? ((await resolvedSubscriptionsRes.json()) as Array<Record<string, unknown>>)
           : [];
       const lecturerLedger =
         lecturerLedgerRes && lecturerLedgerRes.ok
@@ -5080,7 +5120,31 @@ async function startServer() {
       const dbQuery = isUuid
         ? supabaseAdmin.from('short_courses').select('*').eq('id', rawCourseId).maybeSingle()
         : supabaseAdmin.from('short_courses').select('*').eq('slug', rawCourseId).maybeSingle();
-      const { data: dbRow, error: dbError } = await dbQuery;
+      let { data: dbRow, error: dbError } = await dbQuery;
+      if (
+        !isUuid &&
+        dbError &&
+        (dbError.code === '42703' ||
+          dbError.code === 'PGRST204' ||
+          /column .*slug.* does not exist/i.test(String(dbError.message ?? '')))
+      ) {
+        const fallbackList = await supabaseAdmin
+          .from('short_courses')
+          .select('id, title, summary, category, instructor_display_name, modules_json, lecturer_id');
+        if (!fallbackList.error) {
+          const normalizedTarget = rawCourseId.trim().toLowerCase();
+          dbRow =
+            ((fallbackList.data ?? []) as WorkbookCourseRow[]).find((c) => {
+              const titleSlug = String(c.title ?? '')
+                .trim()
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, '-')
+                .replace(/^-|-$/g, '');
+              return c.id === rawCourseId || titleSlug === normalizedTarget;
+            }) ?? null;
+          dbError = null;
+        }
+      }
       if (dbError) {
         console.error('[short-courses.workbook] Supabase error', {
           table: 'short_courses',

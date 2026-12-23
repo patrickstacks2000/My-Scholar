@@ -3478,6 +3478,18 @@ export async function updateProfilePhoneNumber(
 // Phase 3A Short Courses
 const SHORT_COURSE_SELECT =
   'id, title, slug, institution_code, summary, category, instructor_type, instructor_display_name, lecturer_id, price_zmw, modules_json, created_at';
+const SHORT_COURSE_SELECT_LEGACY =
+  'id, title, summary, category, instructor_type, instructor_display_name, lecturer_id, price_zmw, modules_json, created_at';
+
+let shortCourseSupportsStudioCols: boolean | null = null;
+
+function isMissingShortCourseColumnError(
+  err: { code?: string | null; message?: string | null } | null | undefined
+): boolean {
+  if (!err) return false;
+  if (err.code === '42703' || err.code === 'PGRST204') return true;
+  return /column .* does not exist|schema cache/i.test(String(err.message ?? ''));
+}
 
 const SHORT_ENROLLMENT_SELECT =
   'id, user_id, course_id, amount_paid_zmw, completed_modules, completed_at, enrolled_at';
@@ -3491,16 +3503,43 @@ export async function fetchShortCourses(options?: {
     'short_courses:catalog',
     2 * 60_000,
     async () => {
-      const { data, error } = await supabase
+      if (shortCourseSupportsStudioCols === false) {
+        const legacyRes = await supabase
+          .from('short_courses')
+          .select(SHORT_COURSE_SELECT_LEGACY)
+          .order('created_at', { ascending: false });
+        if (legacyRes.error) {
+          logSupabaseError('short_courses', 'select', legacyRes.error);
+          throw new Error(`Failed to load short courses: ${legacyRes.error.message}`);
+        }
+        return (legacyRes.data ?? []) as unknown as ShortCourse[];
+      }
+
+      const primaryRes = await supabase
         .from('short_courses')
         .select(SHORT_COURSE_SELECT)
         .order('created_at', { ascending: false });
 
-      if (error) {
-        logSupabaseError('short_courses', 'select', error);
-        throw new Error(`Failed to load short courses: ${error.message}`);
+      if (!primaryRes.error) {
+        shortCourseSupportsStudioCols = true;
+        return (primaryRes.data ?? []) as unknown as ShortCourse[];
       }
-      return (data ?? []) as ShortCourse[];
+
+      if (isMissingShortCourseColumnError(primaryRes.error)) {
+        shortCourseSupportsStudioCols = false;
+        const fallback = await supabase
+          .from('short_courses')
+          .select(SHORT_COURSE_SELECT_LEGACY)
+          .order('created_at', { ascending: false });
+        if (fallback.error) {
+          logSupabaseError('short_courses', 'select', fallback.error);
+          throw new Error(`Failed to load short courses: ${fallback.error.message}`);
+        }
+        return (fallback.data ?? []) as unknown as ShortCourse[];
+      }
+
+      logSupabaseError('short_courses', 'select', primaryRes.error);
+      throw new Error(`Failed to load short courses: ${primaryRes.error.message}`);
     },
     options
   );
@@ -3712,28 +3751,54 @@ export async function createLecturerShortCourse(params: {
   priceZmw: number;
   modules: ShortCourseModule[];
 }): Promise<ShortCourse> {
-  const { data, error } = await supabase
+  const basePayload = {
+    title: params.title.trim(),
+    summary: params.summary.trim(),
+    category: params.category.trim(),
+    instructor_type: params.instructorType,
+    instructor_display_name: params.instructorDisplayName.trim(),
+    lecturer_id: params.lecturerId,
+    price_zmw: params.priceZmw,
+    modules_json: params.modules,
+  };
+
+  if (shortCourseSupportsStudioCols !== false) {
+    const studioRes = await supabase
+      .from('short_courses')
+      .insert({
+        ...basePayload,
+        slug: params.title
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, ''),
+        institution_code: 'GEN',
+        preview_slide_limit: 2,
+      })
+      .select(SHORT_COURSE_SELECT)
+      .single();
+
+    if (!studioRes.error && studioRes.data) {
+      shortCourseSupportsStudioCols = true;
+      return studioRes.data as unknown as ShortCourse;
+    }
+
+    if (studioRes.error && !isMissingShortCourseColumnError(studioRes.error)) {
+      throw new Error(studioRes.error.message || 'Unable to publish short course.');
+    }
+    shortCourseSupportsStudioCols = false;
+  }
+
+  const legacyRes = await supabase
     .from('short_courses')
-    .insert({
-      title: params.title.trim(),
-      slug: params.title.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
-      summary: params.summary.trim(),
-      category: params.category.trim(),
-      institution_code: 'GEN',
-      preview_slide_limit: 2,
-      instructor_type: params.instructorType,
-      instructor_display_name: params.instructorDisplayName.trim(),
-      lecturer_id: params.lecturerId,
-      price_zmw: params.priceZmw,
-      modules_json: params.modules,
-    })
-    .select(SHORT_COURSE_SELECT)
+    .insert(basePayload)
+    .select(SHORT_COURSE_SELECT_LEGACY)
     .single();
 
-  if (error || !data) {
-    throw new Error(error?.message || 'Unable to publish short course.');
+  if (legacyRes.error || !legacyRes.data) {
+    throw new Error(legacyRes.error?.message || 'Unable to publish short course.');
   }
-  return data as ShortCourse;
+  return legacyRes.data as unknown as ShortCourse;
 }
 
 export async function generateShortCourseSlides(params: {

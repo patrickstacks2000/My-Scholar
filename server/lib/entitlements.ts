@@ -1,5 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
-import { supabaseAdmin } from './supabaseAdmin.ts';
+import { supabaseAdmin, SUPABASE_SERVICE_ROLE_KEY } from './supabaseAdmin.ts';
 import {
   deriveSubscriptionStatus,
   deriveUserAccessState,
@@ -35,17 +35,37 @@ export {
   type UserEntitlement,
 };
 
+let entitlementsTableAvailable: boolean | null = null;
+let loggedEntitlementPermissionWarning = false;
+
 function isMissingTableError(error: { code?: string; message?: string } | null | undefined): boolean {
   if (!error) return false;
   if (error.code === '42P01' || error.code === 'PGRST205') return true;
   const msg = String(error.message ?? '').toLowerCase();
-  return msg.includes('user_entitlements') && msg.includes('does not exist');
+  return (
+    (msg.includes('user_entitlements') || msg.includes('active_user_entitlements')) &&
+    (msg.includes('does not exist') || msg.includes('could not find') || msg.includes('schema cache'))
+  );
 }
 
 function isMissingColumnError(error: { code?: string; message?: string } | null | undefined): boolean {
   if (!error) return false;
   if (error.code === '42703' || error.code === 'PGRST204') return true;
-  return false;
+  return /column .* does not exist|schema cache/i.test(String(error.message ?? ''));
+}
+
+function isPermissionDeniedError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  if (error.code === '42501') return true;
+  return /permission denied|row-level security/i.test(String(error.message ?? ''));
+}
+
+function logPermissionWarningOnce(context: string): void {
+  if (loggedEntitlementPermissionWarning) return;
+  loggedEntitlementPermissionWarning = true;
+  console.warn(
+    `[entitlements] Skipping ${context}: SUPABASE_SERVICE_ROLE_KEY is required for user_entitlements writes.`
+  );
 }
 
 /**
@@ -58,6 +78,7 @@ export async function getActiveUserEntitlements(
 ): Promise<UserEntitlement[] | null> {
   const cleanUserId = String(userId ?? '').trim();
   if (!cleanUserId) return [];
+  if (entitlementsTableAvailable === false) return null;
 
   const viewRes = await supabaseAdmin
     .from('active_user_entitlements')
@@ -67,10 +88,12 @@ export async function getActiveUserEntitlements(
     .eq('user_id', cleanUserId);
 
   if (!viewRes.error) {
+    entitlementsTableAvailable = true;
     return getActiveEntitlements((viewRes.data ?? []) as UserEntitlement[]);
   }
 
   if (isMissingTableError(viewRes.error)) {
+    entitlementsTableAvailable = false;
     return null;
   }
 
@@ -84,16 +107,22 @@ export async function getActiveUserEntitlements(
 
   if (tableRes.error) {
     if (isMissingTableError(tableRes.error)) {
+      entitlementsTableAvailable = false;
       return null;
     }
-    console.error('[entitlements] Failed to query user_entitlements:', {
-      code: tableRes.error.code,
-      message: tableRes.error.message,
-      userId: cleanUserId,
-    });
+    if (!isPermissionDeniedError(tableRes.error)) {
+      console.error(
+        `[entitlements] Failed to query user_entitlements: ${JSON.stringify({
+          code: tableRes.error.code,
+          message: tableRes.error.message,
+          userId: cleanUserId,
+        })}`
+      );
+    }
     return [];
   }
 
+  entitlementsTableAvailable = true;
   return getActiveEntitlements((tableRes.data ?? []) as UserEntitlement[]);
 }
 
@@ -106,6 +135,10 @@ async function fetchSingleEntitlement(
   entitlementType: EntitlementType,
   resourceId: string
 ): Promise<{ missingTable: boolean; row: UserEntitlement | null }> {
+  if (entitlementsTableAvailable === false) {
+    return { missingTable: true, row: null };
+  }
+
   const { data, error } = await supabaseAdmin
     .from('user_entitlements')
     .select(
@@ -118,18 +151,24 @@ async function fetchSingleEntitlement(
 
   if (error) {
     if (isMissingTableError(error)) {
+      entitlementsTableAvailable = false;
       return { missingTable: true, row: null };
     }
-    console.error('[entitlements] fetchSingleEntitlement failed:', {
-      code: error.code,
-      message: error.message,
-      userId,
-      entitlementType,
-      resourceId,
-    });
+    if (!isPermissionDeniedError(error)) {
+      console.error(
+        `[entitlements] fetchSingleEntitlement failed: ${JSON.stringify({
+          code: error.code,
+          message: error.message,
+          userId,
+          entitlementType,
+          resourceId,
+        })}`
+      );
+    }
     return { missingTable: false, row: null };
   }
 
+  entitlementsTableAvailable = true;
   return { missingTable: false, row: (data as UserEntitlement | null) ?? null };
 }
 
@@ -149,6 +188,12 @@ export async function grantUserEntitlement(params: {
 }): Promise<boolean> {
   const cleanUserId = String(params.userId ?? '').trim();
   if (!cleanUserId) return false;
+  if (entitlementsTableAvailable === false) return false;
+  if (!SUPABASE_SERVICE_ROLE_KEY) {
+    logPermissionWarningOnce('grantUserEntitlement');
+    return false;
+  }
+
   const resourceId =
     params.resourceId !== undefined && params.resourceId !== null
       ? String(params.resourceId).trim()
@@ -173,23 +218,72 @@ export async function grantUserEntitlement(params: {
     updated_at: nowIso,
   };
 
-  const { error } = await supabaseAdmin
+  let { error } = await supabaseAdmin
     .from('user_entitlements')
     .upsert(payload, { onConflict: 'user_id,entitlement_type,resource_id' });
 
+  // Retry without source_payment_id if FK fails on synthetic/non-matching payment ID
+  if (
+    error &&
+    error.code === '23503' &&
+    payload.source_payment_id &&
+    String(error.message ?? '').toLowerCase().includes('source_payment_id')
+  ) {
+    const retryNoPayment = await supabaseAdmin
+      .from('user_entitlements')
+      .upsert(
+        { ...payload, source_payment_id: null },
+        { onConflict: 'user_id,entitlement_type,resource_id' }
+      );
+    error = retryNoPayment.error;
+  }
+
+  // Fallback to manual select -> update/insert if ON CONFLICT unique constraint is missing
+  if (error && error.code === '42P10') {
+    const existing = await supabaseAdmin
+      .from('user_entitlements')
+      .select('id')
+      .eq('user_id', cleanUserId)
+      .eq('entitlement_type', params.entitlementType)
+      .eq('resource_id', resourceId)
+      .maybeSingle();
+
+    if (!existing.error && existing.data?.id) {
+      const upd = await supabaseAdmin
+        .from('user_entitlements')
+        .update(payload)
+        .eq('id', existing.data.id);
+      error = upd.error;
+    } else if (!existing.error) {
+      const ins = await supabaseAdmin.from('user_entitlements').insert(payload);
+      error = ins.error;
+    }
+  }
+
   if (error) {
-    if (!isMissingTableError(error)) {
-      console.error('[entitlements] grantUserEntitlement failed:', {
-        code: error.code,
-        message: error.message,
+    if (isMissingTableError(error)) {
+      entitlementsTableAvailable = false;
+      return false;
+    }
+    if (isPermissionDeniedError(error)) {
+      logPermissionWarningOnce('grantUserEntitlement');
+      return false;
+    }
+    console.error(
+      `[entitlements] grantUserEntitlement failed: ${JSON.stringify({
+        code: error.code ?? null,
+        message: error.message ?? null,
+        details: (error as { details?: string | null }).details ?? null,
+        hint: (error as { hint?: string | null }).hint ?? null,
         userId: cleanUserId,
         entitlementType: params.entitlementType,
         resourceId,
-      });
-    }
+      })}`
+    );
     return false;
   }
 
+  entitlementsTableAvailable = true;
   return true;
 }
 
@@ -202,6 +296,7 @@ export async function refreshUserSubscriptionStatus(
 ): Promise<'active' | 'trial' | 'expired' | 'revoked' | 'none' | null> {
   const cleanUserId = String(userId ?? '').trim();
   if (!cleanUserId) return null;
+  if (entitlementsTableAvailable === false || !SUPABASE_SERVICE_ROLE_KEY) return null;
 
   const rpcRes = await supabaseAdmin.rpc('refresh_user_subscription_status', {
     p_user_id: cleanUserId,
@@ -218,12 +313,16 @@ export async function refreshUserSubscriptionStatus(
     .in('entitlement_type', ['subscription', 'trial']);
 
   if (error) {
-    if (!isMissingTableError(error)) {
-      console.error('[entitlements] refreshUserSubscriptionStatus failed:', {
-        code: error.code,
-        message: error.message,
-        userId: cleanUserId,
-      });
+    if (isMissingTableError(error)) {
+      entitlementsTableAvailable = false;
+    } else if (!isPermissionDeniedError(error)) {
+      console.error(
+        `[entitlements] refreshUserSubscriptionStatus failed: ${JSON.stringify({
+          code: error.code,
+          message: error.message,
+          userId: cleanUserId,
+        })}`
+      );
     }
     return null;
   }

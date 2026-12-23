@@ -301,12 +301,56 @@ router.get('/api/short-courses', async (req, res) => {
   const user = await authenticate(req);
   if (!user) return fail(res, 401, 'Sign in to browse short courses.');
   const slug = typeof req.query.slug === 'string' ? req.query.slug : null;
+  const fullSelect =
+    'id, title, slug, summary, category, institution_code, instructor_type, instructor_display_name, lecturer_id, price_zmw, preview_slide_limit, is_published, created_at';
+  const legacySelect =
+    'id, title, summary, category, instructor_type, instructor_display_name, lecturer_id, price_zmw, created_at';
+
   let query = supabaseAdmin.from('short_courses')
-    .select('id, title, slug, summary, category, institution_code, instructor_type, instructor_display_name, lecturer_id, price_zmw, preview_slide_limit, is_published, created_at')
+    .select(fullSelect)
     .order('created_at', { ascending: false });
   if (slug) query = query.eq('slug', slug);
   else query = query.eq('is_published', true);
-  const { data: courses, error } = await query;
+  let { data: courses, error } = await query;
+
+  if (error && isMissingColumnError(error)) {
+    const legacyRes = await supabaseAdmin
+      .from('short_courses')
+      .select(legacySelect)
+      .order('created_at', { ascending: false });
+    if (!legacyRes.error) {
+      const normalized = (
+        (legacyRes.data ?? []) as Array<{
+          id: string;
+          title: string;
+          summary: string | null;
+          category: string | null;
+          institution_code?: string;
+          instructor_type: string;
+          instructor_display_name: string | null;
+          lecturer_id: string | null;
+          price_zmw: number;
+          preview_slide_limit?: number;
+          is_published?: boolean;
+          created_at: string;
+          slug?: string;
+        }>
+      ).map((row) => ({
+        ...row,
+        slug: normalizeSlug(String(row.title ?? row.id ?? '')),
+        institution_code: 'GEN',
+        preview_slide_limit: 2,
+        is_published: true,
+      }));
+      courses = (slug
+        ? normalized.filter((c) => c.slug === slug || String(c.id) === slug)
+        : normalized) as typeof courses;
+      error = null;
+    } else {
+      error = legacyRes.error;
+    }
+  }
+
   if (error) {
     console.error('[short-courses] Supabase error', {
       table: 'short_courses',
@@ -316,7 +360,7 @@ router.get('/api/short-courses', async (req, res) => {
     return fail(res, 500, `Unable to load short courses: ${error.message}`);
   }
   if (slug && !courses?.length) return fail(res, 404, 'Course not found.');
-  if (slug && courses?.[0] && !courses[0].is_published &&
+  if (slug && courses?.[0] && courses[0].is_published === false &&
     courses[0].lecturer_id !== user.id && !user.admin) {
     return fail(res, 404, 'Course not found.');
   }
@@ -1391,6 +1435,9 @@ router.get('/api/lecturer/course-credit', async (req, res) => {
   const { data, error } = await supabaseAdmin.from('course_enrollments')
     .select('lecturer_credit_zmw').in('course_id', ids);
   if (error) {
+    if (isMissingRelationError(error)) {
+      return res.json({ lecturer_credit_zmw: 0 });
+    }
     console.error('[lecturer-course-credit] Supabase error', {
       table: 'course_enrollments',
       code: error.code,
