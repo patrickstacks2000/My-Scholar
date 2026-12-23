@@ -1662,20 +1662,49 @@ export async function createStudyResource(params: {
     ...(cleanFileSha256 ? { file_sha256: cleanFileSha256 } : {}),
   };
 
-  let { data, error } = await supabase
-    .from('resources')
-    .insert(fullPayload)
-    .select(RESOURCE_SELECT_FULL)
-    .single();
+  let data: Record<string, unknown> | null = null;
+  let error: { code?: string; message?: string } | null = null;
 
-  if (error && isMissingResourceTrackingColumnError(error)) {
-    const fallback = await supabase
+  try {
+    const token = await getSupabaseAccessToken();
+    const serverRes = await fetch('/api/resources', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(fullPayload),
+    });
+
+    const resJson = (await serverRes.json().catch(() => ({}))) as {
+      resource?: Resource;
+      error?: string;
+      code?: string;
+    };
+
+    if (serverRes.ok && resJson.resource) {
+      data = resJson.resource as unknown as Record<string, unknown>;
+    } else {
+      throw new Error(
+        resJson.error || `Failed to save study resource (HTTP ${serverRes.status}).`
+      );
+    }
+  } catch (apiErr) {
+    // Only fall back to direct Supabase insert if the API server itself is unreachable.
+    const isNetworkError =
+      apiErr instanceof TypeError &&
+      /fetch|network/i.test(apiErr.message || '');
+    if (!isNetworkError) {
+      throw apiErr instanceof Error ? apiErr : new Error('Failed to save study resource.');
+    }
+
+    const fallbackRes = await supabase
       .from('resources')
       .insert(basePayload)
-      .select(RESOURCE_SELECT_LEGACY)
+      .select(RESOURCE_SELECT_MINIMAL)
       .single();
-    data = fallback.data as typeof data;
-    error = fallback.error;
+    data = (fallbackRes.data as unknown as Record<string, unknown> | null) ?? null;
+    error = fallbackRes.error;
   }
 
   if (
@@ -1688,56 +1717,37 @@ export async function createStudyResource(params: {
   }
 
   if (error || !data) {
-    let serverConflictMessage: string | null = null;
-    try {
-      const token = await getSupabaseAccessToken();
-      const serverRes = await fetch('/api/resources', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify(fullPayload),
-      });
-
-      const resJson = (await serverRes.json().catch(() => ({}))) as {
-        resource?: Resource;
-        error?: string;
-      };
-      if (serverRes.ok && resJson.resource) {
-        data = resJson.resource as typeof data;
-        error = null;
-      } else if (serverRes.status === 409 && resJson.error) {
-        serverConflictMessage = resJson.error;
-      }
-    } catch {
-      // ignore server fetch errors and fall through
-    }
-    if (serverConflictMessage) {
-      throw new Error(serverConflictMessage);
-    }
-  }
-
-  if (error || !data) {
     throw new Error(error?.message || 'Failed to save study resource.');
   }
 
   invalidateClientCache('resources:');
-  const created = data as Resource;
-  return {
-    ...created,
-    submitted_by_user_id: created.submitted_by_user_id ?? safeSubmittedByUserId,
-    submitted_by_role: created.submitted_by_role ?? safeSubmittedByRole,
-    file_sha256: created.file_sha256 ?? cleanFileSha256,
-    source_type: created.source_type ?? params.sourceType ?? null,
-    file_size_bytes: created.file_size_bytes ?? normalizedSizeBytes,
-    is_paid: created.is_paid ?? normalizedIsPaid,
-    price_zmw: created.price_zmw ?? normalizedPriceZmw,
+  const created = {
+    ...(data as unknown as Resource),
+    submitted_by_user_id:
+      (data as unknown as Resource).submitted_by_user_id ?? safeSubmittedByUserId,
+    submitted_by_role:
+      (data as unknown as Resource).submitted_by_role ?? safeSubmittedByRole,
+    file_sha256: (data as unknown as Resource).file_sha256 ?? cleanFileSha256,
+    source_type: (data as unknown as Resource).source_type ?? params.sourceType ?? null,
+    file_size_bytes:
+      (data as unknown as Resource).file_size_bytes ?? normalizedSizeBytes,
+    is_paid: (data as unknown as Resource).is_paid ?? normalizedIsPaid,
+    price_zmw: (data as unknown as Resource).price_zmw ?? normalizedPriceZmw,
     reward_granted:
-      typeof created.reward_granted === 'boolean'
-        ? created.reward_granted
+      typeof (data as unknown as Resource).reward_granted === 'boolean'
+        ? (data as unknown as Resource).reward_granted
         : params.rewardGranted === true,
   };
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('myscholar:resources-updated', {
+        detail: { resource: created, hubType: created.hub_type ?? params.hubType },
+      })
+    );
+  }
+
+  return created;
 }
 
 export interface SignedResourceAccessResponse {

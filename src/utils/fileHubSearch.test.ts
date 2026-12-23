@@ -11,7 +11,9 @@ import {
   buildOpenLibraryWebSearchUrl,
   buildStudentCourseSearchQuery,
   classifyFileHubContentType,
+  classifyFileHubSearchError,
   deriveLinkDisplayName,
+  FileHubSearchError,
   FILE_HUB_INSTITUTION_FILTERS,
   clearFileHubSearchCaches,
   fetchOpenAlexPapers,
@@ -903,5 +905,26 @@ test('filterFileHubResources excludes UNILUS and aggregator stubs on empty searc
   assert.equal(l112Results[0].id, 'c00dacff-9b56-4350-90eb-b7d4e14a5cb9');
 });
 
+test('classifyFileHubSearchError distinguishes 401, 402, HTTP 500, and network errors from empty results', () => {
+  const authErr = classifyFileHubSearchError(
+    new FileHubSearchError('Session expired', 401, 'SESSION_EXPIRED')
+  );
+  assert.equal(authErr.kind, 'auth');
+  assert.equal(authErr.status, 401);
 
+  const subErr = classifyFileHubSearchError(
+    new FileHubSearchError('SUBSCRIPTION_EXPIRED', 402, 'SUBSCRIPTION_EXPIRED')
+  );
+  assert.equal(subErr.kind, 'subscription');
+  assert.equal(subErr.status, 402);
 
+  const httpErr = classifyFileHubSearchError(
+    new FileHubSearchError('Bad gateway', 502)
+  );
+  assert.equal(httpErr.kind, 'http');
+  assert.equal(httpErr.status, 502);
+
+  const netErr = classifyFileHubSearchError(new Error('Failed to fetch'));
+  assert.equal(netErr.kind, 'network');
+  assert.match(netErr.message, /Failed to fetch/);
+});

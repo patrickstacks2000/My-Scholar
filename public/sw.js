@@ -1,4 +1,4 @@
-const CACHE_NAME = 'myscholar-pwa-cache-v5';
+const CACHE_NAME = 'myscholar-pwa-cache-v6';
 const OFFLINE_URL = '/offline.html';
 const PRECACHE_ASSETS = [
   OFFLINE_URL,
@@ -11,14 +11,16 @@ const PRECACHE_ASSETS = [
 ];
 
 function shouldBypassCache(request, url) {
-  // NetworkOnly: never cache or intercept non-GET, cross-origin, Supabase, or API requests
+  // NetworkOnly: never cache or intercept non-GET, cross-origin, search, Supabase, or API requests
   if (request.method !== 'GET') return true;
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return true;
 
-  // Always bypass all Supabase REST/Auth/Storage/Realtime endpoints regardless of origin
+  // Always bypass search, API, and all Supabase REST/Auth/Storage/Realtime endpoints
   if (
     url.hostname.endsWith('.supabase.co') ||
     url.hostname.includes('supabase.co') ||
+    url.pathname === '/search' ||
+    url.pathname.startsWith('/search/') ||
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/rest/v1/') ||
     url.pathname.startsWith('/auth/v1/') ||

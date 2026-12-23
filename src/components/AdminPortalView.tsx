@@ -206,6 +206,15 @@ export function AdminPortalView({
     loadOverview();
   }, [loadOverview]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleResourcesUpdated = () => {
+      void loadOverview();
+    };
+    window.addEventListener('myscholar:resources-updated', handleResourcesUpdated);
+    return () => window.removeEventListener('myscholar:resources-updated', handleResourcesUpdated);
+  }, [loadOverview]);
+
   const handleUnlockSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setUnlocking(true);

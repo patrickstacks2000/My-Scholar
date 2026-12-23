@@ -301,6 +301,18 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
   }, [profile.id, profile.program_id, profile.subscription_tier, profile.institution_name]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleResourcesUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ hubType?: string }>).detail;
+      if (!detail?.hubType || detail.hubType === 'video') {
+        void loadVideos();
+      }
+    };
+    window.addEventListener('myscholar:resources-updated', handleResourcesUpdated);
+    return () => window.removeEventListener('myscholar:resources-updated', handleResourcesUpdated);
+  }, [profile.id, profile.program_id, profile.subscription_tier, profile.institution_name]);
+
+  useEffect(() => {
     if (!activeVideo) return;
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setActiveVideo(null);

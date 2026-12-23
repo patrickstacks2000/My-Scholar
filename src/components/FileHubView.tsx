@@ -45,9 +45,11 @@ import {
   FILE_HUB_CONTENT_TYPES,
   buildStudentCourseSearchQuery,
   classifyFileHubContentType,
+  classifyFileHubSearchError,
   filterFileHubResources,
   getCategoriesForContentType,
   searchFileHubLive,
+  type ClassifiedFileHubSearchError,
   type FileHubContentTypeFilter,
   type OpenAlexPaper,
   type OpenLibraryBook,
@@ -101,7 +103,10 @@ export function FileHubView({ profile }: FileHubViewProps) {
   const [openLibraryBooks, setOpenLibraryBooks] = useState<OpenLibraryBook[]>([]);
   const [openAlexPapers, setOpenAlexPapers] = useState<OpenAlexPaper[]>([]);
   const [searchingExternal, setSearchingExternal] = useState(false);
+  const [externalSearchError, setExternalSearchError] =
+    useState<ClassifiedFileHubSearchError | null>(null);
   const externalAbortRef = useRef<AbortController | null>(null);
+  const searchDebounceRef = useRef<number | null>(null);
 
   // Multi-file & Link Viewer Drawer
   const [viewerResource, setViewerResource] = useState<Resource | null>(null);
@@ -169,6 +174,7 @@ export function FileHubView({ profile }: FileHubViewProps) {
     if (!rawSearch && !rawCourse) {
       setOpenLibraryBooks([]);
       setOpenAlexPapers([]);
+      setExternalSearchError(null);
       setSearchingExternal(false);
       return;
     }
@@ -183,6 +189,7 @@ export function FileHubView({ profile }: FileHubViewProps) {
     if (!effectiveQuery) {
       setOpenLibraryBooks([]);
       setOpenAlexPapers([]);
+      setExternalSearchError(null);
       setSearchingExternal(false);
       return;
     }
@@ -191,6 +198,7 @@ export function FileHubView({ profile }: FileHubViewProps) {
     const ctrl = new AbortController();
     externalAbortRef.current = ctrl;
     setSearchingExternal(true);
+    setExternalSearchError(null);
 
     try {
       const authToken = await getSupabaseAccessToken().catch(() => null);
@@ -207,12 +215,18 @@ export function FileHubView({ profile }: FileHubViewProps) {
       if (!ctrl.signal.aborted) {
         setOpenLibraryBooks(result.books);
         setOpenAlexPapers(result.papers);
+        setExternalSearchError(null);
       }
-    } catch {
-      if (!ctrl.signal.aborted) {
-        setOpenLibraryBooks([]);
-        setOpenAlexPapers([]);
+    } catch (err) {
+      if (
+        ctrl.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
       }
+      setOpenLibraryBooks([]);
+      setOpenAlexPapers([]);
+      setExternalSearchError(classifyFileHubSearchError(err));
     } finally {
       if (!ctrl.signal.aborted) {
         setSearchingExternal(false);
@@ -225,13 +239,44 @@ export function FileHubView({ profile }: FileHubViewProps) {
   }, [profile.id, profile.program_id, profile.subscription_tier]);
 
   useEffect(() => {
-    if (search.trim() || courseCodeFilter.trim()) {
-      void loadExternalSuggestions();
-    } else {
+    if (typeof window === 'undefined') return;
+    const handleResourcesUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ hubType?: string }>).detail;
+      if (!detail?.hubType || detail.hubType === 'file') {
+        void loadFiles();
+      }
+    };
+    window.addEventListener('myscholar:resources-updated', handleResourcesUpdated);
+    return () => window.removeEventListener('myscholar:resources-updated', handleResourcesUpdated);
+  }, [profile.id, profile.program_id, profile.subscription_tier]);
+
+  useEffect(() => {
+    if (searchDebounceRef.current !== null) {
+      window.clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+
+    if (!search.trim() && !courseCodeFilter.trim()) {
+      externalAbortRef.current?.abort();
       setOpenLibraryBooks([]);
       setOpenAlexPapers([]);
+      setExternalSearchError(null);
       setSearchingExternal(false);
+      return;
     }
+
+    searchDebounceRef.current = window.setTimeout(() => {
+      searchDebounceRef.current = null;
+      void loadExternalSuggestions();
+    }, 300);
+
+    return () => {
+      if (searchDebounceRef.current !== null) {
+        window.clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
+      }
+      externalAbortRef.current?.abort();
+    };
   }, [contentTypeFilter, search, courseCodeFilter, yearFilter]);
 
   useEffect(() => {
@@ -245,6 +290,10 @@ export function FileHubView({ profile }: FileHubViewProps) {
 
   useEffect(() => {
     return () => {
+      if (searchDebounceRef.current !== null) {
+        window.clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
+      }
       externalAbortRef.current?.abort();
     };
   }, []);
@@ -313,6 +362,10 @@ export function FileHubView({ profile }: FileHubViewProps) {
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (searchDebounceRef.current !== null) {
+      window.clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
     if (search.trim() || courseCodeFilter.trim()) {
       void loadExternalSuggestions();
     }
@@ -719,6 +772,40 @@ export function FileHubView({ profile }: FileHubViewProps) {
             </span>
           </div>
 
+          {externalSearchError && (
+            <div
+              role="alert"
+              className={`rounded-xl border px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3 ${
+                externalSearchError.kind === 'auth' ||
+                externalSearchError.kind === 'subscription'
+                  ? 'border-amber-200 bg-amber-50 text-amber-950'
+                  : 'border-red-200 bg-red-50 text-red-900'
+              }`}
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <p className="font-medium">
+                    {externalSearchError.kind === 'auth'
+                      ? 'Session expired — please sign in again'
+                      : externalSearchError.kind === 'subscription'
+                        ? 'Subscription required for full search'
+                        : `Search error${externalSearchError.status ? ` (HTTP ${externalSearchError.status})` : ''}`}
+                  </p>
+                  <p className="text-xs opacity-90 mt-0.5">{externalSearchError.message}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadExternalSuggestions()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-current/25 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 transition-colors shrink-0"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Retry search</span>
+              </button>
+            </div>
+          )}
+
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             {loading || (filteredFiles.length === 0 && searchingExternal) ? (
               <div className="divide-y divide-slate-100">
@@ -731,6 +818,28 @@ export function FileHubView({ profile }: FileHubViewProps) {
                     <div className="h-8 w-24 bg-slate-100 rounded animate-pulse" />
                   </div>
                 ))}
+              </div>
+            ) : filteredFiles.length === 0 && externalSearchError ? (
+              <div className="px-6 py-12 text-center">
+                <AlertCircle className="h-8 w-8 text-amber-500 mx-auto mb-3" aria-hidden="true" />
+                <p className="text-sm font-medium text-slate-900">
+                  {externalSearchError.kind === 'auth'
+                    ? 'Please sign in again to complete this search'
+                    : externalSearchError.kind === 'subscription'
+                      ? 'Active subscription needed for live catalog search'
+                      : 'Unable to load search results right now'}
+                </p>
+                <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
+                  {externalSearchError.message}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void loadExternalSuggestions()}
+                  className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49]"
+                >
+                  <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                  <span>Retry Search</span>
+                </button>
               </div>
             ) : filteredFiles.length === 0 ? (
               <div className="px-6 py-12 text-center">

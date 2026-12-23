@@ -1400,6 +1400,56 @@ export async function fetchOpenLibraryBooks(params: {
   }
 }
 
+export class FileHubSearchError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'FileHubSearchError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface ClassifiedFileHubSearchError {
+  kind: 'auth' | 'subscription' | 'http' | 'network';
+  message: string;
+  status?: number;
+}
+
+export function classifyFileHubSearchError(err: unknown): ClassifiedFileHubSearchError {
+  if (err instanceof FileHubSearchError) {
+    if (err.status === 401) {
+      return {
+        kind: 'auth',
+        status: 401,
+        message:
+          err.message ||
+          'Your session has expired. Please sign in again to search File Hub.',
+      };
+    }
+    if (err.status === 402 || err.code === 'SUBSCRIPTION_EXPIRED') {
+      return {
+        kind: 'subscription',
+        status: 402,
+        message:
+          'Your subscription has expired. Renew your plan in Payments to unlock full File Hub search.',
+      };
+    }
+    return {
+      kind: 'http',
+      status: err.status,
+      message: err.message || `Search failed with HTTP ${err.status}. Please try again.`,
+    };
+  }
+  const msg = err instanceof Error ? err.message : '';
+  return {
+    kind: 'network',
+    message: msg || 'Unable to reach File Hub search right now. Check your connection and retry.',
+  };
+}
+
 export async function searchFileHubLive(params: {
   query: string;
   courseCode?: string;
@@ -1443,7 +1493,19 @@ export async function searchFileHubLive(params: {
     });
 
     if (!res.ok) {
-      return { keywords: queryToSend, books: [], papers: [] };
+      let message =
+        res.status === 401
+          ? 'Your session expired. Please sign in again to search File Hub.'
+          : `Search request failed (HTTP ${res.status}).`;
+      let code: string | undefined;
+      try {
+        const errPayload = (await res.json()) as { error?: string; message?: string; code?: string };
+        message = errPayload.error || errPayload.message || message;
+        code = errPayload.code;
+      } catch {
+        // Keep HTTP-derived fallback message
+      }
+      throw new FileHubSearchError(message, res.status, code);
     }
 
     const payload = (await res.json()) as {
@@ -1480,8 +1542,20 @@ export async function searchFileHubLive(params: {
       writeTimedCache(fileHubLiveCache, cacheKey, result);
     }
     return result;
-  } catch {
-    return { keywords: queryToSend, books: [], papers: [] };
+  } catch (err) {
+    if (
+      params.signal?.aborted ||
+      (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError'))
+    ) {
+      if (params.signal?.aborted) {
+        throw err;
+      }
+      throw new FileHubSearchError('Search timed out. Please try again.', 504, 'TIMEOUT');
+    }
+    if (err instanceof FileHubSearchError) {
+      throw err;
+    }
+    throw err;
   } finally {
     timed.cleanup();
   }

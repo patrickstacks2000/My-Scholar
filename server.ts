@@ -79,6 +79,7 @@ import {
 import { dispatchWhatsAppReminder } from './server/lib/whatsappReminders.ts';
 import {
   assertPaidAccess,
+  getUserAccessState,
   grantUserEntitlement,
   isRevocationPaymentStatus,
   refreshUserSubscriptionStatus,
@@ -219,13 +220,76 @@ function buildSystemInstruction(mode: KuzipaMode): string {
   return getKuzipaSystemInstruction(mode);
 }
 
+function extractBearerTokenFromCookies(cookieHeader: string | undefined): string | null {
+  if (!cookieHeader) return null;
+  const pairs = cookieHeader.split(';');
+  const cookieMap = new Map<string, string>();
+  for (const part of pairs) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key) cookieMap.set(key, val);
+  }
+
+  const direct = cookieMap.get('sb-access-token');
+  if (direct) {
+    try {
+      const decoded = decodeURIComponent(direct).trim();
+      if (decoded.split('.').length === 3) return decoded;
+    } catch {
+      // Ignore malformed cookie
+    }
+  }
+
+  for (const [key, rawValue] of cookieMap.entries()) {
+    if (!/^sb-[a-z0-9-]+-auth-token$/i.test(key)) continue;
+    try {
+      let decoded = decodeURIComponent(rawValue).trim();
+      if (decoded.startsWith('base64-')) {
+        decoded = Buffer.from(decoded.slice('base64-'.length), 'base64url').toString('utf8');
+      }
+      const parsed = JSON.parse(decoded) as
+        | { access_token?: string }
+        | [string, ...unknown[]];
+      if (Array.isArray(parsed) && typeof parsed[0] === 'string' && parsed[0].split('.').length === 3) {
+        return parsed[0];
+      }
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        typeof parsed.access_token === 'string' &&
+        parsed.access_token.split('.').length === 3
+      ) {
+        return parsed.access_token;
+      }
+    } catch {
+      // Ignore malformed cookie
+    }
+  }
+  return null;
+}
+
+function extractAuthHeaderFromRequest(req: Request): string | undefined {
+  const header = req.headers.authorization;
+  if (typeof header === 'string' && /^Bearer\s+\S+/i.test(header.trim())) {
+    return header.trim();
+  }
+  const cookieToken = extractBearerTokenFromCookies(req.headers.cookie);
+  if (cookieToken) {
+    return `Bearer ${cookieToken}`;
+  }
+  return undefined;
+}
+
 async function verifySupabaseUser(
   authHeader: string | undefined
 ): Promise<{ valid: boolean; userId?: string; email?: string }> {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  if (!authHeader || !/^Bearer\s+/i.test(authHeader.trim())) {
     return { valid: false };
   }
-  const token = authHeader.slice('Bearer '.length).trim();
+  const token = authHeader.trim().replace(/^Bearer\s+/i, '').trim();
   if (!token) return { valid: false };
 
   try {
@@ -909,7 +973,6 @@ async function startServer() {
       '/api/exam-folder/generate-quizlet',
       '/api/exam-folder/generate-practice-exam',
       '/api/exam-draft',
-      '/api/file-hub/search',
       '/api/open-library',
     ],
     (req: Request, res: Response, next: NextFunction) => {
@@ -2996,13 +3059,14 @@ async function startServer() {
   });
 
   app.post('/api/resources', async (req: Request, res: Response) => {
-    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    const authHeader = extractAuthHeaderFromRequest(req);
+    const identity = await verifyUserOrAdminIdentity(authHeader);
     if (!identity.valid) {
       res.status(401).json({ error: 'Please sign in to add resources.' });
       return;
     }
 
-    const isAdminToken = verifyAdminToken(req.headers.authorization).valid;
+    const isAdminToken = verifyAdminToken(authHeader).valid || identity.isAdmin === true;
     const body = (req.body ?? {}) as Record<string, unknown>;
     const title = typeof body.title === 'string' ? body.title.trim() : '';
     if (!title) {
@@ -3020,17 +3084,36 @@ async function startServer() {
       fileSha256 = normalizedSha;
     }
 
-    const hubType = body.hub_type === 'video' ? 'video' : 'file';
-    const role =
-      typeof body.submitted_by_role === 'string'
-        ? body.submitted_by_role
-        : isAdminToken
-          ? 'admin'
-          : 'student';
-    const isDirect = isAdminToken || role === 'admin' || role === 'lecturer';
+    const rawHubValue = String(body.hub_type ?? body.hub ?? 'file').toLowerCase();
+    const hubType = rawHubValue === 'video' || rawHubValue === 'video_hub' ? 'video' : 'file';
+
+    // Derive role and approval_status from verified identity + profile instead of trusting client claims.
+    const { key } = getSupabaseServerKey();
+    let verifiedRole: string = isAdminToken ? 'admin' : 'student';
+    if (!isAdminToken && identity.userId && !identity.userId.startsWith('admin:')) {
+      try {
+        const { data: profileRow } = await supabaseAdmin
+          .from('profiles')
+          .select('role, lecturer_verified, verification_status')
+          .eq('id', identity.userId)
+          .maybeSingle();
+        if (profileRow?.role === 'admin') {
+          verifiedRole = 'admin';
+        } else if (
+          profileRow?.role === 'lecturer' &&
+          (profileRow.lecturer_verified === true || profileRow.verification_status === 'approved')
+        ) {
+          verifiedRole = 'lecturer';
+        } else {
+          verifiedRole = 'student';
+        }
+      } catch {
+        verifiedRole = 'student';
+      }
+    }
+    const isDirect = isAdminToken || verifiedRole === 'admin' || verifiedRole === 'lecturer';
     const approvalStatus = isDirect ? 'approved' : 'pending';
 
-    const { key } = getSupabaseServerKey();
     const attachmentsJson = Array.isArray(body.attachments_json) ? body.attachments_json : [];
     const playlistItemsJson =
       hubType === 'video'
@@ -3040,10 +3123,15 @@ async function startServer() {
           : [];
     const courseCode =
       typeof body.course_code === 'string' ? body.course_code.trim().toUpperCase() : '';
-    const mediaUrl =
+    const candidateMedia =
       typeof body.media_url === 'string' && body.media_url.trim()
         ? body.media_url.trim()
-        : 'https://myscholar.app';
+        : typeof body.file_url === 'string' && body.file_url.trim()
+          ? body.file_url.trim()
+          : typeof body.storage_path === 'string' && body.storage_path.trim()
+            ? body.storage_path.trim()
+            : '';
+    const mediaUrl = candidateMedia || 'https://myscholar.app';
     const videoUrl = typeof body.video_url === 'string' ? body.video_url.trim() : null;
     const externalUrl = typeof body.external_url === 'string' ? body.external_url.trim() : null;
 
@@ -3056,13 +3144,20 @@ async function startServer() {
         ? Math.round(rawFileSize)
         : null;
 
+    const isStorageVideoUrl = (url: string | null | undefined) =>
+      Boolean(
+        url &&
+          (extractScholarFilesBucketPath(url) ||
+            url.includes('/storage/v1/object/') && url.includes('/social-hub-files/'))
+      );
+
     const inferredSourceType: 'uploaded_file' | 'external_link' | null =
       hubType === 'video'
         ? body.source_type === 'external_link'
           ? 'external_link'
           : body.source_type === 'uploaded_file'
             ? 'uploaded_file'
-            : extractScholarFilesBucketPath(mediaUrl) || extractScholarFilesBucketPath(videoUrl || '')
+            : isStorageVideoUrl(mediaUrl) || isStorageVideoUrl(videoUrl)
               ? 'uploaded_file'
               : 'external_link'
         : null;
@@ -3184,43 +3279,54 @@ async function startServer() {
       // Non-fatal if pre-check query cannot run
     }
 
-    const basePayload = {
+    const safeOwnerId =
+      identity.userId && !identity.userId.startsWith('admin:') ? identity.userId : null;
+    const rawAcademicYear = Number(body.academic_year);
+    const academicYear =
+      Number.isFinite(rawAcademicYear) && rawAcademicYear >= 1990 && rawAcademicYear <= 2100
+        ? Math.round(rawAcademicYear)
+        : new Date().getFullYear();
+    const category =
+      typeof body.category === 'string' && body.category.trim()
+        ? body.category.trim()
+        : hubType === 'video'
+          ? 'lecture_recording'
+          : 'past_paper';
+    const institutionId = typeof body.institution_id === 'string' && body.institution_id.trim() ? body.institution_id.trim() : null;
+    const programId = typeof body.program_id === 'string' && body.program_id.trim() ? body.program_id.trim() : null;
+    const originScope =
+      body.origin_scope === 'international' || String(body.scope ?? '').toLowerCase().includes('international')
+        ? 'international'
+        : 'local';
+
+    const minimalPayload: Record<string, unknown> = {
       title,
       hub_type: hubType,
-      category:
-        typeof body.category === 'string' && body.category.trim()
-          ? body.category.trim()
-          : hubType === 'video'
-            ? 'lecture_recording'
-            : 'past_paper',
-      institution_id: typeof body.institution_id === 'string' ? body.institution_id : null,
-      program_id: typeof body.program_id === 'string' ? body.program_id : null,
+      category,
+      institution_id: institutionId,
+      program_id: programId,
       course_code: courseCode,
-      academic_year:
-        typeof body.academic_year === 'number' && Number.isFinite(body.academic_year)
-          ? body.academic_year
-          : new Date().getFullYear(),
+      academic_year: academicYear,
       media_url: mediaUrl,
+      external_url: externalUrl,
+      attachments_json: attachmentsJson,
+      approval_status: approvalStatus,
+      uploaded_by: safeOwnerId,
+    };
+
+    const basePayload: Record<string, unknown> = {
+      ...minimalPayload,
       video_url: videoUrl,
       playlist_items_json: playlistItemsJson,
       thumbnail_url: typeof body.thumbnail_url === 'string' ? body.thumbnail_url.trim() : null,
       duration_seconds:
         typeof body.duration_seconds === 'number' ? body.duration_seconds : null,
       extracted_text: typeof body.extracted_text === 'string' ? body.extracted_text.trim() : null,
-      attachments_json: attachmentsJson,
-      external_url: externalUrl,
-      uploaded_by: typeof body.uploaded_by === 'string' ? body.uploaded_by : null,
-      contributor_id: typeof body.contributor_id === 'string' ? body.contributor_id : null,
-      submitted_by_user_id:
-        typeof body.submitted_by_user_id === 'string'
-          ? body.submitted_by_user_id
-          : identity.userId && !identity.userId.startsWith('admin:')
-            ? identity.userId
-            : null,
-      submitted_by_role: role,
+      contributor_id: safeOwnerId,
+      submitted_by_user_id: safeOwnerId,
+      submitted_by_role: verifiedRole,
       reward_granted: false,
-      origin_scope: body.origin_scope === 'international' ? 'international' : 'local',
-      approval_status: approvalStatus,
+      origin_scope: originScope,
       is_demo: false,
     };
 
@@ -3232,74 +3338,65 @@ async function startServer() {
       ...(isPaid ? { is_paid: true, price_zmw: priceZmw } : {}),
     };
 
-    try {
-      let insertRes = await fetch(`${SUPABASE_URL}/rest/v1/resources`, {
-        method: 'POST',
-        headers: {
-          apikey: key,
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-          Prefer: 'return=representation',
-        },
-        body: JSON.stringify(fullPayload),
-      });
+    const verifiedSelect =
+      'id, title, hub_type, category, course_code, academic_year, media_url, external_url, attachments_json, approval_status, program_id, institution_id, created_at';
 
-      if (!insertRes.ok) {
-        const errPayload = (await insertRes.json().catch(() => ({}))) as {
-          code?: string;
-          message?: string;
-          details?: string;
-        };
-        const errMsg = `${errPayload.message || ''} ${errPayload.details || ''}`.toLowerCase();
-        if (insertRes.status === 409 || errPayload.code === '23505' || errMsg.includes('duplicate')) {
+    const isMissingColumnErr = (err: { code?: string; message?: string; details?: string } | null) => {
+      if (!err) return false;
+      if (err.code === '42703' || err.code === 'PGRST204') return true;
+      const msg = `${err.message || ''} ${err.details || ''}`.toLowerCase();
+      return msg.includes('column') && msg.includes('does not exist');
+    };
+
+    try {
+      let result = await supabaseAdmin
+        .from('resources')
+        .insert(fullPayload)
+        .select(verifiedSelect)
+        .single();
+
+      if (result.error && isMissingColumnErr(result.error)) {
+        result = await supabaseAdmin
+          .from('resources')
+          .insert(basePayload)
+          .select(verifiedSelect)
+          .single();
+      }
+      if (result.error && isMissingColumnErr(result.error)) {
+        result = await supabaseAdmin
+          .from('resources')
+          .insert(minimalPayload)
+          .select(verifiedSelect)
+          .single();
+      }
+
+      if (result.error) {
+        const errMsg = `${result.error.message || ''} ${result.error.details || ''}`.toLowerCase();
+        if (result.error.code === '23505' || errMsg.includes('duplicate')) {
           res.status(409).json({
             error:
               'This exact file has already been uploaded (duplicate SHA-256 fingerprint). Please submit unique material to qualify for +2 free days.',
           });
           return;
         }
-        if (
-          errPayload.code === '42703' ||
-          errPayload.code === 'PGRST204' ||
-          errMsg.includes('file_sha256') ||
-          errMsg.includes('source_type') ||
-          errMsg.includes('file_size_bytes') ||
-          errMsg.includes('is_paid') ||
-          errMsg.includes('price_zmw')
-        ) {
-          insertRes = await fetch(`${SUPABASE_URL}/rest/v1/resources`, {
-            method: 'POST',
-            headers: {
-              apikey: key,
-              Authorization: `Bearer ${key}`,
-              'Content-Type': 'application/json',
-              Prefer: 'return=representation',
-            },
-            body: JSON.stringify(basePayload),
-          });
-        }
+        console.error('[resources.create] Supabase error', {
+          table: 'resources',
+          code: result.error.code,
+          message: result.error.message,
+          details: result.error.details,
+        });
+        res.status(400).json({
+          error: result.error.message || 'Failed to save resource metadata.',
+          code: result.error.code,
+          details: result.error.details,
+        });
+        return;
       }
 
-      if (insertRes.ok) {
-        const rows = (await insertRes.json()) as Array<Record<string, unknown>>;
-        if (Array.isArray(rows) && rows[0]) {
-          res.json({ resource: rows[0] });
-          return;
-        }
-      }
-
-      const errText = await insertRes.text().catch(() => '');
-      console.error('[resources.create] Supabase error', {
-        table: 'resources',
-        status: insertRes.status,
-        body: errText.slice(0, 500),
-      });
-      res.status(insertRes.status >= 400 ? insertRes.status : 502).json({
-        error: `Failed to save study resource to database (${insertRes.status}).`,
-      });
+      res.status(201).json({ resource: result.data });
     } catch (err) {
       logServerError('resources.create', err);
-      res.status(502).json({
+      res.status(500).json({
         error: err instanceof Error ? err.message : 'Unable to save study resource right now.',
       });
     }
@@ -4139,10 +4236,28 @@ async function startServer() {
   }
 
   app.get('/api/file-hub/search', async (req: Request, res: Response) => {
-    const isAuthed = await verifyUserOrAdmin(req.headers.authorization);
-    if (!isAuthed) {
-      res.status(401).json({ error: 'Please sign in to search File Hub.' });
-      return;
+    const authHeader = extractAuthHeaderFromRequest(req);
+    let isAuthed = false;
+    if (authHeader) {
+      const identity = await verifyUserOrAdminIdentity(authHeader);
+      if (!identity.valid) {
+        res.status(401).json({
+          error: 'Your session expired. Please sign in again to search File Hub.',
+          code: 'SESSION_EXPIRED',
+        });
+        return;
+      }
+      if (!identity.isAdmin && identity.userId) {
+        const accessState = await getUserAccessState(identity.userId);
+        if (accessState.access_mode === 'payments_only') {
+          res.status(402).json({
+            error: 'SUBSCRIPTION_EXPIRED',
+            redirectTab: 'payments',
+          });
+          return;
+        }
+      }
+      isAuthed = true;
     }
 
     const rawQ = typeof req.query.q === 'string' ? req.query.q.trim() : '';
@@ -4192,7 +4307,9 @@ async function startServer() {
       // Non-fatal if literature_cache table is not migrated yet
     }
 
-    const keywords = await cleanSearchKeywordsWithGroq(combinedRaw);
+    const keywords = isAuthed
+      ? await cleanSearchKeywordsWithGroq(combinedRaw)
+      : combinedRaw;
     const contactEmail =
       process.env.OPENALEX_CONTACT_EMAIL?.trim() || 'contact@example.com';
     const openAlexApiKey = process.env.OPENALEX_API_KEY?.trim() || undefined;
