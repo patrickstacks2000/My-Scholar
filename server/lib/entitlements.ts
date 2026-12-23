@@ -302,7 +302,37 @@ export async function refreshUserSubscriptionStatus(
     p_user_id: cleanUserId,
   });
   if (!rpcRes.error && typeof rpcRes.data === 'string') {
-    return rpcRes.data as 'active' | 'trial' | 'expired' | 'revoked' | 'none';
+    const rpcStatus = rpcRes.data as 'active' | 'trial' | 'expired' | 'revoked' | 'none';
+    if (rpcStatus === 'none') {
+      const { data: prof } = await supabaseAdmin
+        .from('profiles')
+        .select('role, subscription_tier, subscription_status, subscription_ends_at, trial_ends_at')
+        .eq('id', cleanUserId)
+        .maybeSingle();
+      const nowMs = Date.now();
+      const rawTier = String(prof?.subscription_tier ?? '').trim().toLowerCase();
+      const isPaidTier =
+        rawTier === 'tier_1' || rawTier === 'tier_2' || rawTier === 'tier_2_pro' || rawTier === 'monthly';
+      const subMs = prof?.subscription_ends_at ? Date.parse(String(prof.subscription_ends_at)) : NaN;
+      if (isPaidTier && Number.isFinite(subMs) && subMs > nowMs) {
+        await supabaseAdmin
+          .from('profiles')
+          .update({ subscription_status: 'active' })
+          .eq('id', cleanUserId)
+          .neq('role', 'admin');
+        return 'active';
+      }
+      const trialMs = prof?.trial_ends_at ? Date.parse(String(prof.trial_ends_at)) : NaN;
+      if (rawTier === 'trial' && Number.isFinite(trialMs) && trialMs > nowMs) {
+        await supabaseAdmin
+          .from('profiles')
+          .update({ subscription_status: 'trial' })
+          .eq('id', cleanUserId)
+          .neq('role', 'admin');
+        return 'trial';
+      }
+    }
+    return rpcStatus;
   }
 
   // Direct query fallback when RPC hasn't been deployed yet
@@ -329,6 +359,31 @@ export async function refreshUserSubscriptionStatus(
 
   const typedRows = (rows ?? []) as UserEntitlement[];
   const nowMs = Date.now();
+
+  const { data: prof } = await supabaseAdmin
+    .from('profiles')
+    .select('role, subscription_tier, subscription_status, subscription_ends_at, trial_ends_at')
+    .eq('id', cleanUserId)
+    .maybeSingle();
+
+  // If no subscription/trial entitlement row exists yet, do NOT overwrite an active
+  // profile subscription_ends_at / trial_ends_at back to 'none'.
+  if (typedRows.length === 0) {
+    const rawTier = String(prof?.subscription_tier ?? '').trim().toLowerCase();
+    const rawStatus = String(prof?.subscription_status ?? '').trim().toLowerCase();
+    if (rawStatus === 'revoked') return 'revoked';
+    const isPaidTier =
+      rawTier === 'tier_1' || rawTier === 'tier_2' || rawTier === 'tier_2_pro' || rawTier === 'monthly';
+    const subMs = prof?.subscription_ends_at ? Date.parse(String(prof.subscription_ends_at)) : NaN;
+    if (isPaidTier && Number.isFinite(subMs) && subMs > nowMs) {
+      return 'active';
+    }
+    const trialMs = prof?.trial_ends_at ? Date.parse(String(prof.trial_ends_at)) : NaN;
+    if (rawTier === 'trial' && Number.isFinite(trialMs) && trialMs > nowMs) {
+      return 'trial';
+    }
+  }
+
   const nextStatus = deriveSubscriptionStatus(typedRows, nowMs);
 
   // Mark overdue active subscription/trial rows expired
@@ -349,12 +404,6 @@ export async function refreshUserSubscriptionStatus(
       .update({ status: 'expired', updated_at: new Date().toISOString() })
       .in('id', overdueIds);
   }
-
-  const { data: prof } = await supabaseAdmin
-    .from('profiles')
-    .select('role')
-    .eq('id', cleanUserId)
-    .maybeSingle();
 
   if (prof?.role !== 'admin') {
     const patch: Record<string, unknown> = { subscription_status: nextStatus };
@@ -686,21 +735,36 @@ export async function checkActiveSubscriptionAccess(userId: string): Promise<boo
 
   const { data: prof } = await supabaseAdmin
     .from('profiles')
-    .select('role, subscription_tier, trial_ends_at, subscription_ends_at')
+    .select('role, subscription_tier, subscription_status, trial_ends_at, subscription_ends_at')
     .eq('id', cleanUserId)
     .maybeSingle();
 
   if (prof?.role === 'admin') return true;
+  if (String(prof?.subscription_status ?? '').trim().toLowerCase() === 'revoked') {
+    return false;
+  }
 
   const ents = await getActiveUserEntitlements(cleanUserId);
   if (ents !== null) {
-    return (
+    if (
       hasActiveSubscriptionEntitlement(ents) ||
       ents.some((e) => e.entitlement_type === 'trial' && isEntitlementActive(e))
-    );
+    ) {
+      return true;
+    }
+    // Check whether user_entitlements actually has any revoked/expired sub/trial rows for this user
+    const { data: anySubRows } = await supabaseAdmin
+      .from('user_entitlements')
+      .select('id')
+      .eq('user_id', cleanUserId)
+      .in('entitlement_type', ['subscription', 'trial'])
+      .limit(1);
+    if (Array.isArray(anySubRows) && anySubRows.length > 0) {
+      return false;
+    }
   }
 
-  // Fallback when user_entitlements migration isn't applied yet: strict future expiry check
+  // Fallback when user_entitlements has no rows for this user yet: strict future expiry check
   const nowMs = Date.now();
   const rawTier = String(prof?.subscription_tier ?? '').trim().toLowerCase();
   if (rawTier === 'trial') {
@@ -828,25 +892,9 @@ export async function getUserAccessState(userId: string): Promise<UserAccessStat
     return deriveUserAccessState({ role: 'student' });
   }
 
-  const rpcRes = await supabaseAdmin.rpc('get_user_access_state', {
-    p_user_id: cleanUserId,
-  });
-
-  if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
-    const { data: profRole } = await supabaseAdmin
-      .from('profiles')
-      .select('role')
-      .eq('id', cleanUserId)
-      .maybeSingle();
-    return normalizeUserAccessState(rpcRes.data, {
-      isAdmin: profRole?.role === 'admin',
-    });
-  }
-
-  // Fallback if get_user_access_state RPC has not been applied yet
   const { data: prof } = await supabaseAdmin
     .from('profiles')
-    .select('role, subscription_tier, subscription_ends_at, trial_ends_at')
+    .select('role, subscription_tier, subscription_status, subscription_ends_at, trial_ends_at')
     .eq('id', cleanUserId)
     .maybeSingle();
 
@@ -854,14 +902,82 @@ export async function getUserAccessState(userId: string): Promise<UserAccessStat
     return deriveUserAccessState({ role: 'admin' });
   }
 
-  const ents = await getActiveUserEntitlements(cleanUserId);
-  return deriveUserAccessState({
-    role: prof?.role ?? 'student',
-    subscription_tier: prof?.subscription_tier ?? null,
-    subscription_ends_at: prof?.subscription_ends_at ?? null,
-    trial_ends_at: prof?.trial_ends_at ?? null,
-    entitlements: ents,
+  let baseState: UserAccessState;
+  const rpcRes = await supabaseAdmin.rpc('get_user_access_state', {
+    p_user_id: cleanUserId,
   });
+
+  if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+    baseState = normalizeUserAccessState(rpcRes.data, {
+      isAdmin: false,
+    });
+  } else {
+    const ents = await getActiveUserEntitlements(cleanUserId);
+    baseState = deriveUserAccessState({
+      role: prof?.role ?? 'student',
+      subscription_tier: prof?.subscription_tier ?? null,
+      subscription_status: prof?.subscription_status ?? null,
+      subscription_ends_at: prof?.subscription_ends_at ?? null,
+      trial_ends_at: prof?.trial_ends_at ?? null,
+      entitlements: ents,
+    });
+  }
+
+  if (
+    baseState.access_mode === 'payments_only' &&
+    baseState.subscription_status !== 'revoked' &&
+    String(prof?.subscription_status ?? '').trim().toLowerCase() !== 'revoked'
+  ) {
+    const { data: subRows, error: subRowsErr } = await supabaseAdmin
+      .from('user_entitlements')
+      .select('id, status')
+      .eq('user_id', cleanUserId)
+      .in('entitlement_type', ['subscription', 'trial']);
+
+    const hasManagedEnts = !subRowsErr && Array.isArray(subRows) && subRows.length > 0;
+    if (!hasManagedEnts) {
+      const nowMs = Date.now();
+      const rawTier = String(prof?.subscription_tier ?? '').trim().toLowerCase();
+      const isPaidTier =
+        rawTier === 'tier_1' || rawTier === 'tier_2' || rawTier === 'tier_2_pro' || rawTier === 'monthly';
+      const subMs = prof?.subscription_ends_at ? Date.parse(String(prof.subscription_ends_at)) : NaN;
+      if (isPaidTier && Number.isFinite(subMs) && subMs > nowMs) {
+        return {
+          ...baseState,
+          access_mode: 'full',
+          subscription_status: 'active',
+          subscription_expires_at: prof?.subscription_ends_at ?? null,
+        };
+      }
+      const trialMs = prof?.trial_ends_at ? Date.parse(String(prof.trial_ends_at)) : NaN;
+      if (rawTier === 'trial' && Number.isFinite(trialMs) && trialMs > nowMs) {
+        return {
+          ...baseState,
+          access_mode: 'full',
+          subscription_status: 'trial',
+          subscription_expires_at: prof?.trial_ends_at ?? null,
+        };
+      }
+      const { data: subRow } = await supabaseAdmin
+        .from('subscriptions')
+        .select('status, expires_at')
+        .eq('user_id', cleanUserId)
+        .eq('status', 'active')
+        .order('expires_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (subRow?.expires_at && Date.parse(String(subRow.expires_at)) > nowMs) {
+        return {
+          ...baseState,
+          access_mode: 'full',
+          subscription_status: 'active',
+          subscription_expires_at: String(subRow.expires_at),
+        };
+      }
+    }
+  }
+
+  return baseState;
 }
 
 export function isPathAllowedWhenExpired(pathname: string): boolean {

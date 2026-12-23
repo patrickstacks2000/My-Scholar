@@ -188,9 +188,14 @@ export function computeSubscriptionState(
   let trialEndIso: string | null = null;
   let isRevoked = rawStatus === 'revoked';
 
+  let hasSubOrTrialRecord = false;
   if (hasEntitlementSource) {
     const activeSub = getLatestActiveSubscriptionEntitlement(entitlements, nowMs);
     const activeTrial = getLatestActiveTrialEntitlement(entitlements, nowMs);
+    hasSubOrTrialRecord = entitlements.some((e) => {
+      const t = String(e.entitlement_type ?? '').trim().toLowerCase();
+      return t === 'subscription' || t === 'trial';
+    });
     if (activeSub && activeSub.expires_at) {
       hasActivePaidPlan = true;
       activePaidExpiresAt = String(activeSub.expires_at);
@@ -209,9 +214,11 @@ export function computeSubscriptionState(
     ) {
       isRevoked = true;
     }
-  } else {
-    // Strict fallback before user_entitlements loads: ALWAYS require a concrete future expires_at.
-    // Never treat missing subscription_ends_at or subscription_status === 'active' as unexpired.
+  }
+
+  if (!hasEntitlementSource || (!hasSubOrTrialRecord && !isRevoked)) {
+    // Fallback when user_entitlements hasn't been backfilled for this user yet:
+    // ALWAYS require a concrete future expires_at (never trust subscription_status === 'active' alone).
     const subEndMs = profile.subscription_ends_at
       ? Date.parse(profile.subscription_ends_at)
       : NaN;

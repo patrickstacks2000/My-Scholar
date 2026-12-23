@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -32,8 +32,11 @@ import {
   getSavedCoursesForProfile,
   type Profile,
 } from '../utils/academic';
-import { UploadResourceModal } from './UploadResourceModal';
 import { MarkdownContent } from './MarkdownContent';
+
+const UploadResourceModal = lazy(() =>
+  import('./UploadResourceModal').then((m) => ({ default: m.UploadResourceModal }))
+);
 import { useAiCooldown } from '../utils/rateLimit';
 import {
   buildExamMarkingReport,
@@ -1929,16 +1932,18 @@ export function ExamFolderView({ profile, initialTab }: ExamFolderViewProps) {
         </>
       )}
 
-      {allowUpload && (
-        <UploadResourceModal
-          open={uploadOpen}
-          profile={profile}
-          initialHubType="file"
-          onClose={() => setUploadOpen(false)}
-          onUploaded={() => {
-            setUploadOpen(false);
-          }}
-        />
+      {allowUpload && uploadOpen && (
+        <Suspense fallback={null}>
+          <UploadResourceModal
+            open={uploadOpen}
+            profile={profile}
+            initialHubType="file"
+            onClose={() => setUploadOpen(false)}
+            onUploaded={() => {
+              setUploadOpen(false);
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

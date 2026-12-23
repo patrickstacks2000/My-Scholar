@@ -740,6 +740,67 @@ function classifyGeminiError(err: unknown) {
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+
+  let supabaseOrigin = 'https://vppnkktmckbnjehzpnbq.supabase.co';
+  let supabaseWsOrigin = 'wss://vppnkktmckbnjehzpnbq.supabase.co';
+  try {
+    const parsedSupabase = new URL(SUPABASE_URL);
+    supabaseOrigin = parsedSupabase.origin;
+    supabaseWsOrigin = `${parsedSupabase.protocol === 'http:' ? 'ws:' : 'wss:'}//${parsedSupabase.host}`;
+  } catch {
+    // retain default Supabase origins
+  }
+  const isProdServer = process.env.NODE_ENV === 'production';
+  const scriptSrc = isProdServer
+    ? "script-src 'self' 'wasm-unsafe-eval' blob:"
+    : "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:";
+  const connectSources = [
+    "'self'",
+    supabaseOrigin,
+    supabaseWsOrigin,
+    'https://vppnkktmckbnjehzpnbq.supabase.co',
+    'wss://vppnkktmckbnjehzpnbq.supabase.co',
+    'https://fonts.googleapis.com',
+    'https://fonts.gstatic.com',
+    'https://openlibrary.org',
+    'https://api.openalex.org',
+    'https://api.semanticscholar.org',
+    'https://archive.org',
+    'https://*.archive.org',
+    'https://noembed.com',
+    'https://www.youtube.com',
+    'https://generativelanguage.googleapis.com',
+    ...(isProdServer ? [] : ['ws://localhost:*', 'ws://127.0.0.1:*']),
+  ];
+  const cspHeaderValue = [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "object-src 'none'",
+    "form-action 'self'",
+    scriptSrc,
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    "img-src 'self' data: blob: https:",
+    "media-src 'self' data: blob: https:",
+    `connect-src ${Array.from(new Set(connectSources)).join(' ')}`,
+    `frame-src 'self' blob: ${supabaseOrigin} https://vppnkktmckbnjehzpnbq.supabase.co https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://archive.org https://*.archive.org https://www.dailymotion.com https://geo.dailymotion.com`,
+    "worker-src 'self' blob:",
+    "manifest-src 'self'",
+  ].join('; ');
+
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader(
+      'Strict-Transport-Security',
+      'max-age=31536000; includeSubDomains; preload'
+    );
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader('Content-Security-Policy', cspHeaderValue);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
+    next();
+  });
 
   // Same-origin Supabase proxy fallback so browser Auth/REST/Storage calls never fail with
   // TypeError: Failed to fetch on restricted mobile networks or strict browser environments.
@@ -927,6 +988,27 @@ async function startServer() {
 
       const upsert = String(req.query.upsert ?? 'false').toLowerCase() === 'true';
       const { key, usingServiceRole } = getSupabaseServerKey();
+      const isHmacAdmin = verifyAdminToken(req.headers.authorization).valid;
+      if (isHmacAdmin && !usingServiceRole) {
+        let projectHost = SUPABASE_URL;
+        try {
+          projectHost = new URL(SUPABASE_URL).host;
+        } catch {
+          // keep raw URL
+        }
+        res.status(403).json({
+          error: 'StorageConfigError',
+          message:
+            'Admin Portal file uploads require SUPABASE_SERVICE_ROLE_KEY on the server, or sign in with a Supabase admin account.',
+          bucket: resolvedBucket,
+          project: projectHost,
+          path: rawPath,
+          contentType,
+          statusCode: 403,
+          usingServiceRole,
+        });
+        return;
+      }
       const callerBearer = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim();
       const encodedPath = rawPath
         .split('/')
@@ -1197,7 +1279,6 @@ async function startServer() {
   });
 
   let adminOverviewCourseEnrollmentsSupported: boolean | null = null;
-  let adminOverviewShortCoursesStudioSupported: boolean | null = null;
 
   app.get('/api/admin/overview', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req.headers.authorization);
@@ -1212,9 +1293,7 @@ async function startServer() {
       Authorization: `Bearer ${key}`,
     };
     const shortCoursesSelectUrl =
-      adminOverviewShortCoursesStudioSupported === false
-        ? `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,modules_json,created_at&order=created_at.desc`
-        : `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,slug,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,modules_json,created_at&order=created_at.desc`;
+      `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,modules_json,created_at&order=created_at.desc`;
 
     try {
       const [
@@ -1391,30 +1470,16 @@ async function startServer() {
       const bookings = bookingsRes.ok ? ((await bookingsRes.json()) as Array<Record<string, unknown>>) : [];
       let shortCourses: Array<Record<string, unknown>> = [];
       if (shortCoursesRes.ok) {
-        if (adminOverviewShortCoursesStudioSupported === null) {
-          adminOverviewShortCoursesStudioSupported = true;
-        }
         shortCourses = (await shortCoursesRes.json()) as Array<Record<string, unknown>>;
       } else {
-        if (shortCoursesRes.status === 400) {
-          adminOverviewShortCoursesStudioSupported = false;
-        }
-        const legacyCoursesRes = await fetch(
-          `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,modules_json,created_at&order=created_at.desc`,
+        const minimalCoursesRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,created_at&order=created_at.desc`,
           { headers }
         ).catch(() => null);
-        if (legacyCoursesRes && legacyCoursesRes.ok) {
-          shortCourses = (await legacyCoursesRes.json()) as Array<Record<string, unknown>>;
+        if (minimalCoursesRes && minimalCoursesRes.ok) {
+          shortCourses = (await minimalCoursesRes.json()) as Array<Record<string, unknown>>;
         } else {
-          const minimalCoursesRes = await fetch(
-            `${SUPABASE_URL}/rest/v1/short_courses?select=id,title,summary,category,instructor_type,instructor_display_name,lecturer_id,price_zmw,created_at&order=created_at.desc`,
-            { headers }
-          ).catch(() => null);
-          if (minimalCoursesRes && minimalCoursesRes.ok) {
-            shortCourses = (await minimalCoursesRes.json()) as Array<Record<string, unknown>>;
-          } else {
-            logIfFailed('short_courses', minimalCoursesRes ?? legacyCoursesRes ?? shortCoursesRes);
-          }
+          logIfFailed('short_courses', minimalCoursesRes ?? shortCoursesRes);
         }
       }
       let rawResources: Array<Record<string, unknown>> = [];
@@ -2283,11 +2348,19 @@ async function startServer() {
       const nowIso = new Date().toISOString();
 
       const statusFilter = isPostApprovalRevoke
-        ? `id=eq.${encodeURIComponent(paymentId)}&status=in.(pending,approved,completed)`
-        : `id=eq.${encodeURIComponent(paymentId)}&status=eq.pending`;
+        ? `id=eq.${encodeURIComponent(paymentId)}&status=in.(pending,pending_verification,approved,completed)`
+        : `id=eq.${encodeURIComponent(paymentId)}&or=(status.in.(pending,pending_verification),verification_status.eq.pending_verification)`;
+
+      const nextVerificationStatus =
+        decision === 'approve'
+          ? 'verified'
+          : decision === 'reject'
+            ? 'rejected'
+            : nextStatus;
 
       const patchBody: Record<string, unknown> = {
         status: nextStatus,
+        verification_status: nextVerificationStatus,
         reviewed_by: auth.username || 'Admin',
         reviewed_at: nowIso,
       };
@@ -2305,6 +2378,20 @@ async function startServer() {
         },
         body: JSON.stringify(patchBody),
       });
+
+      if (!patchRes.ok) {
+        patchRes = await fetch(`${SUPABASE_URL}/rest/v1/payments?${statusFilter}`, {
+          method: 'PATCH',
+          headers: {
+            ...headers,
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify({
+            status: nextStatus,
+            verification_status: nextVerificationStatus,
+          }),
+        });
+      }
 
       if (!patchRes.ok) {
         patchRes = await fetch(`${SUPABASE_URL}/rest/v1/payments?${statusFilter}`, {
@@ -2420,22 +2507,33 @@ async function startServer() {
       const payment = patchedRows[0];
       const userId = typeof payment.user_id === 'string' ? payment.user_id.trim() : '';
       const plan = typeof payment.plan === 'string' ? payment.plan.trim() : '';
+      const planLower = plan.toLowerCase();
       const paymentCategory = String(payment.payment_category ?? '').trim().toLowerCase();
+      const paymentTypeLower = String(payment.payment_type ?? '').trim().toLowerCase();
+      const paymentMetaObj =
+        payment.metadata && typeof payment.metadata === 'object'
+          ? (payment.metadata as Record<string, unknown>)
+          : {};
+      const metaPaymentTypeLower = String(paymentMetaObj.payment_type ?? '').trim().toLowerCase();
       const amountZmw = Number(payment.amount_zmw) || 0;
       let updatedProfile: Record<string, unknown> | null = null;
 
       if (decision === 'approve' && userId) {
-        if (
+        const isSubscriptionPayment =
           paymentCategory === 'subscription' ||
-          plan === 'subscription' ||
-          plan === 'tier_2' ||
-          plan === 'tier_1' ||
-          plan === 'monthly'
-        ) {
+          paymentTypeLower === 'subscription' ||
+          metaPaymentTypeLower === 'subscription' ||
+          planLower === 'subscription' ||
+          planLower === 'tier_2' ||
+          planLower === 'tier_1' ||
+          planLower === 'tier_2_pro' ||
+          planLower === 'monthly' ||
+          planLower.startsWith('subscription:');
+        if (isSubscriptionPayment) {
           const existingProfile = await fetchContributorProfile(userId, headers);
           const nextEndsAt = extendIsoDateByDays(existingProfile?.subscription_ends_at, 30);
 
-          const profRes = await fetch(
+          let profRes = await fetch(
             `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`,
             {
               method: 'PATCH',
@@ -2446,28 +2544,83 @@ async function startServer() {
               body: JSON.stringify({
                 subscription_tier: 'tier_2',
                 subscription_ends_at: nextEndsAt,
+                subscription_status: 'active',
               }),
             }
           );
-          if (profRes.ok) {
-            const profRows = (await profRes.json()) as Array<Record<string, unknown>>;
-            updatedProfile = profRows[0] ?? null;
+          if (!profRes.ok) {
+            profRes = await fetch(
+              `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`,
+              {
+                method: 'PATCH',
+                headers: {
+                  ...headers,
+                  Prefer: 'return=representation',
+                },
+                body: JSON.stringify({
+                  subscription_tier: 'tier_2',
+                  subscription_ends_at: nextEndsAt,
+                }),
+              }
+            );
+          }
+          const profRows = profRes.ok
+            ? ((await profRes.json()) as Array<Record<string, unknown>>)
+            : [];
+          if (!profRes.ok || profRows.length === 0) {
+            res.status(!usingServiceRole ? 403 : 500).json({
+              error: !usingServiceRole
+                ? 'Administrator server permissions (SUPABASE_SERVICE_ROLE_KEY) are required to activate user subscriptions.'
+                : 'Payment was marked approved, but the user profile subscription could not be updated.',
+            });
+            return;
+          }
+          updatedProfile = profRows[0] ?? null;
+
+          const subPayload = {
+            user_id: userId,
+            plan: 'tier_2',
+            status: 'active',
+            amount_zmw: amountZmw > 0 ? amountZmw : 30,
+            started_at: nowIso,
+            expires_at: nextEndsAt,
+            updated_at: nowIso,
+          };
+          const { error: subUpsertErr } = await supabaseAdmin
+            .from('subscriptions')
+            .upsert(subPayload, { onConflict: 'user_id' });
+          if (subUpsertErr) {
+            const { data: existingSub } = await supabaseAdmin
+              .from('subscriptions')
+              .select('id')
+              .eq('user_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle();
+            if (existingSub?.id) {
+              await supabaseAdmin
+                .from('subscriptions')
+                .update({
+                  plan: 'tier_2',
+                  status: 'active',
+                  amount_zmw: amountZmw > 0 ? amountZmw : 30,
+                  expires_at: nextEndsAt,
+                  updated_at: nowIso,
+                })
+                .eq('id', existingSub.id);
+            } else {
+              await supabaseAdmin.from('subscriptions').insert({
+                user_id: userId,
+                plan: 'tier_2',
+                status: 'active',
+                amount_zmw: amountZmw > 0 ? amountZmw : 30,
+                started_at: nowIso,
+                expires_at: nextEndsAt,
+              });
+            }
           }
 
-          await fetch(`${SUPABASE_URL}/rest/v1/subscriptions`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              user_id: userId,
-              plan: 'tier_2',
-              status: 'active',
-              amount_zmw: amountZmw > 0 ? amountZmw : 30,
-              started_at: nowIso,
-              expires_at: nextEndsAt,
-            }),
-          }).catch(() => undefined);
-
-          await grantUserEntitlement({
+          const entitlementGranted = await grantUserEntitlement({
             userId,
             entitlementType: 'subscription',
             resourceId: 'monthly',
@@ -2476,7 +2629,16 @@ async function startServer() {
             expiresAt: nextEndsAt,
             metadata: { amount_zmw: amountZmw > 0 ? amountZmw : 30 },
           });
-          await refreshUserSubscriptionStatus(userId);
+          if (entitlementGranted) {
+            await refreshUserSubscriptionStatus(userId);
+          }
+          const refreshedProf = await fetchContributorProfile(userId, headers);
+          if (refreshedProf) {
+            updatedProfile = {
+              ...updatedProfile,
+              ...(refreshedProf as unknown as Record<string, unknown>),
+            };
+          }
         } else if (plan.startsWith('short_course:')) {
           const courseId = plan.slice('short_course:'.length).trim();
           if (courseId) {
@@ -4060,13 +4222,13 @@ async function startServer() {
         ? (row.attachments_json as Array<{ url?: string }>)
         : [];
       const attachmentUrl = attachments.find((a) => typeof a?.url === 'string' && a.url.trim())?.url?.trim() || '';
-      const storagePath =
-        extractScholarFilesBucketPath(sourceUrl) || extractScholarFilesBucketPath(attachmentUrl);
+      const storageTarget =
+        resolveAdminStorageDocTarget(sourceUrl) || resolveAdminStorageDocTarget(attachmentUrl);
 
-      if (storagePath) {
+      if (storageTarget?.kind === 'storage') {
         const { data: signed, error: signErr } = await supabaseAdmin.storage
-          .from('scholar-files')
-          .createSignedUrl(storagePath, 3600);
+          .from(storageTarget.bucket)
+          .createSignedUrl(storageTarget.path, 3600);
         if (signErr || !signed?.signedUrl) {
           res.status(500).json({ error: 'Unable to generate signed playback URL.' });
           return;
@@ -6200,9 +6362,13 @@ async function startServer() {
       safeSelect(`profiles?id=eq.${userId}&select=*`),
       safeSelect(`subscriptions?user_id=eq.${userId}&select=*`),
       safeSelect(`payments?user_id=eq.${userId}&select=*`),
-      safeSelect(`short_course_enrollments?user_id=eq.${userId}&select=*`),
+      safeSelect(
+        `short_course_enrollments?user_id=eq.${userId}&select=id,user_id,course_id,amount_paid_zmw,completed_modules,completed_at,enrolled_at`
+      ),
       safeSelect(`practice_attempts?user_id=eq.${userId}&select=*`),
-      safeSelect(`exam_countdowns?user_id=eq.${userId}&select=*`),
+      safeSelect(
+        `exam_countdowns?user_id=eq.${userId}&select=id,user_id,course_code,exam_title,exam_date,venue_or_notes,created_at`
+      ),
       safeSelect(`weekly_study_topics?user_id=eq.${userId}&select=*`),
       safeSelect(`reminder_queue?user_id=eq.${userId}&select=*`),
       safeSelect(
@@ -7262,10 +7428,12 @@ async function startServer() {
         return;
       }
 
+      const currentVerStatusLower = String(existing.verification_status ?? '').toLowerCase();
       if (
         !isPostApprovalRevoke &&
-        existing.status !== 'pending' &&
-        existing.verification_status !== 'pending_verification'
+        currentStatusLower !== 'pending' &&
+        currentStatusLower !== 'pending_verification' &&
+        currentVerStatusLower !== 'pending_verification'
       ) {
         res.status(409).json({
           error: `Payment was already ${String(existing.verification_status || existing.status)}.`,
@@ -7273,6 +7441,7 @@ async function startServer() {
         return;
       }
 
+      const { usingServiceRole } = getSupabaseServerKey();
       const nowIso = new Date().toISOString();
       const verifiedBy = auth.username || 'Admin';
       const nextStatus =
@@ -7305,50 +7474,85 @@ async function startServer() {
         updateFields.refunded_at = nowIso;
       }
 
-      let { data: updatedPayment, error: updateError } = await supabaseAdmin
-        .from('payments')
-        .update(updateFields)
-        .eq('id', paymentId)
-        .select()
-        .single();
+      const fallbackPayloads: Array<Record<string, unknown>> = [
+        updateFields,
+        {
+          status: nextStatus,
+          verification_status: nextVerificationStatus,
+          verified_by: verifiedBy,
+          verified_at: nowIso,
+        },
+        {
+          status: nextStatus,
+          verification_status: nextVerificationStatus,
+        },
+        {
+          status: nextStatus,
+        },
+      ];
 
-      if (updateError && (updateError.code === '42703' || updateError.code === 'PGRST204')) {
-        const retry = await supabaseAdmin
+      let updatedPayment: Record<string, unknown> | null = null;
+      let updateError: { code?: string; message?: string } | null = null;
+
+      for (const payload of fallbackPayloads) {
+        const attempt = await supabaseAdmin
           .from('payments')
-          .update({
-            status: nextStatus,
-            verification_status: nextVerificationStatus,
-            verified_by: verifiedBy,
-            verified_at: nowIso,
-            reviewed_by: verifiedBy,
-            reviewed_at: nowIso,
-          })
+          .update(payload)
           .eq('id', paymentId)
           .select()
-          .single();
-        updatedPayment = retry.data;
-        updateError = retry.error;
+          .maybeSingle();
+        if (!attempt.error && attempt.data) {
+          updatedPayment = attempt.data as Record<string, unknown>;
+          updateError = null;
+          break;
+        }
+        updateError = attempt.error;
+        if (
+          attempt.error &&
+          attempt.error.code !== '42703' &&
+          attempt.error.code !== 'PGRST204' &&
+          attempt.error.code !== '23514'
+        ) {
+          break;
+        }
       }
 
       if (updateError || !updatedPayment) {
-        res.status(500).json({ error: updateError?.message || 'Failed to update payment.' });
+        const statusCode = !updateError && !usingServiceRole ? 403 : 500;
+        const message =
+          updateError?.message ||
+          (!usingServiceRole
+            ? 'Administrator server permissions (SUPABASE_SERVICE_ROLE_KEY) are required to update payments.'
+            : 'Failed to update payment.');
+        res.status(statusCode).json({ error: message });
         return;
       }
 
       const userId = typeof updatedPayment.user_id === 'string' ? updatedPayment.user_id.trim() : '';
       const category = String(updatedPayment.payment_category || 'general').trim().toLowerCase();
+      const payType = String(updatedPayment.payment_type || '').trim().toLowerCase();
+      const payMetaObj =
+        updatedPayment.metadata && typeof updatedPayment.metadata === 'object'
+          ? (updatedPayment.metadata as Record<string, unknown>)
+          : {};
+      const metaPayType = String(payMetaObj.payment_type || '').trim().toLowerCase();
       const planStr = typeof updatedPayment.plan === 'string' ? updatedPayment.plan.trim() : '';
+      const planLower = planStr.toLowerCase();
       const amountZmw = Number(updatedPayment.amount_zmw) || 0;
       let updatedProfile: Record<string, unknown> | null = null;
 
       if (normalizedAction === 'verify' && userId) {
-        if (
+        const isSubscriptionPayment =
           category === 'subscription' ||
-          planStr === 'subscription' ||
-          planStr === 'tier_2' ||
-          planStr === 'tier_1' ||
-          planStr === 'monthly'
-        ) {
+          payType === 'subscription' ||
+          metaPayType === 'subscription' ||
+          planLower === 'subscription' ||
+          planLower === 'tier_2' ||
+          planLower === 'tier_1' ||
+          planLower === 'tier_2_pro' ||
+          planLower === 'monthly' ||
+          planLower.startsWith('subscription:');
+        if (isSubscriptionPayment) {
           const { data: profData } = await supabaseAdmin
             .from('profiles')
             .select('id, subscription_ends_at')
@@ -7360,21 +7564,47 @@ async function startServer() {
             30
           );
 
-          const { data: patchedProf } = await supabaseAdmin
+          let profAttempt = await supabaseAdmin
             .from('profiles')
             .update({
               subscription_tier: 'tier_2',
               subscription_ends_at: nextEndsAt,
+              subscription_status: 'active',
             })
             .eq('id', userId)
             .select()
             .maybeSingle();
 
-          if (patchedProf) {
-            updatedProfile = patchedProf as Record<string, unknown>;
+          if (
+            profAttempt.error &&
+            (profAttempt.error.code === '42703' || profAttempt.error.code === 'PGRST204')
+          ) {
+            profAttempt = await supabaseAdmin
+              .from('profiles')
+              .update({
+                subscription_tier: 'tier_2',
+                subscription_ends_at: nextEndsAt,
+              })
+              .eq('id', userId)
+              .select()
+              .maybeSingle();
           }
 
-          await supabaseAdmin
+          if (profAttempt.error || !profAttempt.data) {
+            logServerError('payments.verify.profileUpdate', profAttempt.error ?? new Error('0 profile rows updated'));
+            res.status(!profAttempt.error && !usingServiceRole ? 403 : 500).json({
+              error:
+                profAttempt.error?.message ||
+                (!usingServiceRole
+                  ? 'Administrator server permissions (SUPABASE_SERVICE_ROLE_KEY) are required to activate user subscriptions.'
+                  : 'Payment was verified, but the subscriber profile could not be activated.'),
+            });
+            return;
+          }
+
+          updatedProfile = profAttempt.data as Record<string, unknown>;
+
+          const { error: subUpsertErr } = await supabaseAdmin
             .from('subscriptions')
             .upsert(
               {
@@ -7388,8 +7618,38 @@ async function startServer() {
               },
               { onConflict: 'user_id' }
             );
+          if (subUpsertErr) {
+            const { data: existingSub } = await supabaseAdmin
+              .from('subscriptions')
+              .select('id')
+              .eq('user_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle();
+            if (existingSub?.id) {
+              await supabaseAdmin
+                .from('subscriptions')
+                .update({
+                  plan: 'tier_2',
+                  status: 'active',
+                  amount_zmw: amountZmw > 0 ? amountZmw : 30,
+                  expires_at: nextEndsAt,
+                  updated_at: nowIso,
+                })
+                .eq('id', existingSub.id);
+            } else {
+              await supabaseAdmin.from('subscriptions').insert({
+                user_id: userId,
+                plan: 'tier_2',
+                status: 'active',
+                amount_zmw: amountZmw > 0 ? amountZmw : 30,
+                started_at: nowIso,
+                expires_at: nextEndsAt,
+              });
+            }
+          }
 
-          await grantUserEntitlement({
+          const entitlementGranted = await grantUserEntitlement({
             userId,
             entitlementType: 'subscription',
             resourceId: 'monthly',
@@ -7398,7 +7658,17 @@ async function startServer() {
             expiresAt: nextEndsAt,
             metadata: { amount_zmw: amountZmw > 0 ? amountZmw : 30, verified_by: verifiedBy },
           });
-          await refreshUserSubscriptionStatus(userId);
+          if (entitlementGranted) {
+            await refreshUserSubscriptionStatus(userId);
+          }
+          const { data: refreshedProf } = await supabaseAdmin
+            .from('profiles')
+            .select('*')
+            .eq('id', userId)
+            .maybeSingle();
+          if (refreshedProf) {
+            updatedProfile = refreshedProf as Record<string, unknown>;
+          }
         } else if (category === 'short_course' || planStr.startsWith('short_course:')) {
           const payMeta =
             updatedPayment.metadata && typeof updatedPayment.metadata === 'object'
@@ -8104,6 +8374,38 @@ async function startServer() {
     }
     return distCandidate;
   };
+
+  app.get('/robots.txt', (_req: Request, res: Response) => {
+    const filePath = resolvePublishedOrPublicFile('robots.txt');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.status(200).sendFile(filePath, (err) => {
+      if (err && !res.headersSent) {
+        res
+          .status(200)
+          .type('text/plain; charset=utf-8')
+          .send('User-agent: *\nAllow: /\nSitemap: https://my-scholar.fly.dev/sitemap.xml\n');
+      }
+    });
+  });
+
+  app.get('/sitemap.xml', (_req: Request, res: Response) => {
+    const filePath = resolvePublishedOrPublicFile('sitemap.xml');
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.status(200).sendFile(filePath, (err) => {
+      if (err && !res.headersSent) {
+        res
+          .status(200)
+          .type('application/xml; charset=utf-8')
+          .send(
+            '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url><loc>https://my-scholar.fly.dev/</loc></url>\n</urlset>\n'
+          );
+      }
+    });
+  });
 
   app.get('/.well-known/assetlinks.json', (_req: Request, res: Response) => {
     const filePath = resolvePublishedOrPublicFile(path.join('.well-known', 'assetlinks.json'));

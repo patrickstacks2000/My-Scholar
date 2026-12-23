@@ -276,9 +276,36 @@ export function useAccessState(
 
     const unsubscribe = subscribeToAccessStateChanges(userId, handleRealtimeChange);
 
+    let lastFocusRefreshAt = 0;
+    const handleVisibilityOrFocus = () => {
+      if (!active) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastFocusRefreshAt < 15_000) return;
+      lastFocusRefreshAt = now;
+      void (async () => {
+        const [, refreshedProfile] = await Promise.all([
+          refresh(true),
+          fetchProfile(userId).catch(() => null),
+        ]);
+        if (active && refreshedProfile) {
+          onProfileRefreshedRef.current?.(refreshedProfile);
+        }
+      })();
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleVisibilityOrFocus);
+      document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    }
+
     return () => {
       active = false;
       unsubscribe();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleVisibilityOrFocus);
+        document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      }
     };
   }, [profile?.id, profile?.role, applyAccessState, refresh]);
 

@@ -1,36 +1,86 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
-import { AccountStatusLockout } from './components/AccountStatusLockout';
-import { AdminPortalModal } from './components/AdminPortalModal';
-import { AdminPortalView } from './components/AdminPortalView';
 import { AppShell, type WorkspaceSection } from './components/AppShell';
 import { AuthView } from './components/AuthView';
-import { DashboardView } from './components/DashboardView';
-import { ExamFolderView } from './components/ExamFolderView';
-import { FileHubView } from './components/FileHubView';
 import {
   FirstTimeTourModal,
   isForcedTourPreview,
   setTourDismissedLocally,
   shouldAutoOpenTour,
 } from './components/FirstTimeTourModal';
-import { KuzipaView } from './components/KuzipaView';
-import { LecturerHubView } from './components/LecturerHubView';
-import { LegalDocumentModal, LegalDocumentPage } from './components/LegalDocumentView';
-import { LecturerProfileView } from './components/LecturerProfileView';
-import { OnboardingWizard } from './components/OnboardingWizard';
-import { ProfileView } from './components/ProfileView';
-import { ResetPasswordView } from './components/ResetPasswordView';
-import { ShortCoursesView } from './components/ShortCoursesView';
-import { LecturerCourseStudio } from './components/LecturerCourseStudio';
-import { CoursePlayerView } from './components/CoursePlayerView';
-import { SocialHubView } from './components/SocialHubView';
-import { StudyCalendarView } from './components/StudyCalendarView';
-import { TeachingLedgerView } from './components/TeachingLedgerView';
-import { UploadResourceView } from './components/UploadResourceView';
-import { UpgradePaywallModal } from './components/UpgradePaywallModal';
-import { PaymentsView } from './components/PaymentsView';
-import { VideoHubView } from './components/VideoHubView';
+
+const AccountStatusLockout = lazy(() =>
+  import('./components/AccountStatusLockout').then((m) => ({ default: m.AccountStatusLockout }))
+);
+const AdminPortalModal = lazy(() =>
+  import('./components/AdminPortalModal').then((m) => ({ default: m.AdminPortalModal }))
+);
+const AdminPortalView = lazy(() =>
+  import('./components/AdminPortalView').then((m) => ({ default: m.AdminPortalView }))
+);
+const CoursePlayerView = lazy(() =>
+  import('./components/CoursePlayerView').then((m) => ({ default: m.CoursePlayerView }))
+);
+const DashboardView = lazy(() =>
+  import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const ExamFolderView = lazy(() =>
+  import('./components/ExamFolderView').then((m) => ({ default: m.ExamFolderView }))
+);
+const FileHubView = lazy(() =>
+  import('./components/FileHubView').then((m) => ({ default: m.FileHubView }))
+);
+const KuzipaView = lazy(() =>
+  import('./components/KuzipaView').then((m) => ({ default: m.KuzipaView }))
+);
+const LecturerCourseStudio = lazy(() =>
+  import('./components/LecturerCourseStudio').then((m) => ({ default: m.LecturerCourseStudio }))
+);
+const LecturerHubView = lazy(() =>
+  import('./components/LecturerHubView').then((m) => ({ default: m.LecturerHubView }))
+);
+const LecturerProfileView = lazy(() =>
+  import('./components/LecturerProfileView').then((m) => ({ default: m.LecturerProfileView }))
+);
+const LegalDocumentModal = lazy(() =>
+  import('./components/LegalDocumentView').then((m) => ({ default: m.LegalDocumentModal }))
+);
+const LegalDocumentPage = lazy(() =>
+  import('./components/LegalDocumentView').then((m) => ({ default: m.LegalDocumentPage }))
+);
+const OnboardingWizard = lazy(() =>
+  import('./components/OnboardingWizard').then((m) => ({ default: m.OnboardingWizard }))
+);
+const PaymentsView = lazy(() =>
+  import('./components/PaymentsView').then((m) => ({ default: m.PaymentsView }))
+);
+const ProfileView = lazy(() =>
+  import('./components/ProfileView').then((m) => ({ default: m.ProfileView }))
+);
+const ResetPasswordView = lazy(() =>
+  import('./components/ResetPasswordView').then((m) => ({ default: m.ResetPasswordView }))
+);
+const ShortCoursesView = lazy(() =>
+  import('./components/ShortCoursesView').then((m) => ({ default: m.ShortCoursesView }))
+);
+const SocialHubView = lazy(() =>
+  import('./components/SocialHubView').then((m) => ({ default: m.SocialHubView }))
+);
+const StudyCalendarView = lazy(() =>
+  import('./components/StudyCalendarView').then((m) => ({ default: m.StudyCalendarView }))
+);
+const TeachingLedgerView = lazy(() =>
+  import('./components/TeachingLedgerView').then((m) => ({ default: m.TeachingLedgerView }))
+);
+const UpgradePaywallModal = lazy(() =>
+  import('./components/UpgradePaywallModal').then((m) => ({ default: m.UpgradePaywallModal }))
+);
+const UploadResourceView = lazy(() =>
+  import('./components/UploadResourceView').then((m) => ({ default: m.UploadResourceView }))
+);
+const VideoHubView = lazy(() =>
+  import('./components/VideoHubView').then((m) => ({ default: m.VideoHubView }))
+);
 import {
   ADMIN_SESSION_PROFILE_ID,
   createAdminSessionProfile,
@@ -74,6 +124,15 @@ function normalizeProfileForSession(p: Profile): Profile {
     };
   }
   return p;
+}
+
+function SectionSuspenseFallback() {
+  return (
+    <div className="min-h-[260px] flex flex-col items-center justify-center p-6">
+      <Loader2 className="h-5 w-5 animate-spin text-[#1E3A5F]" aria-hidden="true" />
+      <p className="mt-2.5 text-xs text-slate-500">Loading workspace…</p>
+    </div>
+  );
 }
 
 export default function App() {
@@ -453,44 +512,52 @@ export default function App() {
     }
   };
 
-  const renderLegalModal = () => (
-    <LegalDocumentModal
-      docId={legalModalDoc}
-      onSelectDoc={(docId) => setLegalModalDoc(docId)}
-      onOpenStandaloneRoute={(docId) => navigateToLegalRoute(docId)}
-      onClose={() => setLegalModalDoc(null)}
-    />
-  );
+  const renderLegalModal = () =>
+    legalModalDoc ? (
+      <Suspense fallback={null}>
+        <LegalDocumentModal
+          docId={legalModalDoc}
+          onSelectDoc={(docId) => setLegalModalDoc(docId)}
+          onOpenStandaloneRoute={(docId) => navigateToLegalRoute(docId)}
+          onClose={() => setLegalModalDoc(null)}
+        />
+      </Suspense>
+    ) : null;
 
-  const renderAdminSignInModal = () => (
-    <AdminPortalModal
-      open={adminPortalOpen}
-      adminToken={adminToken}
-      onAdminAuthenticated={(token) => {
-        applyAdminToken(token);
-        setAuthRedirectError(null);
-        setAdminPortalOpen(false);
-        setSubscriptionBanner(null);
-        setProfile((current) =>
-          current && current.id !== ADMIN_SESSION_PROFILE_ID && current.role === 'admin'
-            ? normalizeProfileForSession(current)
-            : createAdminSessionProfile('Admin')
-        );
-        setSection('admin');
-      }}
-      onAdminSignedOut={() => applyAdminToken(null)}
-      onClose={() => setAdminPortalOpen(false)}
-    />
-  );
+  const renderAdminSignInModal = () =>
+    adminPortalOpen ? (
+      <Suspense fallback={null}>
+        <AdminPortalModal
+          open={adminPortalOpen}
+          adminToken={adminToken}
+          onAdminAuthenticated={(token) => {
+            applyAdminToken(token);
+            setAuthRedirectError(null);
+            setAdminPortalOpen(false);
+            setSubscriptionBanner(null);
+            setProfile((current) =>
+              current && current.id !== ADMIN_SESSION_PROFILE_ID && current.role === 'admin'
+                ? normalizeProfileForSession(current)
+                : createAdminSessionProfile('Admin')
+            );
+            setSection('admin');
+          }}
+          onAdminSignedOut={() => applyAdminToken(null)}
+          onClose={() => setAdminPortalOpen(false)}
+        />
+      </Suspense>
+    ) : null;
 
   if (activeLegalRoute) {
     return (
       <>
-        <LegalDocumentPage
-          docId={activeLegalRoute}
-          onSelectDoc={(docId) => navigateToLegalRoute(docId)}
-          onBackToApp={exitLegalRoute}
-        />
+        <Suspense fallback={<SectionSuspenseFallback />}>
+          <LegalDocumentPage
+            docId={activeLegalRoute}
+            onSelectDoc={(docId) => navigateToLegalRoute(docId)}
+            onBackToApp={exitLegalRoute}
+          />
+        </Suspense>
         {renderLegalModal()}
       </>
     );
@@ -506,36 +573,38 @@ export default function App() {
   if (isPasswordRecoveryRoute) {
     return (
       <>
-        <ResetPasswordView
-          userEmail={recoveryEmail}
-          onOpenLegal={(docId) => setLegalModalDoc(docId)}
-          onComplete={async () => {
-            if (typeof window !== 'undefined') {
-              window.history.replaceState(null, '', '/');
-            }
-            const {
-              data: { session },
-            } = await supabase.auth.getSession();
-            if (session?.user) {
-              const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
-              const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
-                email: session.user.email ?? null,
-                userMetadata: session.user.user_metadata,
-              });
-              setProfile(normalizeProfileForSession(loadedProfile));
-            }
-            setPasswordRecoveryMode(false);
-            setRecoveryEmail(null);
-          }}
-          onCancelToSignIn={async () => {
-            if (typeof window !== 'undefined') {
-              window.history.replaceState(null, '', '/');
-            }
-            await handleSignOut();
-            setPasswordRecoveryMode(false);
-            setRecoveryEmail(null);
-          }}
-        />
+        <Suspense fallback={<SectionSuspenseFallback />}>
+          <ResetPasswordView
+            userEmail={recoveryEmail}
+            onOpenLegal={(docId) => setLegalModalDoc(docId)}
+            onComplete={async () => {
+              if (typeof window !== 'undefined') {
+                window.history.replaceState(null, '', '/');
+              }
+              const {
+                data: { session },
+              } = await supabase.auth.getSession();
+              if (session?.user) {
+                const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
+                const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
+                  email: session.user.email ?? null,
+                  userMetadata: session.user.user_metadata,
+                });
+                setProfile(normalizeProfileForSession(loadedProfile));
+              }
+              setPasswordRecoveryMode(false);
+              setRecoveryEmail(null);
+            }}
+            onCancelToSignIn={async () => {
+              if (typeof window !== 'undefined') {
+                window.history.replaceState(null, '', '/');
+              }
+              await handleSignOut();
+              setPasswordRecoveryMode(false);
+              setRecoveryEmail(null);
+            }}
+          />
+        </Suspense>
         {renderLegalModal()}
       </>
     );
@@ -618,14 +687,16 @@ export default function App() {
   if (isAccountSuspended(profile)) {
     return (
       <>
-        <AccountStatusLockout
-          profile={profile}
-          mode="suspended"
-          onProfileRefreshed={(updated) => setProfile(normalizeProfileForSession(updated))}
-          onSignOut={handleSignOut}
-          onOpenAdminPortal={() => setAdminPortalOpen(true)}
-          onOpenLegal={(docId) => setLegalModalDoc(docId)}
-        />
+        <Suspense fallback={<SectionSuspenseFallback />}>
+          <AccountStatusLockout
+            profile={profile}
+            mode="suspended"
+            onProfileRefreshed={(updated) => setProfile(normalizeProfileForSession(updated))}
+            onSignOut={handleSignOut}
+            onOpenAdminPortal={() => setAdminPortalOpen(true)}
+            onOpenLegal={(docId) => setLegalModalDoc(docId)}
+          />
+        </Suspense>
         {renderAdminSignInModal()}
         {renderLegalModal()}
       </>
@@ -635,23 +706,25 @@ export default function App() {
   if (!profile.onboarding_completed && profile.role !== 'admin') {
     return (
       <>
-        <OnboardingWizard
-          profile={profile}
-          onCompleted={(updatedProfile) => {
-            const normalized = normalizeProfileForSession(updatedProfile);
-            setProfile(normalized);
-            setSection(
-              normalized.role === 'lecturer' && !isApprovedLecturer(normalized)
-                ? 'lecturer_profile'
-                : 'dashboard'
-            );
-          }}
-          onSignedOut={() => {
-            setProfile(null);
-            setSection('dashboard');
-          }}
-          onOpenLegal={(docId) => setLegalModalDoc(docId)}
-        />
+        <Suspense fallback={<SectionSuspenseFallback />}>
+          <OnboardingWizard
+            profile={profile}
+            onCompleted={(updatedProfile) => {
+              const normalized = normalizeProfileForSession(updatedProfile);
+              setProfile(normalized);
+              setSection(
+                normalized.role === 'lecturer' && !isApprovedLecturer(normalized)
+                  ? 'lecturer_profile'
+                  : 'dashboard'
+              );
+            }}
+            onSignedOut={() => {
+              setProfile(null);
+              setSection('dashboard');
+            }}
+            onOpenLegal={(docId) => setLegalModalDoc(docId)}
+          />
+        </Suspense>
         {renderAdminSignInModal()}
         {renderLegalModal()}
       </>
@@ -733,120 +806,126 @@ export default function App() {
         subscriptionBanner={subscriptionBanner}
         onDismissBanner={() => setSubscriptionBanner(null)}
       >
-        {courseRoute ? (
-          <CoursePlayerView
-            slug={courseRoute}
-            profile={profile}
-            paymentsOnly={isPaymentsOnly}
-            activeShortCourseIds={access.activeShortCourseIds}
-            onReturnToPayments={() => {
-              setCourseRoute(null);
-              setSection('payments');
-              if (typeof window !== 'undefined') {
-                window.history.replaceState({ section: 'payments' }, '', '/payments');
-              }
-            }}
-          />
-        ) : effectiveSection === 'studio' && isApprovedLecturer(profile) ? (
-          <LecturerCourseStudio profile={profile} />
-        ) : effectiveSection === 'dashboard' && (
-          <DashboardView
-            profile={profile}
-            entitlements={userEntitlements}
-            onNavigate={setSection}
-          />
-        )}
-        {effectiveSection === 'social' && <SocialHubView profile={profile} />}
-        {effectiveSection === 'kuzipa' && (
-          <KuzipaView profile={profile} entitlements={userEntitlements} />
-        )}
-        {effectiveSection === 'files' && <FileHubView profile={profile} />}
-        {effectiveSection === 'videos' && <VideoHubView profile={profile} />}
-        {!courseRoute && effectiveSection === 'courses' && <ShortCoursesView profile={profile} />}
-        {effectiveSection === 'exams' && (
-          <ExamFolderView profile={profile} initialTab="quizlets" />
-        )}
-        {effectiveSection === 'practice_exams' && (
-          <ExamFolderView profile={profile} initialTab="practice_exams" />
-        )}
-        {effectiveSection === 'calendar' && (
-          <StudyCalendarView
-            profile={profile}
-            onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
-            onNavigate={setSection}
-          />
-        )}
-        {effectiveSection === 'lecturers' && <LecturerHubView profile={profile} />}
-        {effectiveSection === 'teaching' && isApprovedLecturer(profile) && (
-          <TeachingLedgerView
-            profile={profile}
-            onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
-          />
-        )}
-        {effectiveSection === 'upload' && canUploadResources(profile) && (
-          <UploadResourceView
-            profile={profile}
-            onNavigate={setSection}
-            onUploaded={(created) => {
-              setSection(created.hub_type === 'video' ? 'videos' : 'files');
-            }}
-          />
-        )}
-        {effectiveSection === 'payments' && (
-          <PaymentsView
-            profile={profile}
-            entitlements={userEntitlements}
-            onEntitlementsRefreshed={(nextEnts) => {
-              setUserEntitlements(nextEnts);
-              void access.refresh();
-            }}
-            onProfileRefreshed={(updated) => setProfile(normalizeProfileForSession(updated))}
-          />
-        )}
-        {effectiveSection === 'lecturer_profile' && profile.role === 'lecturer' && (
-          <LecturerProfileView
-            profile={profile}
-            onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
-          />
-        )}
-        {effectiveSection === 'profile' && (
-          <ProfileView
-            profile={profile}
-            entitlements={userEntitlements}
-            onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
-            onAccountDeleted={handleSignOut}
-            onReplayTour={() => setTourOpen(true)}
-          />
-        )}
-        {effectiveSection === 'admin' && profile.role === 'admin' && (
-          <AdminPortalView
-            profile={profile}
-            adminToken={adminToken}
-            onAdminAuthenticated={(token) => applyAdminToken(token)}
-            onProfileMutated={(updated) => {
-              setProfile((current) =>
-                current && current.id === updated.id
-                  ? normalizeProfileForSession({ ...current, ...updated })
-                  : current
-              );
-            }}
-          />
-        )}
+        <Suspense fallback={<SectionSuspenseFallback />}>
+          {courseRoute ? (
+            <CoursePlayerView
+              slug={courseRoute}
+              profile={profile}
+              paymentsOnly={isPaymentsOnly}
+              activeShortCourseIds={access.activeShortCourseIds}
+              onReturnToPayments={() => {
+                setCourseRoute(null);
+                setSection('payments');
+                if (typeof window !== 'undefined') {
+                  window.history.replaceState({ section: 'payments' }, '', '/payments');
+                }
+              }}
+            />
+          ) : effectiveSection === 'studio' && isApprovedLecturer(profile) ? (
+            <LecturerCourseStudio profile={profile} />
+          ) : effectiveSection === 'dashboard' && (
+            <DashboardView
+              profile={profile}
+              entitlements={userEntitlements}
+              onNavigate={setSection}
+            />
+          )}
+          {effectiveSection === 'social' && <SocialHubView profile={profile} />}
+          {effectiveSection === 'kuzipa' && (
+            <KuzipaView profile={profile} entitlements={userEntitlements} />
+          )}
+          {effectiveSection === 'files' && <FileHubView profile={profile} />}
+          {effectiveSection === 'videos' && <VideoHubView profile={profile} />}
+          {!courseRoute && effectiveSection === 'courses' && <ShortCoursesView profile={profile} />}
+          {effectiveSection === 'exams' && (
+            <ExamFolderView profile={profile} initialTab="quizlets" />
+          )}
+          {effectiveSection === 'practice_exams' && (
+            <ExamFolderView profile={profile} initialTab="practice_exams" />
+          )}
+          {effectiveSection === 'calendar' && (
+            <StudyCalendarView
+              profile={profile}
+              onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
+              onNavigate={setSection}
+            />
+          )}
+          {effectiveSection === 'lecturers' && <LecturerHubView profile={profile} />}
+          {effectiveSection === 'teaching' && isApprovedLecturer(profile) && (
+            <TeachingLedgerView
+              profile={profile}
+              onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
+            />
+          )}
+          {effectiveSection === 'upload' && canUploadResources(profile) && (
+            <UploadResourceView
+              profile={profile}
+              onNavigate={setSection}
+              onUploaded={(created) => {
+                setSection(created.hub_type === 'video' ? 'videos' : 'files');
+              }}
+            />
+          )}
+          {effectiveSection === 'payments' && (
+            <PaymentsView
+              profile={profile}
+              entitlements={userEntitlements}
+              onEntitlementsRefreshed={(nextEnts) => {
+                setUserEntitlements(nextEnts);
+                void access.refresh();
+              }}
+              onProfileRefreshed={(updated) => setProfile(normalizeProfileForSession(updated))}
+            />
+          )}
+          {effectiveSection === 'lecturer_profile' && profile.role === 'lecturer' && (
+            <LecturerProfileView
+              profile={profile}
+              onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
+            />
+          )}
+          {effectiveSection === 'profile' && (
+            <ProfileView
+              profile={profile}
+              entitlements={userEntitlements}
+              onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
+              onAccountDeleted={handleSignOut}
+              onReplayTour={() => setTourOpen(true)}
+            />
+          )}
+          {effectiveSection === 'admin' && profile.role === 'admin' && (
+            <AdminPortalView
+              profile={profile}
+              adminToken={adminToken}
+              onAdminAuthenticated={(token) => applyAdminToken(token)}
+              onProfileMutated={(updated) => {
+                setProfile((current) =>
+                  current && current.id === updated.id
+                    ? normalizeProfileForSession({ ...current, ...updated })
+                    : current
+                );
+              }}
+            />
+          )}
+        </Suspense>
       </AppShell>
 
-      <UpgradePaywallModal
-        open={isPaywallOpen}
-        forced={false}
-        profile={profile}
-        entitlements={userEntitlements}
-        defaultPlan={upgradeDefaultPlan}
-        onClose={() => {
-          setUpgradeModalOpen(false);
-        }}
-        onPaymentSubmitted={handlePaymentSubmitted}
-        onUpgraded={handleUpgraded}
-        onSignOut={handleSignOut}
-      />
+      {isPaywallOpen && (
+        <Suspense fallback={null}>
+          <UpgradePaywallModal
+            open={isPaywallOpen}
+            forced={false}
+            profile={profile}
+            entitlements={userEntitlements}
+            defaultPlan={upgradeDefaultPlan}
+            onClose={() => {
+              setUpgradeModalOpen(false);
+            }}
+            onPaymentSubmitted={handlePaymentSubmitted}
+            onUpgraded={handleUpgraded}
+            onSignOut={handleSignOut}
+          />
+        </Suspense>
+      )}
 
       <FirstTimeTourModal
         userId={profile.id}

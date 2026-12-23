@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -50,7 +50,10 @@ import {
 } from '../utils/fileHubSearch';
 import { formatFileSize } from '../utils/kuzipa';
 import { GeneralPaymentRequestForm } from './GeneralPaymentRequestForm';
-import { UploadResourceModal } from './UploadResourceModal';
+
+const UploadResourceModal = lazy(() =>
+  import('./UploadResourceModal').then((m) => ({ default: m.UploadResourceModal }))
+);
 
 interface VideoHubViewProps {
   profile: Profile;
@@ -1206,12 +1209,13 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
         </div>
       )}
 
-      {canContribute && (
-        <UploadResourceModal
-          open={uploadOpen}
-          profile={profile}
-          initialHubType="video"
-          onClose={() => setUploadOpen(false)}
+      {canContribute && uploadOpen && (
+        <Suspense fallback={null}>
+          <UploadResourceModal
+            open={uploadOpen}
+            profile={profile}
+            initialHubType="video"
+            onClose={() => setUploadOpen(false)}
           onUploaded={(created) => {
             const resolvedHubType = created.hub_type || 'video';
             if (resolvedHubType === 'video') {
@@ -1242,7 +1246,8 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
             }
             loadVideos();
           }}
-        />
+          />
+        </Suspense>
       )}
     </div>
   );

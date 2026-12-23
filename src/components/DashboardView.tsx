@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -16,16 +16,6 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import {
-  Bar,
-  CartesianGrid,
-  ComposedChart,
-  Line,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import {
   ADMIN_SESSION_PROFILE_ID,
   fetchDashboardResources,
@@ -66,7 +56,11 @@ import {
 import { computeSubscriptionState } from '../utils/subscription';
 import type { UserEntitlement } from '../utils/entitlements';
 import type { WorkspaceSection } from './AppShell';
-import { UploadResourceModal } from './UploadResourceModal';
+
+const DashboardActivityChart = lazy(() => import('./DashboardActivityChart'));
+const UploadResourceModal = lazy(() =>
+  import('./UploadResourceModal').then((m) => ({ default: m.UploadResourceModal }))
+);
 
 interface DashboardViewProps {
   profile: Profile;
@@ -89,32 +83,22 @@ export function DashboardView({ profile, entitlements, onNavigate }: DashboardVi
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
 
+  const loadEpochRef = useRef(0);
+
   const loadDashboard = async (forceRefresh: boolean = false) => {
+    const epoch = ++loadEpochRef.current;
     setLoading(true);
     setErrorMessage(null);
     try {
       const isRealUser = Boolean(profile.id && profile.id !== ADMIN_SESSION_PROFILE_ID);
       const currentWeekIso = getWeekStartIso();
 
-      const [
-        resourceRes,
-        catalogRes,
-        attemptsRes,
-        coursesRes,
-        enrollmentsRes,
-        weeklyRes,
-        countdownsRes,
-      ] = await Promise.allSettled([
+      const [resourceRes, catalogRes] = await Promise.allSettled([
         fetchDashboardResources({ forceRefresh }),
         fetchInstitutionsAndPrograms({ forceRefresh }),
-        isRealUser ? fetchPracticeAttempts(profile.id) : Promise.resolve([]),
-        fetchShortCourses({ forceRefresh }),
-        isRealUser ? fetchMyShortCourseEnrollments(profile.id) : Promise.resolve([]),
-        isRealUser
-          ? fetchWeeklyStudyTopics(profile.id, currentWeekIso)
-          : Promise.resolve([]),
-        isRealUser ? fetchExamCountdowns(profile.id) : Promise.resolve([]),
       ]);
+
+      if (loadEpochRef.current !== epoch) return;
 
       if (resourceRes.status === 'fulfilled') {
         setResources(resourceRes.value);
@@ -132,22 +116,50 @@ export function DashboardView({ profile, entitlements, onNavigate }: DashboardVi
         );
       }
 
-      setPracticeAttempts(attemptsRes.status === 'fulfilled' ? attemptsRes.value : []);
-      setShortCourses(coursesRes.status === 'fulfilled' ? coursesRes.value : []);
-      setShortCourseEnrollments(enrollmentsRes.status === 'fulfilled' ? enrollmentsRes.value : []);
-      setWeeklyTopics(weeklyRes.status === 'fulfilled' ? weeklyRes.value : []);
-      setExamCountdowns(countdownsRes.status === 'fulfilled' ? countdownsRes.value : []);
+      setLoading(false);
+
+      // Defer non-critical secondary analytics/calendar fetches until after first paint
+      const runSecondaryFetches = () => {
+        if (loadEpochRef.current !== epoch) return;
+        void Promise.allSettled([
+          isRealUser ? fetchPracticeAttempts(profile.id) : Promise.resolve([]),
+          fetchShortCourses({ forceRefresh }),
+          isRealUser ? fetchMyShortCourseEnrollments(profile.id) : Promise.resolve([]),
+          isRealUser
+            ? fetchWeeklyStudyTopics(profile.id, currentWeekIso)
+            : Promise.resolve([]),
+          isRealUser ? fetchExamCountdowns(profile.id) : Promise.resolve([]),
+        ]).then(([attemptsRes, coursesRes, enrollmentsRes, weeklyRes, countdownsRes]) => {
+          if (loadEpochRef.current !== epoch) return;
+          setPracticeAttempts(attemptsRes.status === 'fulfilled' ? attemptsRes.value : []);
+          setShortCourses(coursesRes.status === 'fulfilled' ? coursesRes.value : []);
+          setShortCourseEnrollments(enrollmentsRes.status === 'fulfilled' ? enrollmentsRes.value : []);
+          setWeeklyTopics(weeklyRes.status === 'fulfilled' ? weeklyRes.value : []);
+          setExamCountdowns(countdownsRes.status === 'fulfilled' ? countdownsRes.value : []);
+        });
+      };
+
+      if (!forceRefresh && typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => {
+          window.setTimeout(runSecondaryFetches, 0);
+        });
+      } else {
+        runSecondaryFetches();
+      }
     } catch (err) {
+      if (loadEpochRef.current !== epoch) return;
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load dashboard data.'
       );
-    } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
     void loadDashboard(false);
+    return () => {
+      loadEpochRef.current += 1;
+    };
   }, [profile.id, profile.institution_id, profile.program_id]);
 
   const savedCourses = useMemo(() => getSavedCoursesForProfile(profile), [profile]);
@@ -560,86 +572,16 @@ export function DashboardView({ profile, entitlements, onNavigate }: DashboardVi
               </div>
             </div>
           ) : (
-            <div className="h-72 w-full pt-2">
-              <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart
-                  data={analytics.dailySeries}
-                  margin={{ top: 10, right: 12, left: -16, bottom: 0 }}
-                >
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                  <XAxis
-                    dataKey="dayLabel"
-                    stroke="#64748B"
-                    fontSize={11}
-                    tickLine={false}
-                    axisLine={{ stroke: '#CBD5E1' }}
-                  />
-                  <YAxis
-                    yAxisId="left"
-                    stroke="#64748B"
-                    fontSize={11}
-                    tickLine={false}
-                    axisLine={{ stroke: '#CBD5E1' }}
-                    allowDecimals={false}
-                  />
-                  <YAxis
-                    yAxisId="right"
-                    orientation="right"
-                    domain={[0, 100]}
-                    stroke="#D97706"
-                    fontSize={11}
-                    tickLine={false}
-                    axisLine={false}
-                    unit="%"
-                  />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#FFFFFF',
-                      borderColor: '#CBD5E1',
-                      borderRadius: '0.75rem',
-                      boxShadow: '0 10px 15px -3px rgba(0, 0, 0, 0.1)',
-                      fontSize: '12px',
-                    }}
-                    formatter={(value: unknown, name: unknown) => {
-                      if (name === 'avgScorePct') {
-                        return [value === null || value === undefined ? '—' : `${value}%`, 'Avg Score'];
-                      }
-                      if (name === 'practiceAttempts') {
-                        return [value as React.ReactNode, 'Assessments Completed'];
-                      }
-                      return [value as React.ReactNode, 'Library & Course Events'];
-                    }}
-                    labelStyle={{ fontWeight: 600, color: '#0F172A', marginBottom: 4 }}
-                  />
-                  <Bar
-                    yAxisId="left"
-                    dataKey="practiceAttempts"
-                    name="practiceAttempts"
-                    fill="#1E3A5F"
-                    radius={[4, 4, 0, 0]}
-                    maxBarSize={28}
-                  />
-                  <Bar
-                    yAxisId="left"
-                    dataKey="libraryAndCourseEvents"
-                    name="libraryAndCourseEvents"
-                    fill="#10B981"
-                    radius={[4, 4, 0, 0]}
-                    maxBarSize={28}
-                  />
-                  <Line
-                    yAxisId="right"
-                    type="monotone"
-                    dataKey="avgScorePct"
-                    name="avgScorePct"
-                    stroke="#D97706"
-                    strokeWidth={2}
-                    dot={{ r: 3, fill: '#D97706' }}
-                    connectNulls
-                  />
-                </ComposedChart>
-              </ResponsiveContainer>
-            </div>
+            <Suspense
+              fallback={
+                <div
+                  className="h-72 w-full pt-2 rounded-xl bg-slate-50 border border-slate-100 animate-pulse"
+                  aria-hidden="true"
+                />
+              }
+            >
+              <DashboardActivityChart dailySeries={analytics.dailySeries} />
+            </Suspense>
           )}
         </div>
 
@@ -844,15 +786,17 @@ export function DashboardView({ profile, entitlements, onNavigate }: DashboardVi
         )}
       </section>
 
-      {canUploadResources(profile) && (
-        <UploadResourceModal
-          open={uploadOpen}
-          profile={profile}
-          onClose={() => setUploadOpen(false)}
-          onUploaded={(created) => {
-            setResources((prev) => [created, ...prev]);
-          }}
-        />
+      {canUploadResources(profile) && uploadOpen && (
+        <Suspense fallback={null}>
+          <UploadResourceModal
+            open={uploadOpen}
+            profile={profile}
+            onClose={() => setUploadOpen(false)}
+            onUploaded={(created) => {
+              setResources((prev) => [created, ...prev]);
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

@@ -299,6 +299,7 @@ export function ResourceUploadForm({
 
   const handleVideoUrlChange = (rawValue: string) => {
     setVideoUrl(rawValue);
+    setErrorMessage(null);
     const parsed = parseYouTubeUrl(rawValue);
     if (parsed.isYouTube && parsed.thumbnailUrl) {
       setThumbnailUrl(parsed.thumbnailUrl);
@@ -1610,7 +1611,14 @@ export function ResourceUploadForm({
             id="upload-copyright-consent"
             type="checkbox"
             checked={confirmedRights}
-            onChange={(e) => setConfirmedRights(e.target.checked)}
+            onChange={(e) => {
+              setConfirmedRights(e.target.checked);
+              if (e.target.checked) {
+                setErrorMessage((prev) =>
+                  prev && prev.includes('Copyright') ? null : prev
+                );
+              }
+            }}
             className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F] shrink-0"
           />
           <span>
@@ -1633,6 +1641,16 @@ export function ResourceUploadForm({
         </label>
       </div>
 
+      {errorMessage && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs sm:text-sm text-red-800"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
+          <span>{errorMessage}</span>
+        </div>
+      )}
+
       {/* Actions */}
       <div className="pt-2 flex items-center justify-end gap-3 border-t border-slate-200">
         {onCancel && (
@@ -1646,7 +1664,7 @@ export function ResourceUploadForm({
         )}
         <button
           type="submit"
-          disabled={submitting || extractingText || !confirmedRights}
+          disabled={submitting || (hubType === 'file' && extractingText)}
           className="inline-flex items-center gap-2 rounded-lg bg-[#1E3A5F] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#162C49] transition-colors disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] focus-visible:ring-offset-2"
         >
           {submitting ? (

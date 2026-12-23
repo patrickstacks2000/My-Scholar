@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Download,
@@ -58,7 +58,10 @@ import {
 } from '../utils/fileHubSearch';
 import { formatFileSize } from '../utils/kuzipa';
 import { GeneralPaymentRequestForm } from './GeneralPaymentRequestForm';
-import { UploadResourceModal } from './UploadResourceModal';
+
+const UploadResourceModal = lazy(() =>
+  import('./UploadResourceModal').then((m) => ({ default: m.UploadResourceModal }))
+);
 
 interface FileHubViewProps {
   profile: Profile;
@@ -1363,12 +1366,13 @@ export function FileHubView({ profile }: FileHubViewProps) {
         </div>
       )}
 
-      {canContribute && (
-        <UploadResourceModal
-          open={uploadOpen}
-          profile={profile}
-          initialHubType="file"
-          onClose={() => setUploadOpen(false)}
+      {canContribute && uploadOpen && (
+        <Suspense fallback={null}>
+          <UploadResourceModal
+            open={uploadOpen}
+            profile={profile}
+            initialHubType="file"
+            onClose={() => setUploadOpen(false)}
           onUploadedBatch={(createdList) => {
             const fileItems = createdList.filter((c) => c.hub_type === 'file');
             const pendingItems = fileItems.filter((c) => c.approval_status === 'pending');
@@ -1398,7 +1402,8 @@ export function FileHubView({ profile }: FileHubViewProps) {
               }
             }
           }}
-        />
+          />
+        </Suspense>
       )}
     </div>
   );

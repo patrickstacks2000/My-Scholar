@@ -208,3 +208,55 @@ test('hasSubscriptionTimestampExpired triggers payments_only lock when past expi
   assert.equal(hasSubscriptionTimestampExpired('full', PAST, { isAdmin: true, nowMs: NOW }), false);
 });
 
+test('computeSubscriptionState and deriveUserAccessState honor active profile dates when user_entitlements lacks subscription rows', () => {
+  const shortCourseOnlyEnts: UserEntitlement[] = [
+    {
+      user_id: 'u2',
+      entitlement_type: 'short_course',
+      resource_id: 'course-99',
+      status: 'active',
+      expires_at: null,
+    },
+  ];
+
+  const paidSubEmptyEnts = computeSubscriptionState(
+    {
+      subscription_tier: 'tier_2',
+      subscription_status: 'active',
+      trial_ends_at: null,
+      subscription_ends_at: FUTURE,
+    },
+    NOW,
+    []
+  );
+  assert.equal(paidSubEmptyEnts.hasActivePaidPlan, true);
+  assert.equal(paidSubEmptyEnts.isAccessExpired, false);
+
+  const paidSubWithCourseEnt = computeSubscriptionState(
+    {
+      subscription_tier: 'tier_2',
+      subscription_status: 'active',
+      trial_ends_at: null,
+      subscription_ends_at: FUTURE,
+    },
+    NOW,
+    shortCourseOnlyEnts
+  );
+  assert.equal(paidSubWithCourseEnt.hasActivePaidPlan, true);
+  assert.equal(paidSubWithCourseEnt.isAccessExpired, false);
+
+  const activeTrialState = deriveUserAccessState({
+    role: 'student',
+    subscription_tier: 'trial',
+    subscription_status: 'trial',
+    trial_ends_at: FUTURE,
+    subscription_ends_at: null,
+    entitlements: shortCourseOnlyEnts,
+    nowMs: NOW,
+  });
+  assert.equal(activeTrialState.access_mode, 'full');
+  assert.equal(activeTrialState.subscription_status, 'trial');
+  assert.deepEqual(activeTrialState.active_short_course_ids, ['course-99']);
+});
+
+

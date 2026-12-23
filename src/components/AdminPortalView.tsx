@@ -770,6 +770,30 @@ export function AdminPortalView({
     try {
       const action = decision === 'approve' ? 'verify' : decision;
       const result = await verifyPaymentRequestByAdmin(tok, payment.id, action);
+      setOverview((prev) => {
+        if (!prev) return prev;
+        const nextPayments = result.payment
+          ? (prev.payments ?? []).map((p) =>
+              p.id === payment.id
+                ? {
+                    ...p,
+                    ...result.payment,
+                    payer: p.payer,
+                  }
+                : p
+            )
+          : prev.payments;
+        const nextProfiles = result.updatedProfile
+          ? prev.profiles.map((prof) =>
+              prof.id === result.updatedProfile!.id ? { ...prof, ...result.updatedProfile! } : prof
+            )
+          : prev.profiles;
+        return {
+          ...prev,
+          payments: nextPayments,
+          profiles: nextProfiles,
+        };
+      });
       if (result.updatedProfile) {
         onProfileMutated?.(result.updatedProfile);
       }

@@ -29,6 +29,8 @@ export default defineConfig(() => {
           const publicDir = path.resolve(__dirname, 'public');
           const requiredPublicFiles = [
             path.join('.well-known', 'assetlinks.json'),
+            'robots.txt',
+            'sitemap.xml',
             'manifest.webmanifest',
             'manifest.json',
             'sw.js',
@@ -54,6 +56,24 @@ export default defineConfig(() => {
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
+      },
+    },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/')) {
+              return 'vendor-react';
+            }
+            if (id.includes('node_modules/@supabase/')) {
+              return 'vendor-supabase';
+            }
+            if (id.includes('node_modules/lucide-react/')) {
+              return 'vendor-icons';
+            }
+            return undefined;
+          },
+        },
       },
     },
     server: {

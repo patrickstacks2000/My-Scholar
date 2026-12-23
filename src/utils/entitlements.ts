@@ -335,6 +335,9 @@ export function deriveUserAccessState(params: {
     };
   }
 
+  const rawTier = String(params.subscription_tier ?? '').trim().toLowerCase();
+  const rawStatus = String(params.subscription_status ?? '').trim().toLowerCase();
+
   if (hasEntitlements) {
     const activeSub = getLatestActiveSubscriptionEntitlement(params.entitlements, nowMs);
     const activeTrial = getLatestActiveTrialEntitlement(params.entitlements, nowMs);
@@ -362,21 +365,30 @@ export function deriveUserAccessState(params: {
         entitlements: activeEnts,
       };
     }
-    const derived = deriveSubscriptionStatus(params.entitlements, nowMs);
-    return {
-      access_mode: 'payments_only',
-      subscription_status: derived === 'active' || derived === 'trial' ? 'expired' : derived,
-      subscription_expires_at: params.subscription_ends_at ?? params.trial_ends_at ?? null,
-      active_short_course_ids: Array.from(new Set(activeShortCourseIds)),
-      active_material_ids: Array.from(new Set(activeMaterialIds)),
-      active_tuition_ids: Array.from(new Set(activeTuitionIds)),
-      pending_payment_count: 0,
-      entitlements: activeEnts,
-    };
+    const hasSubOrTrialRecord = (params.entitlements ?? []).some((e) => {
+      const t = String(e.entitlement_type ?? '').trim().toLowerCase();
+      return t === 'subscription' || t === 'trial';
+    });
+    if (hasSubOrTrialRecord || rawStatus === 'revoked') {
+      const derived = deriveSubscriptionStatus(params.entitlements, nowMs);
+      return {
+        access_mode: 'payments_only',
+        subscription_status:
+          rawStatus === 'revoked'
+            ? 'revoked'
+            : derived === 'active' || derived === 'trial'
+              ? 'expired'
+              : derived,
+        subscription_expires_at: params.subscription_ends_at ?? params.trial_ends_at ?? null,
+        active_short_course_ids: Array.from(new Set(activeShortCourseIds)),
+        active_material_ids: Array.from(new Set(activeMaterialIds)),
+        active_tuition_ids: Array.from(new Set(activeTuitionIds)),
+        pending_payment_count: 0,
+        entitlements: activeEnts,
+      };
+    }
   }
 
-  const rawTier = String(params.subscription_tier ?? '').trim().toLowerCase();
-  const rawStatus = String(params.subscription_status ?? '').trim().toLowerCase();
   const isPaidTier =
     rawTier === 'tier_1' ||
     rawTier === 'tier_2' ||
@@ -389,11 +401,11 @@ export function deriveUserAccessState(params: {
       access_mode: 'full',
       subscription_status: 'active',
       subscription_expires_at: params.subscription_ends_at ?? null,
-      active_short_course_ids: [],
-      active_material_ids: [],
-      active_tuition_ids: [],
+      active_short_course_ids: Array.from(new Set(activeShortCourseIds)),
+      active_material_ids: Array.from(new Set(activeMaterialIds)),
+      active_tuition_ids: Array.from(new Set(activeTuitionIds)),
       pending_payment_count: 0,
-      entitlements: [],
+      entitlements: activeEnts,
     };
   }
 
@@ -403,11 +415,11 @@ export function deriveUserAccessState(params: {
       access_mode: 'full',
       subscription_status: 'trial',
       subscription_expires_at: params.trial_ends_at ?? null,
-      active_short_course_ids: [],
-      active_material_ids: [],
-      active_tuition_ids: [],
+      active_short_course_ids: Array.from(new Set(activeShortCourseIds)),
+      active_material_ids: Array.from(new Set(activeMaterialIds)),
+      active_tuition_ids: Array.from(new Set(activeTuitionIds)),
       pending_payment_count: 0,
-      entitlements: [],
+      entitlements: activeEnts,
     };
   }
 
@@ -420,11 +432,11 @@ export function deriveUserAccessState(params: {
           ? 'expired'
           : 'none',
     subscription_expires_at: params.subscription_ends_at ?? params.trial_ends_at ?? null,
-    active_short_course_ids: [],
-    active_material_ids: [],
-    active_tuition_ids: [],
+    active_short_course_ids: Array.from(new Set(activeShortCourseIds)),
+    active_material_ids: Array.from(new Set(activeMaterialIds)),
+    active_tuition_ids: Array.from(new Set(activeTuitionIds)),
     pending_payment_count: 0,
-    entitlements: [],
+    entitlements: activeEnts,
   };
 }
 

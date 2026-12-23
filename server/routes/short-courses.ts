@@ -29,6 +29,8 @@ const COURSE_BUCKET = 'course-modules';
 const MAX_PDF_BYTES = 10 * 1024 * 1024;
 const MAX_PDF_PAGES = 200;
 
+let shortCoursesStudioColsAvailable: boolean | null = null;
+
 type UserIdentity = { id: string; role: string; admin: boolean };
 
 function extractSessionToken(req: Request): string | null {
@@ -225,12 +227,21 @@ async function readFinalExamState(courseId: string, userId: string): Promise<Fin
   };
 
   try {
-    const { data: ce } = await supabaseAdmin
+    const { data: ce, error: ceErr } = await supabaseAdmin
       .from('course_enrollments')
       .select('final_exam_attempts_used, final_exam_score_pct, final_exam_passed, certificate_eligible, certificate_issued_at')
       .eq('course_id', courseId)
       .eq('user_id', userId)
       .maybeSingle();
+    if (ceErr && !isMissingColumnError(ceErr) && !isMissingRelationError(ceErr)) {
+      console.error('[short-courses] course_enrollments final exam check error', {
+        table: 'course_enrollments',
+        code: ceErr.code ?? null,
+        details: (ceErr as { details?: string | null }).details ?? null,
+        hint: (ceErr as { hint?: string | null }).hint ?? null,
+        message: ceErr.message,
+      });
+    }
     if (ce) {
       const used = Number(ce.final_exam_attempts_used ?? 0);
       base.attempts_used = used;
@@ -240,12 +251,21 @@ async function readFinalExamState(courseId: string, userId: string): Promise<Fin
       base.certificate_issued_at = typeof ce.certificate_issued_at === 'string' ? ce.certificate_issued_at : null;
       base.locked = used >= base.max_attempts;
     } else {
-      const { data: legacy } = await supabaseAdmin
+      const { data: legacy, error: legacyErr } = await supabaseAdmin
         .from('short_course_enrollments')
         .select('final_exam_attempts_used, final_exam_score_pct, final_exam_passed, certificate_eligible, certificate_issued_at')
         .eq('course_id', courseId)
         .eq('user_id', userId)
         .maybeSingle();
+      if (legacyErr && !isMissingColumnError(legacyErr) && !isMissingRelationError(legacyErr)) {
+        console.error('[short-courses] short_course_enrollments final exam check error', {
+          table: 'short_course_enrollments',
+          code: legacyErr.code ?? null,
+          details: (legacyErr as { details?: string | null }).details ?? null,
+          hint: (legacyErr as { hint?: string | null }).hint ?? null,
+          message: legacyErr.message,
+        });
+      }
       if (legacy) {
         const used = Number(legacy.final_exam_attempts_used ?? 0);
         base.attempts_used = used;
@@ -306,14 +326,26 @@ router.get('/api/short-courses', async (req, res) => {
   const legacySelect =
     'id, title, summary, category, instructor_type, instructor_display_name, lecturer_id, price_zmw, created_at';
 
-  let query = supabaseAdmin.from('short_courses')
-    .select(fullSelect)
-    .order('created_at', { ascending: false });
-  if (slug) query = query.eq('slug', slug);
-  else query = query.eq('is_published', true);
-  let { data: courses, error } = await query;
+  let courses: Array<Record<string, unknown>> | null = null;
+  let error: { code?: string | null; message?: string | null; details?: string | null; hint?: string | null } | null = null;
 
-  if (error && isMissingColumnError(error)) {
+  if (shortCoursesStudioColsAvailable !== false) {
+    let query = supabaseAdmin.from('short_courses')
+      .select(fullSelect)
+      .order('created_at', { ascending: false });
+    if (slug) query = query.eq('slug', slug);
+    else query = query.eq('is_published', true);
+    const primaryRes = await query;
+    courses = primaryRes.data as Array<Record<string, unknown>> | null;
+    error = primaryRes.error;
+    if (!error) {
+      shortCoursesStudioColsAvailable = true;
+    } else if (isMissingColumnError(error)) {
+      shortCoursesStudioColsAvailable = false;
+    }
+  }
+
+  if (shortCoursesStudioColsAvailable === false) {
     const legacyRes = await supabaseAdmin
       .from('short_courses')
       .select(legacySelect)
@@ -344,7 +376,7 @@ router.get('/api/short-courses', async (req, res) => {
       }));
       courses = (slug
         ? normalized.filter((c) => c.slug === slug || String(c.id) === slug)
-        : normalized) as typeof courses;
+        : normalized) as Array<Record<string, unknown>>;
       error = null;
     } else {
       error = legacyRes.error;
@@ -366,7 +398,13 @@ router.get('/api/short-courses', async (req, res) => {
   }
 
   const courseRows = courses ?? [];
-  const courseIds = courseRows.map((c) => c.id);
+  const courseIds = Array.from(
+    new Set(
+      courseRows
+        .map((c) => (typeof c.id === 'string' ? c.id.trim() : ''))
+        .filter((id) => Boolean(id) && id !== 'undefined' && id !== 'null')
+    )
+  );
   if (!courseIds.length) {
     res.json({ courses: [], course: undefined });
     return;
@@ -375,8 +413,8 @@ router.get('/api/short-courses', async (req, res) => {
   const [
     { data: allModules, error: moduleError },
     { data: allAssessments, error: assessmentError },
-    { data: courseEnrollments },
-    { data: legacyEnrollments },
+    { data: courseEnrollments, error: courseEnrollmentsError },
+    { data: legacyEnrollments, error: legacyEnrollmentsError },
     paidAccessList,
   ] = await Promise.all([
     supabaseAdmin
@@ -399,13 +437,34 @@ router.get('/api/short-courses', async (req, res) => {
       .select('id, course_id, completed_modules')
       .in('course_id', courseIds)
       .eq('user_id', user.id),
-    Promise.all(courseRows.map((c) => checkPaidCourseEnrollment(user.id, c.id, user.admin))),
+    Promise.all(courseRows.map((c) => checkPaidCourseEnrollment(user.id, String(c.id ?? ''), user.admin))),
   ]);
+
+  if (courseEnrollmentsError && !isMissingRelationError(courseEnrollmentsError)) {
+    console.error('[short-courses] Supabase error', {
+      table: 'course_enrollments',
+      code: courseEnrollmentsError.code ?? null,
+      details: (courseEnrollmentsError as { details?: string | null }).details ?? null,
+      hint: (courseEnrollmentsError as { hint?: string | null }).hint ?? null,
+      message: courseEnrollmentsError.message,
+    });
+  }
+  if (legacyEnrollmentsError && !isMissingRelationError(legacyEnrollmentsError)) {
+    console.error('[short-courses] Supabase error', {
+      table: 'short_course_enrollments',
+      code: legacyEnrollmentsError.code ?? null,
+      details: (legacyEnrollmentsError as { details?: string | null }).details ?? null,
+      hint: (legacyEnrollmentsError as { hint?: string | null }).hint ?? null,
+      message: legacyEnrollmentsError.message,
+    });
+  }
 
   if (moduleError) {
     console.error('[short-courses] Supabase error', {
       table: 'course_modules',
       code: moduleError.code,
+      details: (moduleError as { details?: string | null }).details ?? null,
+      hint: (moduleError as { hint?: string | null }).hint ?? null,
       message: moduleError.message,
     });
     return fail(res, 500, `Unable to load course modules: ${moduleError.message}`);
@@ -414,6 +473,8 @@ router.get('/api/short-courses', async (req, res) => {
     console.error('[short-courses] Supabase error', {
       table: 'assessments',
       code: assessmentError.code,
+      details: (assessmentError as { details?: string | null }).details ?? null,
+      hint: (assessmentError as { hint?: string | null }).hint ?? null,
       message: assessmentError.message,
     });
     return fail(res, 500, `Unable to load course assessments: ${assessmentError.message}`);
@@ -517,8 +578,12 @@ router.get('/api/lecturer/courses', async (req, res) => {
       return query;
     };
 
-    let { data: rawCourses, error } = await runCoursesQuery(fullSelect, true);
+    let { data: rawCourses, error } = await runCoursesQuery(
+      shortCoursesStudioColsAvailable === false ? baseSelect : fullSelect,
+      true
+    );
     if (error && isMissingColumnError(error)) {
+      shortCoursesStudioColsAvailable = false;
       logLecturerCourseDiagnostic('short_courses (studio columns fallback)', error, authPresent);
       const retryBase = await runCoursesQuery(baseSelect, true);
       if (retryBase.error && isMissingColumnError(retryBase.error)) {
@@ -529,6 +594,8 @@ router.get('/api/lecturer/courses', async (req, res) => {
         rawCourses = retryBase.data;
         error = retryBase.error;
       }
+    } else if (!error && shortCoursesStudioColsAvailable === null) {
+      shortCoursesStudioColsAvailable = true;
     }
 
     if (error) {
@@ -1430,7 +1497,13 @@ router.get('/api/lecturer/course-credit', async (req, res) => {
     });
     return fail(res, 500, `Unable to load course payout totals: ${courseError.message}`);
   }
-  const ids = (courses ?? []).map((course) => course.id);
+  const ids = Array.from(
+    new Set(
+      (courses ?? [])
+        .map((course) => (typeof course.id === 'string' ? course.id.trim() : ''))
+        .filter((id) => Boolean(id) && id !== 'undefined' && id !== 'null')
+    )
+  );
   if (!ids.length) return res.json({ lecturer_credit_zmw: 0 });
   const { data, error } = await supabaseAdmin.from('course_enrollments')
     .select('lecturer_credit_zmw').in('course_id', ids);
@@ -1441,6 +1514,8 @@ router.get('/api/lecturer/course-credit', async (req, res) => {
     console.error('[lecturer-course-credit] Supabase error', {
       table: 'course_enrollments',
       code: error.code,
+      details: (error as { details?: string | null }).details ?? null,
+      hint: (error as { hint?: string | null }).hint ?? null,
       message: error.message,
     });
     return fail(res, 500, `Unable to load course payout totals: ${error.message}`);
