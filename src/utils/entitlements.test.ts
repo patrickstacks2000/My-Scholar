@@ -7,6 +7,7 @@ import {
   hasActiveSubscriptionEntitlement,
   hasSubscriptionTimestampExpired,
   isEntitlementActive,
+  isPaidSubscriptionTier,
   isRevocationPaymentStatus,
   normalizeUserAccessState,
   type UserEntitlement,
@@ -259,4 +260,42 @@ test('computeSubscriptionState and deriveUserAccessState honor active profile da
   assert.deepEqual(activeTrialState.active_short_course_ids, ['course-99']);
 });
 
+test('normalizeUserAccessState unwraps array payloads from get_user_access_state RPC', () => {
+  const activeFromArray = normalizeUserAccessState(
+    [
+      {
+        has_active_subscription: true,
+        access_mode: 'full',
+        subscription_expires_at: FUTURE,
+        active_short_course_ids: ['sc-1'],
+      },
+    ],
+    { nowMs: NOW }
+  );
+  assert.equal(activeFromArray.access_mode, 'full');
+  assert.equal(activeFromArray.subscription_status, 'active');
+  assert.equal(activeFromArray.subscription_expires_at, FUTURE);
+  assert.deepEqual(activeFromArray.active_short_course_ids, ['sc-1']);
 
+  const expiredFromArray = normalizeUserAccessState(
+    [
+      {
+        has_active_subscription: false,
+        access_mode: 'payments_only',
+        subscription_expires_at: null,
+        active_short_course_ids: [],
+      },
+    ],
+    { nowMs: NOW }
+  );
+  assert.equal(expiredFromArray.access_mode, 'payments_only');
+});
+
+test('isPaidSubscriptionTier recognizes live and legacy paid tier names only', () => {
+  for (const tier of ['tier_1', 'tier_2', 'tier_2_pro', 'monthly', 'student', 'lecturer', 'subscription', 'subscription_30', 'quarterly', 'semester', 'annual']) {
+    assert.equal(isPaidSubscriptionTier(tier), true, `expected ${tier} to be paid`);
+  }
+  for (const tier of ['trial', 'expired', 'none', '', null, undefined]) {
+    assert.equal(isPaidSubscriptionTier(tier), false, `expected ${String(tier)} not to be paid`);
+  }
+});

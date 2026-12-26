@@ -86,6 +86,7 @@ import {
   createAdminSessionProfile,
   ensureCompactSession,
   fetchOrCreateProfile,
+  isQueryableUserUuid,
   persistTourDismissed,
   setActiveAdminToken,
   signOutUser,
@@ -93,6 +94,7 @@ import {
   syncCachedSessionToken,
 } from './lib/supabase';
 import { useAccessState } from './hooks/useAccessState';
+import { usePeerConnectionsStore } from './stores/usePeerConnectionsStore';
 import { sanitizeHttpErrorMessage } from './utils/resilientFetch';
 import {
   canUploadResources,
@@ -425,6 +427,28 @@ export default function App() {
   useEffect(() => {
     setUserEntitlements(access.entitlements);
   }, [access.entitlements]);
+
+  // Bind live peer connections store to the active authenticated user ID
+  useEffect(() => {
+    const activeUserId =
+      profile?.id && isQueryableUserUuid(profile.id) ? profile.id : null;
+    if (!activeUserId) {
+      void usePeerConnectionsStore.getState().bindUser(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void usePeerConnectionsStore.getState().bindUser(activeUserId);
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [profile?.id]);
+
+  useEffect(() => {
+    return () => {
+      usePeerConnectionsStore.getState().stopRealtime();
+    };
+  }, []);
 
   // Enforce payments_only routing: keep user on /payments unless viewing an already-purchased short course
   useEffect(() => {

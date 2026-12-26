@@ -22,6 +22,8 @@ const EXTENSION_MIME_MAP: Record<string, string> = {
   jpeg: 'image/jpeg',
   webp: 'image/webp',
   gif: 'image/gif',
+  heic: 'image/heic',
+  heif: 'image/heif',
 };
 
 export type StorageBucketName = 'scholar-files' | 'social-hub-files' | 'lecturer-credentials';
@@ -72,6 +74,9 @@ export function resolveUploadContentType(file: {
   }
 
   const rawType = typeof file.type === 'string' ? file.type.trim().toLowerCase() : '';
+  if (rawType === 'image/jpg') return 'image/jpeg';
+  if (rawType === 'image/heic-sequence') return 'image/heic';
+  if (rawType === 'image/heif-sequence') return 'image/heif';
   if (rawType && rawType !== 'application/octet-stream') {
     return rawType;
   }
@@ -160,7 +165,8 @@ export type PeerRelationshipStatus = 'none' | 'pending_sent' | 'pending_received
 export function derivePeerRelationshipStatus(
   connections: ReadonlyArray<{
     requester_id: string;
-    recipient_id: string;
+    addressee_id?: string | null;
+    recipient_id?: string | null;
     status: string;
   }>,
   currentUserId: string,
@@ -170,9 +176,10 @@ export function derivePeerRelationshipStatus(
   let pendingSent = false;
   let pendingReceived = false;
   for (const conn of connections) {
+    const otherPartyId = conn.addressee_id ?? conn.recipient_id ?? '';
     const matchesPair =
-      (conn.requester_id === currentUserId && conn.recipient_id === targetUserId) ||
-      (conn.requester_id === targetUserId && conn.recipient_id === currentUserId);
+      (conn.requester_id === currentUserId && otherPartyId === targetUserId) ||
+      (conn.requester_id === targetUserId && otherPartyId === currentUserId);
     if (!matchesPair) continue;
     const status = String(conn.status ?? '').toLowerCase();
     if (status === 'accepted') return 'accepted';
@@ -184,4 +191,42 @@ export function derivePeerRelationshipStatus(
   if (pendingReceived) return 'pending_received';
   if (pendingSent) return 'pending_sent';
   return 'none';
+}
+
+export function normalizePeerDiscoveryQuery(query: string): string {
+  return query.trim().replace(/^@+/, '').toLowerCase();
+}
+
+export function filterDiscoverablePeerRows<
+  T extends {
+    id: string;
+    role?: string | null;
+    is_admin?: boolean | null;
+    username?: string | null;
+    full_name?: string | null;
+    institution_name?: string | null;
+    program_name?: string | null;
+  },
+>(
+  rows: ReadonlyArray<T>,
+  currentUserId: string,
+  excludedIds: ReadonlySet<string>,
+  query = ''
+): T[] {
+  const cleanQuery = normalizePeerDiscoveryQuery(query);
+  return rows.filter((row) => {
+    if (!isNonAdminDirectoryProfile(row, currentUserId)) return false;
+    if (excludedIds.has(row.id)) return false;
+    if (!cleanQuery) return true;
+    const haystack = [
+      row.full_name ?? '',
+      row.username ?? '',
+      row.institution_name ?? '',
+      row.program_name ?? '',
+      row.role ?? '',
+    ]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(cleanQuery);
+  });
 }

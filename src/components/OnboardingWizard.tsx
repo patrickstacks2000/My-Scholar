@@ -723,7 +723,7 @@ export function OnboardingWizard({
                                     'Choose degree certificate or teaching CV…'}
                               </p>
                               <p className="text-xs text-slate-500">
-                                Optional now · Accepted formats: .pdf, .jpg, .png, .webp, .doc, .docx (max 50 MB)
+                                Optional now · Accepted formats: .pdf, .jpg, .png, .heic, .webp, .doc, .docx (max 50 MB)
                               </p>
                             </div>
                           </div>
@@ -733,7 +733,7 @@ export function OnboardingWizard({
                           <input
                             id="onboard-credential-doc"
                             type="file"
-                            accept=".pdf,.jpg,.jpeg,.png,.webp,.doc,.docx,application/pdf,image/jpeg,image/png,image/webp"
+                            accept=".pdf,.jpg,.jpeg,.png,.heic,.heif,.webp,.doc,.docx,application/pdf,image/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                             onChange={handleCredentialFileChange}
                             className="sr-only"
                           />

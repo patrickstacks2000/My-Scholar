@@ -63,7 +63,7 @@ async function areUsersPeers(userId: string, peerId: string): Promise<boolean> {
     .select('id')
     .eq('status', 'accepted')
     .or(
-      `and(requester_id.eq.${userId},recipient_id.eq.${peerId}),and(requester_id.eq.${peerId},recipient_id.eq.${userId})`
+      `and(requester_id.eq.${userId},addressee_id.eq.${peerId}),and(requester_id.eq.${peerId},addressee_id.eq.${userId})`
     )
     .limit(1);
   if (pcError) {
@@ -202,9 +202,9 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
         .or(`blocker_id.eq.${userId},blocked_id.eq.${userId}`),
       supabaseAdmin
         .from('peer_connections')
-        .select('requester_id, recipient_id')
+        .select('requester_id, addressee_id')
         .eq('status', 'accepted')
-        .or(`requester_id.eq.${userId},recipient_id.eq.${userId}`),
+        .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`),
     ]);
 
     if (profilesRes.error) {
@@ -221,8 +221,8 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
     }
 
     const acceptedPeerIds = new Set<string>();
-    for (const row of (peersRes.data ?? []) as Array<{ requester_id: string; recipient_id: string }>) {
-      acceptedPeerIds.add(row.requester_id === userId ? row.recipient_id : row.requester_id);
+    for (const row of (peersRes.data ?? []) as Array<{ requester_id: string; addressee_id: string }>) {
+      acceptedPeerIds.add(row.requester_id === userId ? row.addressee_id : row.requester_id);
     }
 
     const profiles = new Map(

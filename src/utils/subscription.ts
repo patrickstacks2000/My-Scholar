@@ -2,6 +2,7 @@ import type { Profile } from './academic';
 import {
   getLatestActiveSubscriptionEntitlement,
   getLatestActiveTrialEntitlement,
+  isPaidSubscriptionTier,
   type UserEntitlement,
 } from './entitlements';
 
@@ -171,11 +172,7 @@ export function computeSubscriptionState(
 
   const rawTier = (profile.subscription_tier ?? '').trim().toLowerCase();
   const rawStatus = (profile.subscription_status ?? '').trim().toLowerCase();
-  const isPaidTier =
-    rawTier === 'tier_1' ||
-    rawTier === 'tier_2' ||
-    rawTier === 'tier_2_pro' ||
-    rawTier === 'monthly';
+  const isPaidTier = isPaidSubscriptionTier(rawTier);
 
   // When user_entitlements has been loaded from Supabase, use it as the SINGLE source of truth
   // (never trust profiles.subscription_status === 'active' or subscription_tier shortcuts).

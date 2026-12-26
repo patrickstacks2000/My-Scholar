@@ -101,6 +101,35 @@ function isMissingColumnError(status: number, message: string): boolean {
   return /column .* does not exist|could not find the .* column|pgrst204|42703/i.test(message);
 }
 
+function isCheckConstraintError(status: number, message: string): boolean {
+  if (status !== 400) return false;
+  return /23514|violates check constraint/i.test(message);
+}
+
+function isRlsOrPermissionError(status: number, message: string): boolean {
+  if (status === 401 || status === 403) return true;
+  return /42501|row-level security|permission denied/i.test(message);
+}
+
+function extractPgErrorMessage(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw) as { message?: string; details?: string; hint?: string; code?: string };
+    const parts = [parsed.message, parsed.details, parsed.hint].filter(Boolean);
+    if (parts.length > 0) return parts.join(' — ');
+  } catch {
+    // Plain text fallback
+  }
+  return raw.trim().slice(0, 320) || 'Database update failed.';
+}
+
+function toLegacyVerificationStatus(status: unknown): string | null {
+  const s = String(status ?? '').trim().toLowerCase();
+  if (s === 'changes_requested' || s === 'pending_review') return 'pending';
+  if (s === 'suspended') return 'rejected';
+  if (s === 'approved') return 'verified';
+  return null;
+}
+
 function mergeProfileAndMeta(
   row: Record<string, unknown>,
   meta?: Record<string, unknown> | null
@@ -311,12 +340,20 @@ export function createLecturerOnboardingRouter(deps: LecturerOnboardingRouteDeps
     userId: string,
     extendedPayload: Record<string, unknown>,
     corePayload: Record<string, unknown>
-  ): Promise<{ row: Record<string, unknown> | null; usedFallback: boolean; error?: string }> {
-    const attempt1 = await supaFetch(`/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
-      method: 'PATCH',
-      headers: { Prefer: 'return=representation' },
-      body: JSON.stringify(extendedPayload),
-    });
+  ): Promise<{
+    row: Record<string, unknown> | null;
+    usedFallback: boolean;
+    error?: string;
+    httpStatus?: number;
+  }> {
+    const runPatch = (payload: Record<string, unknown>) =>
+      supaFetch(`/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify(payload),
+      });
+
+    const attempt1 = await runPatch(extendedPayload);
 
     if (attempt1.ok) {
       const rows = (await attempt1.json()) as Array<Record<string, unknown>>;
@@ -324,24 +361,49 @@ export function createLecturerOnboardingRouter(deps: LecturerOnboardingRouteDeps
     }
 
     const errText = await attempt1.text();
-    if (!isMissingColumnError(attempt1.status, errText)) {
-      return { row: null, usedFallback: false, error: errText || 'Database update failed.' };
+    const isMissingCol = isMissingColumnError(attempt1.status, errText);
+    const isCheckErr = isCheckConstraintError(attempt1.status, errText);
+
+    if (!isMissingCol && !isCheckErr) {
+      return {
+        row: null,
+        usedFallback: false,
+        httpStatus: attempt1.status,
+        error: errText || 'Database update failed.',
+      };
     }
 
-    // Schema hasn't run migration yet — update core columns + store extended fields in Auth metadata
+    // Schema hasn't run migration or has a stricter CHECK constraint — preserve full payload in Auth metadata
     await saveAuthUserMetadataFallback(userId, extendedPayload);
-    const attempt2 = await supaFetch(`/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
-      method: 'PATCH',
-      headers: { Prefer: 'return=representation' },
-      body: JSON.stringify(corePayload),
-    });
 
-    if (attempt2.ok) {
-      const rows = (await attempt2.json()) as Array<Record<string, unknown>>;
-      return { row: Array.isArray(rows) ? rows[0] ?? null : null, usedFallback: true };
+    const legacyStatus = toLegacyVerificationStatus(corePayload.verification_status);
+    const candidates: Array<Record<string, unknown>> = [];
+    if (isCheckErr && legacyStatus) {
+      candidates.push({ ...extendedPayload, verification_status: legacyStatus });
     }
-    const err2 = await attempt2.text();
-    return { row: null, usedFallback: true, error: err2 || 'Core profile update failed.' };
+    if (isMissingCol) {
+      candidates.push(corePayload);
+    }
+    if (legacyStatus) {
+      candidates.push({ ...corePayload, verification_status: legacyStatus });
+    }
+
+    let lastStatus = attempt1.status;
+    let lastError = errText || 'Core profile update failed.';
+    for (const candidate of candidates) {
+      const retry = await runPatch(candidate);
+      if (retry.ok) {
+        const rows = (await retry.json()) as Array<Record<string, unknown>>;
+        return { row: Array.isArray(rows) ? rows[0] ?? null : null, usedFallback: true };
+      }
+      lastStatus = retry.status;
+      lastError = await retry.text();
+      if (!isMissingColumnError(retry.status, lastError) && !isCheckConstraintError(retry.status, lastError)) {
+        break;
+      }
+    }
+
+    return { row: null, usedFallback: true, httpStatus: lastStatus, error: lastError };
   }
 
   async function tryWriteVerificationAudit(record: Record<string, unknown>): Promise<void> {
@@ -1084,13 +1146,34 @@ export function createLecturerOnboardingRouter(deps: LecturerOnboardingRouteDeps
               };
 
     try {
+      const { usingServiceRole } = deps.getServerKey();
       const result = await patchProfileSchemaSafe(lecturerId, extendedPayload, corePayload);
       if (result.error) {
-        res.status(500).json({ error: 'Unable to update lecturer review status.' });
+        deps.logError('admin.lecturers.review.patch', {
+          lecturerId,
+          action,
+          status: result.httpStatus ?? 500,
+          usingServiceRole,
+          error: result.error,
+        });
+        const cleanMsg = extractPgErrorMessage(result.error);
+        if (isRlsOrPermissionError(result.httpStatus ?? 500, result.error) || !usingServiceRole) {
+          res.status(result.httpStatus === 401 || result.httpStatus === 403 ? result.httpStatus : 403).json({
+            error: `Unable to update lecturer review status: server lacks permission (${usingServiceRole ? cleanMsg : 'SUPABASE_SERVICE_ROLE_KEY is not configured'}).`,
+          });
+          return;
+        }
+        res.status(500).json({
+          error: `Unable to update lecturer review status: ${cleanMsg}`,
+        });
         return;
       }
       if (!result.row) {
-        res.status(404).json({ error: 'Lecturer profile not found.' });
+        res.status(usingServiceRole ? 404 : 403).json({
+          error: usingServiceRole
+            ? 'Lecturer profile not found.'
+            : 'Unable to update lecturer review status: SUPABASE_SERVICE_ROLE_KEY is not configured, so row-level security blocked the update.',
+        });
         return;
       }
       if (result.usedFallback) {

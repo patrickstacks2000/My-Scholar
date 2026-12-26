@@ -97,15 +97,18 @@ test('computeLecturerProfileCompletion enables submit at 100% even without optio
   assert.equal(report.recommendedProofAdded, false);
 });
 
-test('validateProofUploadFile accepts PDF/PNG under 50 MB and rejects >50 MB or invalid types', () => {
+test('validateProofUploadFile accepts PDF/PNG/HEIC under limit and rejects >limit or invalid types', () => {
   assert.equal(validateProofUploadFile({ name: 'degree.pdf', size: 1024 * 1024 }), null);
+  assert.equal(validateProofUploadFile({ name: 'IMG_1024.HEIC', size: 2 * 1024 * 1024, type: 'image/heic' }), null);
+  assert.equal(validateProofUploadFile({ name: 'scan', size: 500_000, type: 'image/jpeg' }), null);
   assert.equal(validateProofUploadFile({ name: 'id_card.png', size: MAX_LECTURER_PROOF_BYTES }), null);
   assert.ok(validateProofUploadFile({ name: 'huge.pdf', size: MAX_LECTURER_PROOF_BYTES + 1 }));
   assert.ok(validateProofUploadFile({ name: 'malware.exe', size: 2048 }));
 });
 
-test('validateAvatarUploadFile enforces 5 MB image rule', () => {
+test('validateAvatarUploadFile enforces 5 MB image rule and allows iPhone HEIC', () => {
   assert.equal(validateAvatarUploadFile({ name: 'avatar.jpg', size: 500_000 }), null);
+  assert.equal(validateAvatarUploadFile({ name: 'photo.HEIF', size: 500_000, type: 'image/heif' }), null);
   assert.ok(validateAvatarUploadFile({ name: 'avatar.png', size: MAX_LECTURER_AVATAR_BYTES + 1 }));
   assert.ok(validateAvatarUploadFile({ name: 'resume.pdf', size: 50_000 }));
 });

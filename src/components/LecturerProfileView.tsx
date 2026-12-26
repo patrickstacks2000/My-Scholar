@@ -676,7 +676,7 @@ export function LecturerProfileView({
                   <input
                     ref={avatarInputRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/webp"
+                    accept="image/png,image/jpeg,image/webp,image/heic,image/heif,.heic,.heif"
                     className="sr-only"
                     onChange={handleAvatarSelected}
                   />
@@ -1100,7 +1100,7 @@ export function LecturerProfileView({
                 ref={proofInputRef}
                 type="file"
                 multiple
-                accept=".pdf,.png,.jpg,.jpeg,.webp,.doc,.docx"
+                accept=".pdf,.png,.jpg,.jpeg,.heic,.heif,.webp,.doc,.docx,application/pdf,image/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                 className="sr-only"
                 onChange={handleProofSelected}
               />

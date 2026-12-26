@@ -426,29 +426,54 @@ export function computeLecturerProfileCompletion(
 }
 
 export function validateProofUploadFile(file: { name: string; size: number; type?: string }): string | null {
-  if (!file || !file.name) return 'Select a verification file to upload.';
+  if (!file || (!file.name && !file.type)) return 'Select a verification file to upload.';
   if (file.size <= 0) return 'Selected file appears empty.';
   if (file.size > MAX_LECTURER_PROOF_BYTES) {
     return 'Verification proof file must be under 50 MB.';
   }
-  const lower = file.name.toLowerCase();
-  const allowedExt = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.doc', '.docx'];
-  if (!allowedExt.some((ext) => lower.endsWith(ext))) {
-    return 'Upload a PDF, image (PNG/JPG/WEBP), or Word document (DOC/DOCX).';
+  const lower = (file.name || '').toLowerCase();
+  const mime = (file.type || '').toLowerCase().trim();
+  const allowedExt = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.heic', '.heif', '.doc', '.docx'];
+  const allowedMime = new Set([
+    'application/pdf',
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/webp',
+    'image/heic',
+    'image/heif',
+    'image/heic-sequence',
+    'image/heif-sequence',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  ]);
+  if (!allowedExt.some((ext) => lower.endsWith(ext)) && !allowedMime.has(mime)) {
+    return 'Upload a PDF, image (PNG/JPG/HEIC/WEBP), or Word document (DOC/DOCX).';
   }
   return null;
 }
 
 export function validateAvatarUploadFile(file: { name: string; size: number; type?: string }): string | null {
-  if (!file || !file.name) return 'Select an image file for your profile photo.';
+  if (!file || (!file.name && !file.type)) return 'Select an image file for your profile photo.';
   if (file.size <= 0) return 'Selected image appears empty.';
   if (file.size > MAX_LECTURER_AVATAR_BYTES) {
     return 'Profile photo must be under 5 MB.';
   }
-  const lower = file.name.toLowerCase();
-  const allowedExt = ['.png', '.jpg', '.jpeg', '.webp'];
-  if (!allowedExt.some((ext) => lower.endsWith(ext))) {
-    return 'Profile photo must be a PNG, JPG, or WEBP image.';
+  const lower = (file.name || '').toLowerCase();
+  const mime = (file.type || '').toLowerCase().trim();
+  const allowedExt = ['.png', '.jpg', '.jpeg', '.webp', '.heic', '.heif'];
+  const allowedMime = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/webp',
+    'image/heic',
+    'image/heif',
+    'image/heic-sequence',
+    'image/heif-sequence',
+  ]);
+  if (!allowedExt.some((ext) => lower.endsWith(ext)) && !allowedMime.has(mime)) {
+    return 'Profile photo must be a PNG, JPG, HEIC, or WEBP image.';
   }
   return null;
 }

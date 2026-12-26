@@ -1,0 +1,1085 @@
+Here are the complete, drop-in My Scholar files for the full set we just went through:
+
+src/lib/scholarMedia.ts — shared storage path helpers + signed/public URL resolution for social-hub-files (handles both public and private buckets without stale 30-day URLs).
+
+src/stores/usePeerConnectionsStore.ts — peer-gating store wired to public.peer_connections (requester_id, addressee_id, status) + Realtime.
+
+src/hooks/useDirectMessages.ts — DM hook wired to public.dm_threads (user_a_id, user_b_id, last_message_at) and public.dm_messages (sent_at, delivered_at, seen_at) with optimistic rendering and private dm:<threadId> Realtime broadcast.
+
+src/components/social/SocialFeed.tsx — Social Hub feed wired to public.resources and social-hub-files.
+
+src/components/avatar/AvatarUpload.tsx — avatar uploader with canvas compression, bucket-safe cleanup, and profiles.avatar_url sync.
+
+SQL — the exact realtime.messages + peer_connections-gated dm_threads policies.
+
+Adjust the Supabase client import (@/lib/supabase) if your app uses a different path.
+
+1. src/lib/scholarMedia.ts
+TypeScript
+import { supabase } from '@/lib/supabase';
+
+export const SOCIAL_BUCKET = 'social-hub-files';
+export const IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] as const;
+
+export function extractStoragePath(value: string | null | undefined, bucket = SOCIAL_BUCKET): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+    return trimmed.replace(/^\/+/, '');
+  }
+
+  try {
+    const url = new URL(trimmed);
+    const markers = [
+      `/storage/v1/object/public/${bucket}/`,
+      `/storage/v1/object/sign/${bucket}/`,
+      `/storage/v1/object/authenticated/${bucket}/`,
+      `/object/public/${bucket}/`,
+      `/object/sign/${bucket}/`,
+    ];
+
+    for (const marker of markers) {
+      const idx = url.pathname.indexOf(marker);
+      if (idx !== -1) {
+        return decodeURIComponent(url.pathname.slice(idx + marker.length));
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveMediaUrl(
+  value: string | null | undefined,
+  options: { bucket?: string; isPrivateBucket?: boolean; expiresInSec?: number } = {}
+): Promise<string | null> {
+  if (!value) return null;
+  const bucket = options.bucket ?? SOCIAL_BUCKET;
+  const path = extractStoragePath(value, bucket);
+
+  if (!path) {
+    return value.startsWith('http') ? value : null;
+  }
+
+  if (options.isPrivateBucket) {
+    const { data, error } = await supabase.storage
+      .from(bucket)
+      .createSignedUrl(path, options.expiresInSec ?? 3600);
+    if (error || !data?.signedUrl) return null;
+    return data.signedUrl;
+  }
+
+  return supabase.storage.from(bucket).getPublicUrl(path).data.publicUrl;
+}
+2. src/stores/usePeerConnectionsStore.ts
+TypeScript
+import { create } from 'zustand';
+import type { RealtimeChannel } from '@supabase/supabase-js';
+import { supabase } from '@/lib/supabase';
+import { resolveMediaUrl } from '@/lib/scholarMedia';
+
+export interface PeerProfile {
+  id: string;
+  username: string;
+  avatarUrl: string | null;
+}
+
+export interface PeerRequest {
+  id: string;
+  from: PeerProfile;
+  status: 'pending' | 'accepted';
+}
+
+interface PeerState {
+  currentUserId: string | null;
+  peers: PeerProfile[];
+  incomingRequests: PeerRequest[];
+  sentRequestIds: string[];
+  loading: boolean;
+  realtimeStatus: 'disconnected' | 'connecting' | 'connected' | 'error';
+  channels: RealtimeChannel[];
+  retryCount: number;
+  lastError: string | null;
+}
+
+interface PeerActions {
+  bindUser: (userId: string | null) => Promise<void>;
+  refreshAll: () => Promise<void>;
+  searchByUsername: (query: string) => Promise<PeerProfile[]>;
+  sendRequestByUsername: (username: string) => Promise<void>;
+  acceptRequest: (requestId: string) => Promise<void>;
+  declineRequest: (requestId: string) => Promise<void>;
+  removePeer: (peerId: string) => Promise<void>;
+  isAcceptedPeer: (targetUserId: string) => boolean;
+  startRealtime: () => Promise<void>;
+  stopRealtime: () => void;
+}
+
+const MAX_RETRIES = 3;
+
+export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get) => ({
+  currentUserId: null,
+  peers: [],
+  incomingRequests: [],
+  sentRequestIds: [],
+  loading: false,
+  realtimeStatus: 'disconnected',
+  channels: [],
+  retryCount: 0,
+  lastError: null,
+
+  isAcceptedPeer: (targetUserId) => get().peers.some((p) => p.id === targetUserId),
+
+  bindUser: async (userId) => {
+    if (get().currentUserId === userId) return;
+
+    get().stopRealtime();
+
+    if (!userId) {
+      set({
+        currentUserId: null,
+        peers: [],
+        incomingRequests: [],
+        sentRequestIds: [],
+        retryCount: 0,
+        lastError: null,
+      });
+      return;
+    }
+
+    set({ currentUserId: userId, retryCount: 0, lastError: null });
+    await get().refreshAll();
+    await get().startRealtime();
+  },
+
+  refreshAll: async () => {
+    const userId = get().currentUserId;
+    if (!userId) return;
+
+    set({ loading: true });
+    try {
+      const [
+        { data: acceptedRows, error: accErr },
+        { data: incomingRows, error: incErr },
+        { data: sentRows, error: sentErr },
+      ] = await Promise.all([
+        supabase
+          .from('peer_connections')
+          .select('requester_id, addressee_id')
+          .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`)
+          .eq('status', 'accepted'),
+        supabase
+          .from('peer_connections')
+          .select('id, requester_id')
+          .eq('addressee_id', userId)
+          .eq('status', 'pending'),
+        supabase
+          .from('peer_connections')
+          .select('addressee_id')
+          .eq('requester_id', userId)
+          .eq('status', 'pending'),
+      ]);
+
+      if (accErr) throw accErr;
+      if (incErr) throw incErr;
+      if (sentErr) throw sentErr;
+
+      const peerIds = Array.from(
+        new Set(
+          (acceptedRows ?? []).map((r: any) =>
+            r.requester_id === userId ? r.addressee_id : r.requester_id
+          )
+        )
+      );
+      const incomingIds = Array.from(new Set((incomingRows ?? []).map((r: any) => r.requester_id)));
+      const profileIds = Array.from(new Set([...peerIds, ...incomingIds]));
+
+      const profileMap = new Map<string, PeerProfile>();
+      if (profileIds.length > 0) {
+        const { data: profiles, error: profErr } = await supabase
+          .from('profiles')
+          .select('id, username, avatar_url')
+          .in('id', profileIds);
+        if (profErr) throw profErr;
+
+        await Promise.all(
+          (profiles ?? []).map(async (p: any) => {
+            const avatarUrl = await resolveMediaUrl(p.avatar_url);
+            profileMap.set(p.id, {
+              id: p.id,
+              username: p.username ?? 'member',
+              avatarUrl,
+            });
+          })
+        );
+      }
+
+      const peers = peerIds
+        .map((id) => profileMap.get(id))
+        .filter((p): p is PeerProfile => Boolean(p));
+
+      const incomingRequests: PeerRequest[] = (incomingRows ?? [])
+        .map((r: any) => {
+          const from = profileMap.get(r.requester_id);
+          if (!from) return null;
+          return { id: r.id, from, status: 'pending' as const };
+        })
+        .filter((x): x is PeerRequest => Boolean(x));
+
+      set({
+        peers,
+        incomingRequests,
+        sentRequestIds: (sentRows ?? []).map((r: any) => r.addressee_id),
+        lastError: null,
+      });
+    } catch (err: any) {
+      set({ lastError: err?.message ?? 'Failed to sync peer connections' });
+    } finally {
+      set({ loading: false });
+    }
+  },
+
+  searchByUsername: async (query) => {
+    const userId = get().currentUserId;
+    const clean = query.trim().replace(/^@/, '');
+    if (!userId || !clean) return [];
+
+    const { data: matches, error } = await supabase
+      .from('profiles')
+      .select('id, username, avatar_url')
+      .ilike('username', `%${clean}%`)
+      .neq('id', userId)
+      .limit(10);
+
+    if (error) throw error;
+
+    const excluded = new Set<string>([
+      ...get().peers.map((p) => p.id),
+      ...get().incomingRequests.map((r) => r.from.id),
+      ...get().sentRequestIds,
+    ]);
+
+    const results = await Promise.all(
+      (matches ?? [])
+        .filter((p: any) => !excluded.has(p.id))
+        .map(async (p: any) => ({
+          id: p.id,
+          username: p.username ?? 'member',
+          avatarUrl: await resolveMediaUrl(p.avatar_url),
+        }))
+    );
+
+    return results;
+  },
+
+  sendRequestByUsername: async (username) => {
+    const userId = get().currentUserId;
+    const clean = username.trim().replace(/^@/, '');
+    if (!userId || !clean) return;
+
+    const { data: target, error: findErr } = await supabase
+      .from('profiles')
+      .select('id')
+      .eq('username', clean)
+      .maybeSingle();
+
+    if (findErr) throw findErr;
+    if (!target || target.id === userId) return;
+
+    const { error } = await supabase.from('peer_connections').insert({
+      requester_id: userId,
+      addressee_id: target.id,
+      status: 'pending',
+    });
+
+    if (error) throw error;
+
+    set((s) => ({
+      sentRequestIds: s.sentRequestIds.includes(target.id)
+        ? s.sentRequestIds
+        : [...s.sentRequestIds, target.id],
+    }));
+  },
+
+  acceptRequest: async (requestId) => {
+    const userId = get().currentUserId;
+    if (!userId) return;
+
+    const { error } = await supabase
+      .from('peer_connections')
+      .update({ status: 'accepted', updated_at: new Date().toISOString() })
+      .eq('id', requestId)
+      .eq('addressee_id', userId);
+
+    if (error) throw error;
+    await get().refreshAll();
+  },
+
+  declineRequest: async (requestId) => {
+    const userId = get().currentUserId;
+    if (!userId) return;
+
+    const { error } = await supabase
+      .from('peer_connections')
+      .delete()
+      .eq('id', requestId)
+      .eq('addressee_id', userId);
+
+    if (error) throw error;
+    await get().refreshAll();
+  },
+
+  removePeer: async (peerId) => {
+    const userId = get().currentUserId;
+    if (!userId) return;
+
+    const { error } = await supabase
+      .from('peer_connections')
+      .delete()
+      .or(
+        `and(requester_id.eq.${userId},addressee_id.eq.${peerId}),and(requester_id.eq.${peerId},addressee_id.eq.${userId})`
+      );
+
+    if (error) throw error;
+    set((s) => ({ peers: s.peers.filter((p) => p.id !== peerId) }));
+  },
+
+  startRealtime: async () => {
+    const userId = get().currentUserId;
+    if (!userId) return;
+
+    const { retryCount } = get();
+    if (retryCount >= MAX_RETRIES) {
+      set({ realtimeStatus: 'error', lastError: 'Peer realtime retry limit reached' });
+      return;
+    }
+
+    get().stopRealtime();
+    set({ realtimeStatus: 'connecting', retryCount: retryCount + 1, lastError: null });
+
+    const { data: { session } } = await supabase.auth.getSession();
+    if (session?.access_token) {
+      await supabase.realtime.setAuth(session.access_token);
+    }
+
+    const incomingCh = supabase
+      .channel(`peer-incoming-${userId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'peer_connections', filter: `addressee_id=eq.${userId}` },
+        () => { void get().refreshAll(); }
+      )
+      .subscribe((status, err) => {
+        if (status === 'SUBSCRIBED') {
+          set({ realtimeStatus: 'connected', retryCount: 0, lastError: null });
+        } else if (status === 'CHANNEL_ERROR') {
+          set({ realtimeStatus: 'error', lastError: err?.message ?? 'Peer channel error' });
+        }
+      });
+
+    const outgoingCh = supabase
+      .channel(`peer-outgoing-${userId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'peer_connections', filter: `requester_id=eq.${userId}` },
+        () => { void get().refreshAll(); }
+      )
+      .subscribe();
+
+    set({ channels: [incomingCh, outgoingCh] });
+  },
+
+  stopRealtime: () => {
+    for (const ch of get().channels) {
+      supabase.removeChannel(ch);
+    }
+    set({ channels: [], realtimeStatus: 'disconnected' });
+  },
+}));
+3. src/hooks/useDirectMessages.ts
+TypeScript
+import { useEffect, useState, useCallback, useRef } from 'react';
+import type { RealtimeChannel } from '@supabase/supabase-js';
+import { supabase } from '@/lib/supabase';
+import { usePeerConnectionsStore } from '@/stores/usePeerConnectionsStore';
+
+export interface DmThread {
+  id: string;
+  user_a_id: string;
+  user_b_id: string;
+  last_message_at: string | null;
+  created_at: string;
+}
+
+export interface DmMessage {
+  id: string;
+  client_msg_id?: string;
+  thread_id: string;
+  sender_id: string;
+  body: string;
+  sent_at: string;
+  delivered_at: string | null;
+  seen_at: string | null;
+  pending?: boolean;
+}
+
+export function useDirectMessages(currentUserId: string | null, peerId: string | null) {
+  const isAcceptedPeer = usePeerConnectionsStore((s) => s.isAcceptedPeer);
+
+  const [thread, setThread] = useState<DmThread | null>(null);
+  const [messages, setMessages] = useState<DmMessage[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const channelRef = useRef<RealtimeChannel | null>(null);
+
+  const upsertMessage = useCallback((incoming: DmMessage) => {
+    setMessages((prev) => {
+      const byIdIdx = prev.findIndex((m) => m.id === incoming.id);
+      if (byIdIdx !== -1) {
+        const next = [...prev];
+        next[byIdIdx] = { ...prev[byIdIdx], ...incoming, pending: false };
+        return next;
+      }
+
+      if (incoming.client_msg_id) {
+        const byClientIdx = prev.findIndex(
+          (m) => m.client_msg_id && m.client_msg_id === incoming.client_msg_id
+        );
+        if (byClientIdx !== -1) {
+          const next = [...prev];
+          next[byClientIdx] = { ...incoming, pending: false };
+          return next;
+        }
+      }
+
+      return [...prev, incoming].sort(
+        (a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime()
+      );
+    });
+  }, []);
+
+  const ensureThread = useCallback(async (): Promise<DmThread | null> => {
+    if (!currentUserId || !peerId) return null;
+    if (!isAcceptedPeer(peerId)) {
+      setError('Direct messages are only available between accepted peers.');
+      return null;
+    }
+
+    const { data: existing, error: selErr } = await supabase
+      .from('dm_threads')
+      .select('id, user_a_id, user_b_id, last_message_at, created_at')
+      .or(
+        `and(user_a_id.eq.${currentUserId},user_b_id.eq.${peerId}),and(user_a_id.eq.${peerId},user_b_id.eq.${currentUserId})`
+      )
+      .maybeSingle();
+
+    if (selErr) throw selErr;
+    if (existing) return existing as DmThread;
+
+    const { data: created, error: insErr } = await supabase
+      .from('dm_threads')
+      .insert({ user_a_id: currentUserId, user_b_id: peerId })
+      .select('id, user_a_id, user_b_id, last_message_at, created_at')
+      .single();
+
+    if (insErr) throw insErr;
+    return created as DmThread;
+  }, [currentUserId, peerId, isAcceptedPeer]);
+
+  const loadMessages = useCallback(async (threadId: string) => {
+    const { data, error: msgErr } = await supabase
+      .from('dm_messages')
+      .select('id, thread_id, sender_id, body, sent_at, delivered_at, seen_at')
+      .eq('thread_id', threadId)
+      .order('sent_at', { ascending: true });
+
+    if (msgErr) throw msgErr;
+    setMessages((data ?? []) as DmMessage[]);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const init = async () => {
+      if (!currentUserId || !peerId) {
+        setThread(null);
+        setMessages([]);
+        return;
+      }
+
+      setLoading(true);
+      setError(null);
+
+      try {
+        const activeThread = await ensureThread();
+        if (!activeThread || cancelled) return;
+
+        setThread(activeThread);
+        await loadMessages(activeThread.id);
+
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session?.access_token) {
+          await supabase.realtime.setAuth(session.access_token);
+        }
+
+        if (channelRef.current) {
+          supabase.removeChannel(channelRef.current);
+          channelRef.current = null;
+        }
+
+        const ch = supabase
+          .channel(`dm:${activeThread.id}`, { config: { private: true } })
+          .on('broadcast', { event: 'message' }, (evt) => {
+            const payload = evt.payload as DmMessage | undefined;
+            if (payload?.thread_id === activeThread.id) {
+              upsertMessage(payload);
+            }
+          })
+          .subscribe();
+
+        channelRef.current = ch;
+      } catch (err: any) {
+        if (!cancelled) setError(err?.message ?? 'Failed to open DM thread');
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+
+    void init();
+
+    return () => {
+      cancelled = true;
+      if (channelRef.current) {
+        supabase.removeChannel(channelRef.current);
+        channelRef.current = null;
+      }
+    };
+  }, [currentUserId, peerId, ensureThread, loadMessages, upsertMessage]);
+
+  const sendMessage = useCallback(
+    async (body: string) => {
+      const clean = body.trim();
+      if (!currentUserId || !thread || !clean) return;
+
+      const clientMsgId = crypto.randomUUID();
+      const optimistic: DmMessage = {
+        id: `temp-${clientMsgId}`,
+        client_msg_id: clientMsgId,
+        thread_id: thread.id,
+        sender_id: currentUserId,
+        body: clean,
+        sent_at: new Date().toISOString(),
+        delivered_at: null,
+        seen_at: null,
+        pending: true,
+      };
+
+      upsertMessage(optimistic);
+
+      try {
+        const { data: saved, error: insErr } = await supabase
+          .from('dm_messages')
+          .insert({
+            thread_id: thread.id,
+            sender_id: currentUserId,
+            body: clean,
+          })
+          .select('id, thread_id, sender_id, body, sent_at, delivered_at, seen_at')
+          .single();
+
+        if (insErr) throw insErr;
+
+        await supabase
+          .from('dm_threads')
+          .update({ last_message_at: saved.sent_at })
+          .eq('id', thread.id);
+
+        const finalized: DmMessage = { ...(saved as DmMessage), client_msg_id: clientMsgId };
+        upsertMessage(finalized);
+
+        await channelRef.current?.send({
+          type: 'broadcast',
+          event: 'message',
+          payload: finalized,
+        });
+      } catch (err: any) {
+        setMessages((prev) => prev.filter((m) => m.client_msg_id !== clientMsgId));
+        setError(err?.message ?? 'Failed to send message');
+      }
+    },
+    [currentUserId, thread, upsertMessage]
+  );
+
+  return { thread, messages, loading, error, sendMessage };
+}
+4. src/components/social/SocialFeed.tsx
+TypeScript
+import { useEffect, useState, useCallback } from 'react';
+import { supabase } from '@/lib/supabase';
+import {
+  SOCIAL_BUCKET,
+  IMAGE_MIME_TYPES,
+  resolveMediaUrl,
+} from '@/lib/scholarMedia';
+
+interface FeedResource {
+  id: string;
+  title: string | null;
+  media_url: string | null;
+  video_url: string | null;
+  created_at: string;
+  hub_type: string | null;
+}
+
+interface SocialFeedProps {
+  userId: string | null;
+  hubType?: string;
+  isPrivateBucket?: boolean;
+}
+
+export function SocialFeed({
+  userId,
+  hubType = 'social',
+  isPrivateBucket = false,
+}: SocialFeedProps) {
+  const [items, setItems] = useState<FeedResource[]>([]);
+  const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
+  const [title, setTitle] = useState('');
+  const [mediaPath, setMediaPath] = useState('');
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const loadFeed = useCallback(async () => {
+    try {
+      setError(null);
+      const { data, error: qErr } = await supabase
+        .from('resources')
+        .select('id, title, media_url, video_url, created_at, hub_type')
+        .eq('hub_type', hubType)
+        .order('created_at', { ascending: false })
+        .limit(50);
+
+      if (qErr) throw qErr;
+      const rows = (data ?? []) as FeedResource[];
+      setItems(rows);
+
+      const urlEntries = await Promise.all(
+        rows.map(async (row) => {
+          const url = await resolveMediaUrl(row.media_url, {
+            bucket: SOCIAL_BUCKET,
+            isPrivateBucket,
+          });
+          return [row.id, url] as const;
+        })
+      );
+
+      const nextMap: Record<string, string> = {};
+      for (const [id, url] of urlEntries) {
+        if (url) nextMap[id] = url;
+      }
+      setResolvedUrls(nextMap);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load feed');
+    }
+  }, [hubType, isPrivateBucket]);
+
+  useEffect(() => {
+    void loadFeed();
+
+    const channel = supabase
+      .channel(`resources-feed-${hubType}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'resources' },
+        () => { void loadFeed(); }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [hubType, loadFeed]);
+
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !userId) return;
+
+    if (!IMAGE_MIME_TYPES.includes(file.type as (typeof IMAGE_MIME_TYPES)[number])) {
+      setError('Upload a JPEG, PNG, GIF, or WebP image.');
+      return;
+    }
+
+    try {
+      setError(null);
+      setSubmitting(true);
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const path = `social/${userId}/${Date.now()}-${safeName}`;
+
+      const { error: upErr } = await supabase.storage
+        .from(SOCIAL_BUCKET)
+        .upload(path, file, { contentType: file.type, upsert: false });
+
+      if (upErr) throw upErr;
+
+      setMediaPath(path);
+      const url = await resolveMediaUrl(path, {
+        bucket: SOCIAL_BUCKET,
+        isPrivateBucket,
+      });
+      setPreviewUrl(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Image upload failed');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const createPost = async () => {
+    if (!userId) {
+      setError('Sign in to publish to the Social Hub.');
+      return;
+    }
+    if (!title.trim()) {
+      setError('Add a title before posting.');
+      return;
+    }
+
+    try {
+      setError(null);
+      setSubmitting(true);
+
+      const { error: insErr } = await supabase.from('resources').insert({
+        title: title.trim(),
+        hub_type: hubType,
+        media_url: mediaPath || null,
+        upload_mode: mediaPath ? 'single' : 'text',
+        file_count: mediaPath ? 1 : 0,
+        approval_status: 'approved',
+      });
+
+      if (insErr) throw insErr;
+
+      setTitle('');
+      setMediaPath('');
+      setPreviewUrl(null);
+      await loadFeed();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create post');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="space-y-3 rounded-lg border p-4">
+        <h2 className="text-base font-semibold">Share to Social Hub</h2>
+        {error && <p className="text-sm text-red-600">{error}</p>}
+        <input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="Post title or study note"
+          disabled={submitting}
+          className="w-full rounded border px-3 py-2 text-sm"
+        />
+        <input
+          type="file"
+          accept={IMAGE_MIME_TYPES.join(',')}
+          onChange={handleImageUpload}
+          disabled={submitting}
+          className="text-sm"
+        />
+        {previewUrl && (
+          <img src={previewUrl} alt="Preview" className="max-h-48 rounded object-cover" />
+        )}
+        <button
+          type="button"
+          onClick={createPost}
+          disabled={submitting}
+          className="rounded bg-black px-4 py-2 text-sm text-white disabled:opacity-50"
+        >
+          {submitting ? 'Publishing...' : 'Publish'}
+        </button>
+      </div>
+
+      <div className="space-y-3">
+        {items.map((item) => {
+          const src = resolvedUrls[item.id];
+          return (
+            <article key={item.id} className="rounded-lg border p-4 space-y-2">
+              <h3 className="font-medium">{item.title ?? 'Untitled'}</h3>
+              {src && (
+                <img
+                  src={src}
+                  alt={item.title ?? 'Post media'}
+                  className="max-h-72 rounded object-cover"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
+                />
+              )}
+              <p className="text-xs text-neutral-500">
+                {new Date(item.created_at).toLocaleString()}
+              </p>
+            </article>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+5. src/components/avatar/AvatarUpload.tsx
+TypeScript
+import { useState, useRef, useEffect } from 'react';
+import { Button } from '@/components/ui/button';
+import { Progress } from '@/components/ui/progress';
+import { useToast } from '@/components/ui/use-toast';
+import { supabase } from '@/lib/supabase';
+import { Avatar } from './Avatar';
+import {
+  MAX_FILE_SIZE,
+  ALLOWED_FILE_TYPES,
+  IMAGE_PROCESSING_DEFAULTS,
+} from './types';
+import { SOCIAL_BUCKET, extractStoragePath, resolveMediaUrl } from '@/lib/scholarMedia';
+import { Camera, Trash2 } from 'lucide-react';
+
+interface ScholarAvatarUploadProps {
+  userId: string;
+  fallbackLabel?: string;
+  currentAvatarValue?: string | null;
+  onUpload: (storagePath: string) => void;
+  size?: number;
+  disabled?: boolean;
+  isPrivateBucket?: boolean;
+}
+
+export const AvatarUpload = ({
+  userId,
+  fallbackLabel = 'U',
+  currentAvatarValue,
+  onUpload,
+  size = 150,
+  disabled = false,
+  isPrivateBucket = false,
+}: ScholarAvatarUploadProps) => {
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [displayUrl, setDisplayUrl] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const { toast } = useToast();
+
+  useEffect(() => {
+    let active = true;
+    void resolveMediaUrl(currentAvatarValue, {
+      bucket: SOCIAL_BUCKET,
+      isPrivateBucket,
+    }).then((url) => {
+      if (active) setDisplayUrl(url);
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentAvatarValue, isPrivateBucket]);
+
+  const validateFile = (file: File): string | null => {
+    if (!ALLOWED_FILE_TYPES.includes(file.type)) {
+      return `Invalid file type. Allowed: ${ALLOWED_FILE_TYPES.join(', ')}`;
+    }
+    if (file.size > MAX_FILE_SIZE) {
+      return `File size must be under ${MAX_FILE_SIZE / 1024 / 1024}MB.`;
+    }
+    return null;
+  };
+
+  const processImage = (file: File): Promise<Blob> =>
+    new Promise((resolve, reject) => {
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      const img = new Image();
+      const objectUrl = URL.createObjectURL(file);
+
+      img.onload = () => {
+        URL.revokeObjectURL(objectUrl);
+        const { maxWidth, maxHeight, quality, format } = IMAGE_PROCESSING_DEFAULTS;
+        let { width, height } = img;
+
+        if (width > height && width > maxWidth) {
+          height = (height * maxWidth) / width;
+          width = maxWidth;
+        } else if (height >= width && height > maxHeight) {
+          width = (width * maxHeight) / height;
+          height = maxHeight;
+        }
+
+        canvas.width = width;
+        canvas.height = height;
+        ctx?.drawImage(img, 0, 0, width, height);
+
+        canvas.toBlob(
+          (blob) => (blob ? resolve(blob) : reject(new Error('Failed to process image'))),
+          `image/${format}`,
+          quality
+        );
+      };
+
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('Failed to load image'));
+      };
+      img.src = objectUrl;
+    });
+
+  const handleUpload = async (file: File) => {
+    const validationError = validateFile(file);
+    if (validationError) {
+      toast({ title: 'Invalid file', description: validationError, variant: 'destructive' });
+      return;
+    }
+
+    const preview = URL.createObjectURL(file);
+    setPreviewUrl(preview);
+    setUploading(true);
+    setUploadProgress(25);
+
+    try {
+      const processedBlob = await processImage(file);
+      setUploadProgress(55);
+
+      const ext = IMAGE_PROCESSING_DEFAULTS.format;
+      const filePath = `avatars/${userId}/${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`;
+
+      const { error: uploadError } = await supabase.storage
+        .from(SOCIAL_BUCKET)
+        .upload(filePath, processedBlob, {
+          contentType: `image/${ext}`,
+          upsert: false,
+        });
+
+      if (uploadError) throw uploadError;
+      setUploadProgress(80);
+
+      const { error: updateError } = await supabase
+        .from('profiles')
+        .update({ avatar_url: filePath })
+        .eq('id', userId);
+
+      if (updateError) throw updateError;
+
+      const oldPath = extractStoragePath(currentAvatarValue, SOCIAL_BUCKET);
+      if (oldPath && oldPath !== filePath) {
+        await supabase.storage.from(SOCIAL_BUCKET).remove([oldPath]).catch(() => null);
+      }
+
+      setUploadProgress(100);
+      onUpload(filePath);
+      toast({ title: 'Avatar updated', description: 'Profile picture saved.' });
+    } catch (err: any) {
+      toast({
+        title: 'Upload failed',
+        description: err?.message ?? 'Could not upload avatar.',
+        variant: 'destructive',
+      });
+    } finally {
+      URL.revokeObjectURL(preview);
+      setPreviewUrl(null);
+      setUploading(false);
+      setUploadProgress(0);
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    if (!currentAvatarValue || !userId) return;
+    setUploading(true);
+    try {
+      const oldPath = extractStoragePath(currentAvatarValue, SOCIAL_BUCKET);
+      if (oldPath) {
+        await supabase.storage.from(SOCIAL_BUCKET).remove([oldPath]);
+      }
+      const { error } = await supabase
+        .from('profiles')
+        .update({ avatar_url: null })
+        .eq('id', userId);
+      if (error) throw error;
+
+      onUpload('');
+      toast({ title: 'Avatar removed' });
+    } catch (err: any) {
+      toast({
+        title: 'Remove failed',
+        description: err?.message ?? 'Could not remove avatar.',
+        variant: 'destructive',
+      });
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col items-center space-y-4">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept={ALLOWED_FILE_TYPES.join(',')}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleUpload(file);
+        }}
+        className="hidden"
+        disabled={disabled || uploading}
+      />
+
+      <div className="relative">
+        <Avatar
+          src={previewUrl || displayUrl || undefined}
+          size={size}
+          fallback={fallbackLabel}
+          className="border-2 border-border"
+        />
+        {uploading && uploadProgress > 0 && uploadProgress < 100 && (
+          <div className="absolute inset-0 bg-black/50 rounded-full flex items-center justify-center text-white text-xs font-medium">
+            {uploadProgress}%
+          </div>
+        )}
+      </div>
+
+      {uploading && uploadProgress > 0 && (
+        <div className="w-full max-w-[120px]">
+          <Progress value={uploadProgress} className="h-2" />
+        </div>
+      )}
+
+      <div className="flex space-x-2">
+        <Button
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={disabled || uploading}
+          size="sm"
+          variant="outline"
+        >
+          <Camera className="h-4 w-4 mr-2" />
+          {uploading ? 'Uploading...' : 'Change Photo'}
+        </Button>
+
+        {currentAvatarValue && (
+          <Button
+            type="button"
+            onClick={() => void handleRemoveAvatar()}
+            disabled={disabled || uploading}
+            size="sm"
+            variant="outline"
+          >
+            <Trash2 className="h-4 w-4 mr-2" />
+            Remove
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+};

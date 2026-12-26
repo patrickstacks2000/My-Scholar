@@ -29,6 +29,18 @@ import {
 } from './src/utils/grounding.ts';
 import { getKuzipaSystemInstruction } from './src/utils/kuzipa.ts';
 import {
+  getSubscriptionDurationDays,
+  isExamUnlockPaymentRecord,
+  isPaidMaterialPaymentRecord,
+  isShortCoursePaymentRecord,
+  isSubscriptionPaymentRecord,
+  isTuitionPaymentRecord,
+  isValidPaymentAmountZmw,
+  MAX_PAYMENT_AMOUNT_ZMW,
+  normalizePaymentMethod,
+  normalizePaymentPlan,
+} from './src/utils/paymentConstraints.ts';
+import {
   AllKuzipaProvidersFailedError,
   callKuzipaProviderChain,
   getKuzipaProviderStatus,
@@ -86,7 +98,20 @@ import {
   requireFullAccessMiddleware,
   revokeEntitlementsForPayment,
 } from './server/lib/entitlements.ts';
-import { supabaseAdmin } from './server/lib/supabaseAdmin.ts';
+import {
+  createScopedSupabaseClient,
+  extractSupabaseJwtFromAuthHeader,
+  supabaseAdmin,
+} from './server/lib/supabaseAdmin.ts';
+import {
+  extractMissingResourceColumnName,
+  getResourceCategoryFallbackCandidates,
+  isMissingResourceColumnError,
+  isResourceCategoryCheckError,
+  isRlsResourceError,
+  normalizeUuidOrNull,
+  stripMissingColumnFromInsert,
+} from './server/lib/resourceInsertHelpers.ts';
 import campaignsRunDueRouter from './server/routes/campaigns-run-due.ts';
 import directMessagesRouter from './server/routes/direct-messages.ts';
 import socialDmRouter from './server/routes/social-dm.ts';
@@ -943,7 +968,7 @@ async function startServer() {
         return;
       }
 
-      const maxBytes = bucket === 'lecturer-credentials' ? 10 * 1024 * 1024 : 50 * 1024 * 1024;
+      const maxBytes = 50 * 1024 * 1024;
       if (bodyBuf.length > maxBytes) {
         res.status(413).json({
           error: `File exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB upload limit.`,
@@ -1109,8 +1134,9 @@ async function startServer() {
   // Protect AI, exam, and premium workspace APIs with HTTP 402 SUBSCRIPTION_EXPIRED
   // when access_mode === 'payments_only'. Explicitly leaves /api/payments,
   // /api/payments/manual-verification, /api/auth, and /api/health open.
-  const requireFullAccess = requireFullAccessMiddleware((req) =>
-    verifyUserOrAdminIdentity(req.headers.authorization)
+  const requireFullAccess = requireFullAccessMiddleware(
+    (req) => verifyUserOrAdminIdentity(extractAuthHeaderFromRequest(req)),
+    extractAuthHeaderFromRequest
   );
   app.use(
     [
@@ -1364,7 +1390,7 @@ async function startServer() {
           { headers }
         ).catch(() => null),
         fetch(
-          `${SUPABASE_URL}/rest/v1/peer_connections?select=id,requester_id,recipient_id,status`,
+          `${SUPABASE_URL}/rest/v1/peer_connections?select=id,requester_id,addressee_id,status`,
           { headers }
         ).catch(() => null),
       ]);
@@ -1405,7 +1431,7 @@ async function startServer() {
         const pcRows = (await peerConnectionsRes.json()) as Array<Record<string, unknown>>;
         for (const conn of pcRows) {
           const reqId = String(conn.requester_id ?? '');
-          const recId = String(conn.recipient_id ?? '');
+          const recId = String(conn.addressee_id ?? conn.recipient_id ?? '');
           const status = String(conn.status ?? '').toLowerCase();
           if (status === 'accepted') {
             totalAcceptedPeerConnections += 1;
@@ -3567,7 +3593,8 @@ async function startServer() {
       return;
     }
 
-    const isAdminToken = verifyAdminToken(authHeader).valid || identity.isAdmin === true;
+    const isHmacAdmin = verifyAdminToken(authHeader).valid;
+    const isAdminToken = isHmacAdmin || identity.isAdmin === true;
     const body = (req.body ?? {}) as Record<string, unknown>;
 
     const isBatchRequest = Array.isArray(body.items);
@@ -3602,11 +3629,16 @@ async function startServer() {
         : sanitizeBundleId(body.bundle_id);
 
     // Derive role and approval_status from verified identity + profile instead of trusting client claims.
-    const { key } = getSupabaseServerKey();
+    const { key, usingServiceRole } = getSupabaseServerKey();
+    const callerJwt = !isHmacAdmin ? extractSupabaseJwtFromAuthHeader(authHeader) : null;
+    const scopedClient = createScopedSupabaseClient(callerJwt);
+    const restApiKey = usingServiceRole ? key : SUPABASE_PUBLISHABLE_KEY;
+    const restAuthBearer = usingServiceRole ? key : callerJwt || key;
+
     let verifiedRole: string = isAdminToken ? 'admin' : 'student';
     if (!isAdminToken && identity.userId && !identity.userId.startsWith('admin:')) {
       try {
-        const { data: profileRow } = await supabaseAdmin
+        const { data: profileRow } = await scopedClient
           .from('profiles')
           .select('role, lecturer_verified, verification_status')
           .eq('id', identity.userId)
@@ -3627,8 +3659,7 @@ async function startServer() {
     }
     const isDirect = isAdminToken || verifiedRole === 'admin' || verifiedRole === 'lecturer';
     const approvalStatus = isDirect ? 'approved' : 'pending';
-    const safeOwnerId =
-      identity.userId && !identity.userId.startsWith('admin:') ? identity.userId : null;
+    const safeOwnerId = normalizeUuidOrNull(identity.userId);
 
     const isStorageVideoUrl = (url: string | null | undefined) =>
       Boolean(
@@ -3763,14 +3794,8 @@ async function startServer() {
           : hubType === 'video'
             ? 'lecture_recording'
             : 'past_paper';
-      const institutionId =
-        typeof item.institution_id === 'string' && item.institution_id.trim()
-          ? item.institution_id.trim()
-          : null;
-      const programId =
-        typeof item.program_id === 'string' && item.program_id.trim()
-          ? item.program_id.trim()
-          : null;
+      const institutionId = normalizeUuidOrNull(item.institution_id);
+      const programId = normalizeUuidOrNull(item.program_id);
       const originScope =
         item.origin_scope === 'international' ||
         String(item.scope ?? '').toLowerCase().includes('international')
@@ -3853,13 +3878,21 @@ async function startServer() {
         uploaded_by: safeOwnerId,
       };
 
+      const rawDurationSeconds = Number(item.duration_seconds);
+      const durationSeconds =
+        item.duration_seconds !== null &&
+        item.duration_seconds !== undefined &&
+        Number.isFinite(rawDurationSeconds) &&
+        rawDurationSeconds >= 0
+          ? Math.round(rawDurationSeconds)
+          : null;
+
       const basePayload: Record<string, unknown> = {
         ...minimalPayload,
         video_url: videoUrl,
         playlist_items_json: safePlaylistItemsJson,
         thumbnail_url: typeof item.thumbnail_url === 'string' ? item.thumbnail_url.trim() : null,
-        duration_seconds:
-          typeof item.duration_seconds === 'number' ? item.duration_seconds : null,
+        duration_seconds: durationSeconds,
         extracted_text: typeof item.extracted_text === 'string' ? item.extracted_text.trim() : null,
         contributor_id: safeOwnerId,
         submitted_by_user_id: safeOwnerId,
@@ -3888,24 +3921,20 @@ async function startServer() {
             ? String((attachmentsJson[0] as { type?: string }).type).trim().toLowerCase()
             : null;
 
+      // Keep primary insert strictly aligned to verified live public.resources columns
+      // (avoids 10 failing PGRST204/42703 round trips on missing optional columns such as
+      // file_url, storage_path, storage_bucket, mime_type, source_type, file_size_bytes,
+      // is_paid, price_zmw, hub, and reward_days).
       const fullPayload: Record<string, unknown> = {
         ...basePayload,
         upload_mode: itemUploadMode,
         bundle_id: itemBundleId,
         file_count: itemFileCount,
-        ...(storageBucket ? { storage_bucket: storageBucket } : {}),
-        ...(mimeType ? { mime_type: mimeType } : {}),
         ...(fileSha256 ? { file_sha256: fileSha256 } : {}),
-        ...(inferredSourceType ? { source_type: inferredSourceType } : {}),
-        ...(fileSizeBytes !== null ? { file_size_bytes: fileSizeBytes } : {}),
-        ...(isPaid ? { is_paid: true, price_zmw: priceZmw } : {}),
       };
 
       const extendedPayload: Record<string, unknown> = {
         ...fullPayload,
-        reward_days: itemRewardDays,
-        ...(itemFileUrl ? { file_url: itemFileUrl } : {}),
-        ...(itemStoragePath ? { storage_path: itemStoragePath } : {}),
       };
 
       normalizedItems.push({
@@ -3934,8 +3963,8 @@ async function startServer() {
         `${SUPABASE_URL}/rest/v1/resources?approval_status=neq.rejected&select=id,title,course_code,media_url,external_url,video_url,file_sha256,attachments_json,playlist_items_json`,
         {
           headers: {
-            apikey: key,
-            Authorization: `Bearer ${key}`,
+            apikey: restApiKey,
+            Authorization: `Bearer ${restAuthBearer}`,
           },
         }
       );
@@ -3944,8 +3973,8 @@ async function startServer() {
           `${SUPABASE_URL}/rest/v1/resources?approval_status=neq.rejected&select=id,title,course_code,media_url,external_url,video_url,attachments_json,playlist_items_json`,
           {
             headers: {
-              apikey: key,
-              Authorization: `Bearer ${key}`,
+              apikey: restApiKey,
+              Authorization: `Bearer ${restAuthBearer}`,
             },
           }
         );
@@ -3990,44 +4019,122 @@ async function startServer() {
       // Non-fatal if pre-check query cannot run
     }
 
-    const verifiedSelectWithBundle =
-      'id, title, hub_type, category, course_code, academic_year, media_url, external_url, attachments_json, approval_status, upload_mode, bundle_id, file_count, program_id, institution_id, created_at';
-    const verifiedSelectLegacy =
-      'id, title, hub_type, category, course_code, academic_year, media_url, external_url, attachments_json, approval_status, program_id, institution_id, created_at';
-
-    const isMissingColumnErr = (err: { code?: string; message?: string; details?: string } | null) => {
-      if (!err) return false;
-      if (err.code === '42703' || err.code === 'PGRST204') return true;
-      const msg = `${err.message || ''} ${err.details || ''}`.toLowerCase();
-      return msg.includes('column') && msg.includes('does not exist');
-    };
+    const verifiedSelectWithBundle = [
+      'id',
+      'title',
+      'hub_type',
+      'category',
+      'course_code',
+      'academic_year',
+      'media_url',
+      'video_url',
+      'external_url',
+      'attachments_json',
+      'approval_status',
+      'upload_mode',
+      'bundle_id',
+      'file_count',
+      'program_id',
+      'institution_id',
+      'created_at',
+    ];
+    const verifiedSelectLegacy = [
+      'id',
+      'title',
+      'hub_type',
+      'category',
+      'course_code',
+      'academic_year',
+      'media_url',
+      'video_url',
+      'external_url',
+      'attachments_json',
+      'approval_status',
+      'program_id',
+      'institution_id',
+      'created_at',
+    ];
 
     try {
-      const insertBatch = async (payloads: Array<Record<string, unknown>>, selectCols: string) =>
-        supabaseAdmin.from('resources').insert(payloads).select(selectCols);
+      const insertBatch = async (
+        payloads: Array<Record<string, unknown>>,
+        selectCols: string[]
+      ) =>
+        scopedClient
+          .from('resources')
+          .insert(payloads)
+          .select(selectCols.length > 0 ? selectCols.join(', ') : 'id');
 
-      let result = await insertBatch(
+      const insertWithSchemaAdaption = async (
+        initialPayloads: Array<Record<string, unknown>>,
+        initialSelectCols: string[]
+      ) => {
+        let payloads = initialPayloads.map((p) => ({ ...p }));
+        let selectCols = [...initialSelectCols];
+        let attemptResult = await insertBatch(payloads, selectCols);
+
+        for (let attempt = 0; attempt < 16; attempt += 1) {
+          if (!attemptResult.error || !isMissingResourceColumnError(attemptResult.error)) {
+            break;
+          }
+          const missingCol = extractMissingResourceColumnName(attemptResult.error);
+          if (!missingCol) {
+            break;
+          }
+          const stripped = stripMissingColumnFromInsert({
+            payloads,
+            selectColumns: selectCols,
+            missingColumn: missingCol,
+          });
+          if (!stripped.changed) {
+            break;
+          }
+          payloads = stripped.payloads;
+          selectCols = stripped.selectColumns;
+          attemptResult = await insertBatch(payloads, selectCols);
+        }
+        return attemptResult;
+      };
+
+      let result = await insertWithSchemaAdaption(
         normalizedItems.map((i) => i.extendedPayload),
         verifiedSelectWithBundle
       );
 
-      if (result.error && isMissingColumnErr(result.error)) {
-        result = await insertBatch(
+      if (result.error && isMissingResourceColumnError(result.error)) {
+        result = await insertWithSchemaAdaption(
           normalizedItems.map((i) => i.fullPayload),
           verifiedSelectWithBundle
         );
       }
-      if (result.error && isMissingColumnErr(result.error)) {
-        result = await insertBatch(
+      if (result.error && isMissingResourceColumnError(result.error)) {
+        result = await insertWithSchemaAdaption(
           normalizedItems.map((i) => i.basePayload),
           verifiedSelectLegacy
         );
       }
-      if (result.error && isMissingColumnErr(result.error)) {
-        result = await insertBatch(
+      if (result.error && isMissingResourceColumnError(result.error)) {
+        result = await insertWithSchemaAdaption(
           normalizedItems.map((i) => i.minimalPayload),
           verifiedSelectLegacy
         );
+      }
+
+      if (result.error && isResourceCategoryCheckError(result.error)) {
+        const firstHub = String(normalizedItems[0]?.basePayload.hub_type ?? 'file');
+        const firstCat = String(normalizedItems[0]?.basePayload.category ?? '');
+        const fallbackCategories = getResourceCategoryFallbackCandidates(firstHub, firstCat);
+        for (const fallbackCat of fallbackCategories) {
+          const categoryAdjusted = normalizedItems.map((i) => ({
+            ...i.fullPayload,
+            category: fallbackCat,
+          }));
+          const retryRes = await insertWithSchemaAdaption(categoryAdjusted, verifiedSelectWithBundle);
+          result = retryRes;
+          if (!retryRes.error || !isResourceCategoryCheckError(retryRes.error)) {
+            break;
+          }
+        }
       }
 
       if (result.error) {
@@ -4039,16 +4146,37 @@ async function startServer() {
           });
           return;
         }
-        console.error('[resources.create] Supabase error', {
-          table: 'resources',
-          code: result.error.code,
-          message: result.error.message,
-          details: result.error.details,
-        });
+        if (isRlsResourceError(result.error)) {
+          console.warn('[resources.create] RLS denied insert', {
+            table: 'resources',
+            code: result.error.code,
+            usingServiceRole,
+            isHmacAdmin,
+          });
+          res.status(403).json({
+            error:
+              isHmacAdmin && !usingServiceRole
+                ? 'Admin Portal resource publishing requires SUPABASE_SERVICE_ROLE_KEY on the server, or sign in with a Supabase admin/lecturer account.'
+                : 'Your session lacks permission to save this resource. Please sign out and sign back in, then try again.',
+            code: result.error.code || '42501',
+          });
+          return;
+        }
+        console.error(
+          `[resources.create] Supabase error: ${JSON.stringify({
+            table: 'resources',
+            code: result.error.code ?? null,
+            message: result.error.message ?? null,
+            details: result.error.details ?? null,
+            hint: result.error.hint ?? null,
+            usingServiceRole,
+          })}`
+        );
         res.status(400).json({
           error: result.error.message || 'Failed to save resource metadata.',
           code: result.error.code,
           details: result.error.details,
+          hint: result.error.hint ?? undefined,
         });
         return;
       }
@@ -4168,7 +4296,8 @@ async function startServer() {
 
   // Authenticated signed playback URL for approved Video Hub uploads (+ external link resolution)
   app.get('/api/video-hub/playback/:resourceId', async (req: Request, res: Response) => {
-    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    const authHeader = extractAuthHeaderFromRequest(req);
+    const identity = await verifyUserOrAdminIdentity(authHeader);
     if (!identity.valid) {
       res.status(401).json({ error: 'Please sign in to play Video Hub resources.' });
       return;
@@ -4180,8 +4309,9 @@ async function startServer() {
       return;
     }
 
+    const scopedClient = createScopedSupabaseClient(authHeader);
     try {
-      const { data: row, error } = await supabaseAdmin
+      const { data: row, error } = await scopedClient
         .from('resources')
         .select('*')
         .eq('id', resourceId)
@@ -4255,7 +4385,8 @@ async function startServer() {
 
   // Strict entitlement check + signed access for paid File Hub / study materials
   app.get('/api/resources/:resourceId/access', async (req: Request, res: Response) => {
-    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    const authHeader = extractAuthHeaderFromRequest(req);
+    const identity = await verifyUserOrAdminIdentity(authHeader);
     if (!identity.valid) {
       res.status(401).json({ error: 'Please sign in to access this study resource.' });
       return;
@@ -4267,8 +4398,9 @@ async function startServer() {
       return;
     }
 
+    const scopedClient = createScopedSupabaseClient(authHeader);
     try {
-      const { data: row, error } = await supabaseAdmin
+      const { data: row, error } = await scopedClient
         .from('resources')
         .select('*')
         .eq('id', resourceId)
@@ -4933,7 +5065,7 @@ async function startServer() {
         return;
       }
       if (!identity.isAdmin && identity.userId) {
-        const accessState = await getUserAccessState(identity.userId);
+        const accessState = await getUserAccessState(identity.userId, authHeader);
         if (accessState.access_mode === 'payments_only') {
           res.status(402).json({
             error: 'SUBSCRIPTION_EXPIRED',
@@ -7026,7 +7158,7 @@ async function startServer() {
           ? body.target_title.trim().slice(0, 240)
           : paymentPurpose;
 
-      const optionalPlan =
+      const optionalPlan = normalizePaymentPlan(
         paymentCategory === 'short_course'
           ? 'short_course'
           : paymentCategory === 'paid_material'
@@ -7035,7 +7167,16 @@ async function startServer() {
               ? 'subscription'
               : typeof body.plan === 'string' && body.plan.trim()
                 ? body.plan.trim().slice(0, 120)
-                : paymentCategory;
+                : paymentCategory,
+        paymentCategory
+      );
+      const paymentMethod = normalizePaymentMethod(
+        typeof body.payment_method === 'string'
+          ? body.payment_method
+          : typeof body.provider === 'string'
+            ? body.provider
+            : 'airtel_money'
+      );
       const optionalPhone =
         typeof body.payer_phone === 'string' && body.payer_phone.trim()
           ? body.payer_phone.trim().slice(0, 40)
@@ -7051,6 +7192,12 @@ async function startServer() {
       }
 
       const amountZmw = Math.round(rawAmount * 100) / 100;
+      if (!isValidPaymentAmountZmw(amountZmw)) {
+        res.status(400).json({
+          error: `Payment amount must be greater than ZMW 0 and no more than ZMW ${MAX_PAYMENT_AMOUNT_ZMW.toLocaleString()}.`,
+        });
+        return;
+      }
 
       // Ensure short_course_enrollments row exists before/with payment submission
       let resolvedEnrollmentId = rawEnrollmentId;
@@ -7122,7 +7269,8 @@ async function startServer() {
         plan: optionalPlan,
         payer_phone: optionalPhone,
         payment_reference: referenceCode,
-        provider: 'airtel_money',
+        payment_method: paymentMethod,
+        provider: paymentMethod,
         status: 'pending',
         verification_status: 'pending_verification',
       };
@@ -7137,7 +7285,6 @@ async function startServer() {
           lecturer_id: rawLecturerId || null,
           resource_type: rawResourceType || null,
           resource_id: rawResourceId || null,
-          target_title: rawTargetTitle || null,
           metadata: linkMetadata,
         })
         .select()
@@ -7491,8 +7638,61 @@ async function startServer() {
         },
       ];
 
+      const warnings: string[] = [];
+      let grantedViaRpc = false;
       let updatedPayment: Record<string, unknown> | null = null;
       let updateError: { code?: string; message?: string } | null = null;
+      let updatedProfile: Record<string, unknown> | null = null;
+
+      // Prefer atomic Postgres RPC when running with service_role so payment + access update in one transaction.
+      if (normalizedAction === 'verify' && usingServiceRole && /^[0-9a-f-]{36}$/i.test(paymentId)) {
+        const rpcRes = await supabaseAdmin.rpc('approve_payment_and_grant_access', {
+          p_payment_id: paymentId,
+          p_admin_id: verifiedBy,
+          p_days: null,
+        });
+        if (!rpcRes.error) {
+          grantedViaRpc = true;
+          const { data: refreshedPay } = await supabaseAdmin
+            .from('payments')
+            .select()
+            .eq('id', paymentId)
+            .maybeSingle();
+          updatedPayment = (refreshedPay as Record<string, unknown> | null) ?? existing;
+          const rpcUserId = typeof updatedPayment?.user_id === 'string' ? updatedPayment.user_id.trim() : '';
+          if (rpcUserId) {
+            const { data: refreshedProf } = await supabaseAdmin
+              .from('profiles')
+              .select('*')
+              .eq('id', rpcUserId)
+              .maybeSingle();
+            if (refreshedProf) {
+              updatedProfile = refreshedProf as Record<string, unknown>;
+            }
+          }
+          res.json({
+            payment: updatedPayment,
+            updatedProfile,
+            warnings,
+            grantedViaRpc,
+          });
+          return;
+        }
+        const rpcMissing =
+          rpcRes.error.code === 'PGRST202' ||
+          rpcRes.error.code === '42883' ||
+          String(rpcRes.error.message ?? '').includes('approve_payment_and_grant_access');
+        if (!rpcMissing) {
+          console.error(
+            `[payments.verify] atomic RPC failed: ${JSON.stringify({
+              paymentId,
+              code: rpcRes.error.code ?? null,
+              message: rpcRes.error.message ?? null,
+            })}`
+          );
+          warnings.push(`Atomic RPC fallback used: ${rpcRes.error.message}`);
+        }
+      }
 
       for (const payload of fallbackPayloads) {
         const attempt = await supabaseAdmin
@@ -7531,28 +7731,25 @@ async function startServer() {
       const userId = typeof updatedPayment.user_id === 'string' ? updatedPayment.user_id.trim() : '';
       const category = String(updatedPayment.payment_category || 'general').trim().toLowerCase();
       const payType = String(updatedPayment.payment_type || '').trim().toLowerCase();
+      const payKind = String(updatedPayment.payment_kind || '').trim().toLowerCase();
       const payMetaObj =
         updatedPayment.metadata && typeof updatedPayment.metadata === 'object'
           ? (updatedPayment.metadata as Record<string, unknown>)
           : {};
       const metaPayType = String(payMetaObj.payment_type || '').trim().toLowerCase();
       const planStr = typeof updatedPayment.plan === 'string' ? updatedPayment.plan.trim() : '';
-      const planLower = planStr.toLowerCase();
       const amountZmw = Number(updatedPayment.amount_zmw) || 0;
-      let updatedProfile: Record<string, unknown> | null = null;
+      const classificationInput = {
+        category,
+        paymentType: payType,
+        metaPaymentType: metaPayType,
+        paymentKind: payKind,
+        plan: planStr,
+      };
 
       if (normalizedAction === 'verify' && userId) {
-        const isSubscriptionPayment =
-          category === 'subscription' ||
-          payType === 'subscription' ||
-          metaPayType === 'subscription' ||
-          planLower === 'subscription' ||
-          planLower === 'tier_2' ||
-          planLower === 'tier_1' ||
-          planLower === 'tier_2_pro' ||
-          planLower === 'monthly' ||
-          planLower.startsWith('subscription:');
-        if (isSubscriptionPayment) {
+        if (isSubscriptionPaymentRecord(classificationInput)) {
+          const durationDays = getSubscriptionDurationDays(planStr);
           const { data: profData } = await supabaseAdmin
             .from('profiles')
             .select('id, subscription_ends_at')
@@ -7561,7 +7758,7 @@ async function startServer() {
 
           const nextEndsAt = extendIsoDateByDays(
             profData?.subscription_ends_at as string | null | undefined,
-            30
+            durationDays
           );
 
           let profAttempt = await supabaseAdmin
@@ -7591,7 +7788,14 @@ async function startServer() {
           }
 
           if (profAttempt.error || !profAttempt.data) {
-            logServerError('payments.verify.profileUpdate', profAttempt.error ?? new Error('0 profile rows updated'));
+            console.error(
+              `[payments.verify.profileUpdate] ${JSON.stringify({
+                paymentId,
+                userId,
+                code: profAttempt.error?.code ?? null,
+                message: profAttempt.error?.message ?? '0 profile rows updated',
+              })}`
+            );
             res.status(!profAttempt.error && !usingServiceRole ? 403 : 500).json({
               error:
                 profAttempt.error?.message ||
@@ -7604,20 +7808,32 @@ async function startServer() {
 
           updatedProfile = profAttempt.data as Record<string, unknown>;
 
-          const { error: subUpsertErr } = await supabaseAdmin
+          const subPayloadFull = {
+            user_id: userId,
+            plan: planStr || 'subscription_30',
+            status: 'active',
+            amount_zmw: amountZmw > 0 ? amountZmw : 30,
+            started_at: nowIso,
+            expires_at: nextEndsAt,
+            updated_at: nowIso,
+          };
+          const subPayloadLegacy = {
+            user_id: userId,
+            plan: planStr || 'subscription_30',
+            status: 'active',
+            expires_at: nextEndsAt,
+            updated_at: nowIso,
+          };
+
+          let { error: subUpsertErr } = await supabaseAdmin
             .from('subscriptions')
-            .upsert(
-              {
-                user_id: userId,
-                plan: 'tier_2',
-                status: 'active',
-                amount_zmw: amountZmw > 0 ? amountZmw : 30,
-                started_at: nowIso,
-                expires_at: nextEndsAt,
-                updated_at: nowIso,
-              },
-              { onConflict: 'user_id' }
-            );
+            .upsert(subPayloadFull, { onConflict: 'user_id' });
+          if (subUpsertErr && (subUpsertErr.code === '42703' || subUpsertErr.code === 'PGRST204')) {
+            const retryLegacy = await supabaseAdmin
+              .from('subscriptions')
+              .upsert(subPayloadLegacy, { onConflict: 'user_id' });
+            subUpsertErr = retryLegacy.error;
+          }
           if (subUpsertErr) {
             const { data: existingSub } = await supabaseAdmin
               .from('subscriptions')
@@ -7627,25 +7843,25 @@ async function startServer() {
               .limit(1)
               .maybeSingle();
             if (existingSub?.id) {
-              await supabaseAdmin
+              let { error: subUpdErr } = await supabaseAdmin
                 .from('subscriptions')
                 .update({
-                  plan: 'tier_2',
+                  plan: planStr || 'subscription_30',
                   status: 'active',
-                  amount_zmw: amountZmw > 0 ? amountZmw : 30,
                   expires_at: nextEndsAt,
                   updated_at: nowIso,
                 })
                 .eq('id', existingSub.id);
+              if (subUpdErr) {
+                warnings.push(`subscriptions row update failed: ${subUpdErr.message}`);
+              }
             } else {
-              await supabaseAdmin.from('subscriptions').insert({
-                user_id: userId,
-                plan: 'tier_2',
-                status: 'active',
-                amount_zmw: amountZmw > 0 ? amountZmw : 30,
-                started_at: nowIso,
-                expires_at: nextEndsAt,
-              });
+              const { error: subInsErr } = await supabaseAdmin
+                .from('subscriptions')
+                .insert(subPayloadLegacy);
+              if (subInsErr) {
+                warnings.push(`subscriptions row insert failed: ${subInsErr.message}`);
+              }
             }
           }
 
@@ -7656,10 +7872,17 @@ async function startServer() {
             sourcePaymentId: paymentId,
             startsAt: nowIso,
             expiresAt: nextEndsAt,
-            metadata: { amount_zmw: amountZmw > 0 ? amountZmw : 30, verified_by: verifiedBy },
+            metadata: {
+              plan: planStr || 'subscription_30',
+              days: durationDays,
+              amount_zmw: amountZmw > 0 ? amountZmw : 30,
+              verified_by: verifiedBy,
+            },
           });
           if (entitlementGranted) {
             await refreshUserSubscriptionStatus(userId);
+          } else {
+            warnings.push('user_entitlements was not updated (check migration / SUPABASE_SERVICE_ROLE_KEY).');
           }
           const { data: refreshedProf } = await supabaseAdmin
             .from('profiles')
@@ -7669,14 +7892,11 @@ async function startServer() {
           if (refreshedProf) {
             updatedProfile = refreshedProf as Record<string, unknown>;
           }
-        } else if (category === 'short_course' || planStr.startsWith('short_course:')) {
-          const payMeta =
-            updatedPayment.metadata && typeof updatedPayment.metadata === 'object'
-              ? (updatedPayment.metadata as Record<string, unknown>)
-              : {};
+        } else if (isShortCoursePaymentRecord(classificationInput)) {
           const courseId =
             (typeof updatedPayment.course_id === 'string' && updatedPayment.course_id.trim()) ||
-            (typeof payMeta.course_id === 'string' && payMeta.course_id.trim()) ||
+            (typeof updatedPayment.short_course_id === 'string' && updatedPayment.short_course_id.trim()) ||
+            (typeof payMetaObj.course_id === 'string' && payMetaObj.course_id.trim()) ||
             (planStr.startsWith('short_course:')
               ? planStr.slice('short_course:'.length).trim()
               : typeof body.course_id === 'string'
@@ -7684,73 +7904,76 @@ async function startServer() {
                 : '');
           const enrollmentId =
             (typeof updatedPayment.enrollment_id === 'string' && updatedPayment.enrollment_id.trim()) ||
-            (typeof payMeta.enrollment_id === 'string' && payMeta.enrollment_id.trim()) ||
+            (typeof payMetaObj.enrollment_id === 'string' && payMetaObj.enrollment_id.trim()) ||
             '';
           if (courseId && /^[A-Za-z0-9-]+$/.test(courseId)) {
-            try {
-              await supabaseAdmin.rpc('activate_paid_short_course_enrollment', {
-                p_user_id: userId,
-                p_course_id: courseId,
-                p_payment_id: paymentId,
-              });
-            } catch {
-              // Fallback to legacy enrollment table insert below
-            }
-
-            if (enrollmentId && /^[A-Za-z0-9-]+$/.test(enrollmentId)) {
-              await supabaseAdmin
-                .from('short_course_enrollments')
-                .update({
-                  status: 'active',
-                  payment_verified: true,
-                  payment_id: paymentId,
-                })
-                .eq('id', enrollmentId);
-            }
-
-            const { data: existingLegacy } = await supabaseAdmin
-              .from('short_course_enrollments')
-              .select('id')
-              .eq('user_id', userId)
-              .eq('course_id', courseId)
-              .maybeSingle();
-
-            if (!existingLegacy) {
-              const { error: enrollInsErr } = await supabaseAdmin
-                .from('short_course_enrollments')
-                .insert({
-                  user_id: userId,
-                  course_id: courseId,
-                  amount_paid_zmw: amountZmw > 0 ? amountZmw : 45,
-                  completed_modules: [],
-                  completed_at: null,
-                  status: 'active',
-                  payment_verified: true,
-                  payment_id: paymentId,
-                });
-              if (enrollInsErr) {
-                await supabaseAdmin.from('short_course_enrollments').insert({
-                  user_id: userId,
-                  course_id: courseId,
-                  amount_paid_zmw: amountZmw > 0 ? amountZmw : 45,
-                  completed_modules: [],
-                  completed_at: null,
-                });
+            const rpcEnroll = await supabaseAdmin.rpc('activate_paid_short_course_enrollment', {
+              p_user_id: userId,
+              p_course_id: courseId,
+              p_payment_id: paymentId,
+            });
+            if (rpcEnroll.error) {
+              if (enrollmentId && /^[A-Za-z0-9-]+$/.test(enrollmentId)) {
+                await supabaseAdmin
+                  .from('short_course_enrollments')
+                  .update({
+                    status: 'active',
+                    payment_verified: true,
+                    payment_id: paymentId,
+                  })
+                  .eq('id', enrollmentId);
               }
-            } else {
-              await supabaseAdmin
+
+              const { data: existingLegacy } = await supabaseAdmin
                 .from('short_course_enrollments')
-                .update({
-                  status: 'active',
-                  payment_verified: true,
-                  payment_id: paymentId,
-                })
+                .select('id')
                 .eq('user_id', userId)
-                .eq('course_id', courseId);
+                .eq('course_id', courseId)
+                .maybeSingle();
+
+              if (!existingLegacy) {
+                let { error: enrollInsErr } = await supabaseAdmin
+                  .from('short_course_enrollments')
+                  .insert({
+                    user_id: userId,
+                    course_id: courseId,
+                    amount_paid_zmw: amountZmw > 0 ? amountZmw : 45,
+                    completed_modules: [],
+                    completed_at: null,
+                    status: 'active',
+                    payment_verified: true,
+                    payment_id: paymentId,
+                  });
+                if (enrollInsErr && (enrollInsErr.code === '42703' || enrollInsErr.code === 'PGRST204')) {
+                  const legacyIns = await supabaseAdmin.from('short_course_enrollments').insert({
+                    user_id: userId,
+                    course_id: courseId,
+                    amount_paid_zmw: amountZmw > 0 ? amountZmw : 45,
+                    completed_modules: [],
+                    completed_at: null,
+                  });
+                  enrollInsErr = legacyIns.error;
+                }
+                if (enrollInsErr) {
+                  warnings.push(`short_course_enrollments insert failed: ${enrollInsErr.message}`);
+                }
+              } else {
+                const { error: enrollUpdErr } = await supabaseAdmin
+                  .from('short_course_enrollments')
+                  .update({
+                    status: 'active',
+                    payment_verified: true,
+                    payment_id: paymentId,
+                  })
+                  .eq('user_id', userId)
+                  .eq('course_id', courseId);
+                if (enrollUpdErr && enrollUpdErr.code !== '42703' && enrollUpdErr.code !== 'PGRST204') {
+                  warnings.push(`short_course_enrollments update failed: ${enrollUpdErr.message}`);
+                }
+              }
             }
 
-            // One-time purchase: expiresAt = null (stays unlocked after subscription expiry)
-            await grantUserEntitlement({
+            const entOk = await grantUserEntitlement({
               userId,
               entitlementType: 'short_course',
               resourceId: courseId,
@@ -7758,22 +7981,23 @@ async function startServer() {
               startsAt: nowIso,
               expiresAt: null,
             });
+            if (!entOk) {
+              warnings.push('Short-course entitlement row was not updated.');
+            }
+          } else {
+            warnings.push('Missing course_id on short_course payment; enrollment was not unlocked.');
           }
-        } else if (category === 'paid_material' || planStr.startsWith('paid_material:')) {
-          const payMeta =
-            updatedPayment.metadata && typeof updatedPayment.metadata === 'object'
-              ? (updatedPayment.metadata as Record<string, unknown>)
-              : {};
+        } else if (isPaidMaterialPaymentRecord(classificationInput)) {
           const resourceId =
             (typeof updatedPayment.resource_id === 'string' && updatedPayment.resource_id.trim()) ||
-            (typeof payMeta.resource_id === 'string' && payMeta.resource_id.trim()) ||
+            (typeof payMetaObj.resource_id === 'string' && payMetaObj.resource_id.trim()) ||
             (planStr.startsWith('paid_material:')
               ? planStr.slice('paid_material:'.length).trim()
               : typeof body.resource_id === 'string'
                 ? body.resource_id.trim()
                 : '');
           if (resourceId && /^[A-Za-z0-9-]+$/.test(resourceId)) {
-            await supabaseAdmin.from('paid_material_unlocks').upsert(
+            const unlockRes = await supabaseAdmin.from('paid_material_unlocks').upsert(
               {
                 user_id: userId,
                 resource_id: resourceId,
@@ -7784,8 +8008,10 @@ async function startServer() {
               },
               { onConflict: 'user_id,resource_id' }
             );
-            // One-time purchase: expiresAt = null
-            await grantUserEntitlement({
+            if (unlockRes.error && unlockRes.error.code !== 'PGRST205' && unlockRes.error.code !== '42P01') {
+              warnings.push(`paid_material_unlocks upsert failed: ${unlockRes.error.message}`);
+            }
+            const entOk = await grantUserEntitlement({
               userId,
               entitlementType: 'paid_material',
               resourceId,
@@ -7793,12 +8019,17 @@ async function startServer() {
               startsAt: nowIso,
               expiresAt: null,
             });
+            if (!entOk) {
+              warnings.push('Paid material entitlement row was not updated.');
+            }
+          } else {
+            warnings.push('Missing resource_id on paid_material payment; material was not unlocked.');
           }
-        } else if (category === 'exam_unlock' || planStr.startsWith('exam_unlock:')) {
+        } else if (isExamUnlockPaymentRecord(classificationInput)) {
           const examId = planStr.startsWith('exam_unlock:')
             ? planStr.slice('exam_unlock:'.length).trim()
             : paymentId;
-          await grantUserEntitlement({
+          const entOk = await grantUserEntitlement({
             userId,
             entitlementType: 'exam_unlock',
             resourceId: examId,
@@ -7806,34 +8037,30 @@ async function startServer() {
             startsAt: nowIso,
             expiresAt: null,
           });
-        } else if (
-          category === 'tuition' ||
-          planStr === 'tuition_booking' ||
-          planStr.startsWith('tuition_booking:')
-        ) {
-          // Strictly update ONLY the linked tuition booking — NEVER unlock subscriptions, short courses, or paid materials
-          const payMeta =
-            updatedPayment.metadata && typeof updatedPayment.metadata === 'object'
-              ? (updatedPayment.metadata as Record<string, unknown>)
-              : {};
+          if (!entOk) {
+            warnings.push('Exam unlock entitlement row was not updated.');
+          }
+        } else if (isTuitionPaymentRecord(classificationInput)) {
           const bookingId =
-            (typeof payMeta.booking_id === 'string' && payMeta.booking_id.trim()) ||
+            (typeof payMetaObj.booking_id === 'string' && payMetaObj.booking_id.trim()) ||
             (planStr.startsWith('tuition_booking:')
               ? planStr.slice('tuition_booking:'.length).split(':')[0].trim()
               : '');
           if (bookingId && /^[A-Za-z0-9-]+$/.test(bookingId)) {
             const { error: flipErr } = await supabaseAdmin
               .from('tuition_bookings')
-              .update({ status: 'paid_awaiting_lecturer', updated_at: nowIso })
+              .update({ status: 'paid_awaiting_lecturer', payment_status: 'paid', updated_at: nowIso })
               .eq('id', bookingId);
             if (flipErr) {
-              await supabaseAdmin
+              const { error: fallbackFlipErr } = await supabaseAdmin
                 .from('tuition_bookings')
-                .update({ status: 'confirmed' })
+                .update({ status: 'paid_awaiting_lecturer', updated_at: nowIso })
                 .eq('id', bookingId);
+              if (fallbackFlipErr) {
+                warnings.push(`tuition_bookings update failed: ${fallbackFlipErr.message}`);
+              }
             }
-            // One-time purchase: expiresAt = null
-            await grantUserEntitlement({
+            const entOk = await grantUserEntitlement({
               userId,
               entitlementType: 'tuition',
               resourceId: bookingId,
@@ -7841,15 +8068,16 @@ async function startServer() {
               startsAt: nowIso,
               expiresAt: null,
             });
+            if (!entOk) {
+              warnings.push('Tuition entitlement row was not updated.');
+            }
+          } else {
+            warnings.push('Missing booking_id on tuition payment.');
           }
         }
       } else if (isRevocationPaymentStatus(nextStatus)) {
-        const payMeta =
-          updatedPayment.metadata && typeof updatedPayment.metadata === 'object'
-            ? (updatedPayment.metadata as Record<string, unknown>)
-            : {};
         const bookingId =
-          (typeof payMeta.booking_id === 'string' && payMeta.booking_id.trim()) ||
+          (typeof payMetaObj.booking_id === 'string' && payMetaObj.booking_id.trim()) ||
           (planStr.startsWith('tuition_booking:')
             ? planStr.slice('tuition_booking:'.length).split(':')[0].trim()
             : '');
@@ -7872,9 +8100,21 @@ async function startServer() {
         }
       }
 
+      if (warnings.length > 0) {
+        console.warn(
+          `[payments.verify] completed with warnings: ${JSON.stringify({
+            paymentId,
+            userId,
+            warnings,
+          })}`
+        );
+      }
+
       res.json({
         payment: updatedPayment,
         updatedProfile,
+        warnings,
+        grantedViaRpc,
       });
     } catch (err) {
       logServerError('payments.verify', err);

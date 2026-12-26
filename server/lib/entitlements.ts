@@ -1,17 +1,24 @@
 import type { Request, Response, NextFunction } from 'express';
-import { supabaseAdmin, SUPABASE_SERVICE_ROLE_KEY } from './supabaseAdmin.ts';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  createScopedSupabaseClient,
+  supabaseAdmin,
+  SUPABASE_SERVICE_ROLE_KEY,
+} from './supabaseAdmin.ts';
 import {
   deriveSubscriptionStatus,
   deriveUserAccessState,
   getActiveEntitlements,
   hasActiveSubscriptionEntitlement,
   isEntitlementActive,
+  isPaidSubscriptionTier,
   isRevocationPaymentStatus,
   normalizeUserAccessState,
   type EntitlementType,
   type UserAccessState,
   type UserEntitlement,
 } from '../../src/utils/entitlements.ts';
+import { isSubscriptionPaymentRecord } from '../../src/utils/paymentConstraints.ts';
 import {
   evaluatePaidAccessRecord,
   type PaidAccessDecision,
@@ -36,7 +43,16 @@ export {
 };
 
 let entitlementsTableAvailable: boolean | null = null;
+let paidMaterialUnlocksTableAvailable: boolean | null = null;
 let loggedEntitlementPermissionWarning = false;
+
+function normalizeEntitlementRow(row: Record<string, unknown>): UserEntitlement {
+  const resourceId = row.resource_id ?? row.target_id ?? null;
+  return {
+    ...(row as unknown as UserEntitlement),
+    resource_id: resourceId !== null && resourceId !== undefined ? String(resourceId) : undefined,
+  };
+}
 
 function isMissingTableError(error: { code?: string; message?: string } | null | undefined): boolean {
   if (!error) return false;
@@ -74,13 +90,14 @@ function logPermissionWarningOnce(context: string): void {
  * Returns null if the user_entitlements migration has not been applied yet.
  */
 export async function getActiveUserEntitlements(
-  userId: string
+  userId: string,
+  client: SupabaseClient = supabaseAdmin
 ): Promise<UserEntitlement[] | null> {
   const cleanUserId = String(userId ?? '').trim();
   if (!cleanUserId) return [];
   if (entitlementsTableAvailable === false) return null;
 
-  const viewRes = await supabaseAdmin
+  const viewRes = await client
     .from('active_user_entitlements')
     .select(
       'id, user_id, entitlement_type, resource_id, source_payment_id, status, starts_at, expires_at, revoked_at, revoked_reason, metadata, created_at, updated_at'
@@ -89,21 +106,29 @@ export async function getActiveUserEntitlements(
 
   if (!viewRes.error) {
     entitlementsTableAvailable = true;
-    return getActiveEntitlements((viewRes.data ?? []) as UserEntitlement[]);
+    return getActiveEntitlements(
+      ((viewRes.data ?? []) as Array<Record<string, unknown>>).map(normalizeEntitlementRow)
+    );
   }
 
-  if (isMissingTableError(viewRes.error)) {
-    entitlementsTableAvailable = false;
-    return null;
-  }
-
-  const tableRes = await supabaseAdmin
+  let tableRes = await client
     .from('user_entitlements')
     .select(
       'id, user_id, entitlement_type, resource_id, source_payment_id, status, starts_at, expires_at, revoked_at, revoked_reason, metadata, created_at, updated_at'
     )
     .eq('user_id', cleanUserId)
     .eq('status', 'active');
+
+  if (tableRes.error && isMissingColumnError(tableRes.error)) {
+    const legacyTableRes = await client
+      .from('user_entitlements')
+      .select(
+        'id, user_id, entitlement_type, target_id, source_payment_id, status, starts_at, expires_at, created_at, updated_at'
+      )
+      .eq('user_id', cleanUserId)
+      .eq('status', 'active');
+    tableRes = legacyTableRes as unknown as typeof tableRes;
+  }
 
   if (tableRes.error) {
     if (isMissingTableError(tableRes.error)) {
@@ -123,7 +148,9 @@ export async function getActiveUserEntitlements(
   }
 
   entitlementsTableAvailable = true;
-  return getActiveEntitlements((tableRes.data ?? []) as UserEntitlement[]);
+  return getActiveEntitlements(
+    ((tableRes.data ?? []) as Array<Record<string, unknown>>).map(normalizeEntitlementRow)
+  );
 }
 
 /**
@@ -139,7 +166,7 @@ async function fetchSingleEntitlement(
     return { missingTable: true, row: null };
   }
 
-  const { data, error } = await supabaseAdmin
+  let res = await supabaseAdmin
     .from('user_entitlements')
     .select(
       'id, user_id, entitlement_type, resource_id, source_payment_id, status, starts_at, expires_at, revoked_at, revoked_reason'
@@ -149,16 +176,29 @@ async function fetchSingleEntitlement(
     .eq('resource_id', resourceId)
     .maybeSingle();
 
-  if (error) {
-    if (isMissingTableError(error)) {
+  if (res.error && isMissingColumnError(res.error)) {
+    const legacyRes = await supabaseAdmin
+      .from('user_entitlements')
+      .select(
+        'id, user_id, entitlement_type, target_id, source_payment_id, status, starts_at, expires_at'
+      )
+      .eq('user_id', userId)
+      .eq('entitlement_type', entitlementType)
+      .eq('target_id', resourceId)
+      .maybeSingle();
+    res = legacyRes as unknown as typeof res;
+  }
+
+  if (res.error) {
+    if (isMissingTableError(res.error)) {
       entitlementsTableAvailable = false;
       return { missingTable: true, row: null };
     }
-    if (!isPermissionDeniedError(error)) {
+    if (!isPermissionDeniedError(res.error)) {
       console.error(
         `[entitlements] fetchSingleEntitlement failed: ${JSON.stringify({
-          code: error.code,
-          message: error.message,
+          code: res.error.code,
+          message: res.error.message,
           userId,
           entitlementType,
           resourceId,
@@ -169,7 +209,10 @@ async function fetchSingleEntitlement(
   }
 
   entitlementsTableAvailable = true;
-  return { missingTable: false, row: (data as UserEntitlement | null) ?? null };
+  return {
+    missingTable: false,
+    row: res.data ? normalizeEntitlementRow(res.data as unknown as Record<string, unknown>) : null,
+  };
 }
 
 /**
@@ -260,6 +303,39 @@ export async function grantUserEntitlement(params: {
     }
   }
 
+  // Fallback to legacy live schema (target_id instead of resource_id, no revoked_at/revoked_reason/metadata)
+  if (error && isMissingColumnError(error)) {
+    const legacyPayload: Record<string, unknown> = {
+      user_id: cleanUserId,
+      entitlement_type: params.entitlementType,
+      target_id: resourceId,
+      source_payment_id: params.sourcePaymentId ?? null,
+      status: 'active',
+      starts_at: params.startsAt ?? nowIso,
+      expires_at: params.expiresAt ?? null,
+      updated_at: nowIso,
+    };
+    const existingLegacy = await supabaseAdmin
+      .from('user_entitlements')
+      .select('id')
+      .eq('user_id', cleanUserId)
+      .eq('entitlement_type', params.entitlementType)
+      .eq('target_id', resourceId)
+      .maybeSingle();
+    if (!existingLegacy.error && existingLegacy.data?.id) {
+      const upd = await supabaseAdmin
+        .from('user_entitlements')
+        .update(legacyPayload)
+        .eq('id', existingLegacy.data.id);
+      error = upd.error;
+    } else if (!existingLegacy.error) {
+      const ins = await supabaseAdmin.from('user_entitlements').insert(legacyPayload);
+      error = ins.error;
+    } else {
+      error = existingLegacy.error;
+    }
+  }
+
   if (error) {
     if (isMissingTableError(error)) {
       entitlementsTableAvailable = false;
@@ -311,8 +387,7 @@ export async function refreshUserSubscriptionStatus(
         .maybeSingle();
       const nowMs = Date.now();
       const rawTier = String(prof?.subscription_tier ?? '').trim().toLowerCase();
-      const isPaidTier =
-        rawTier === 'tier_1' || rawTier === 'tier_2' || rawTier === 'tier_2_pro' || rawTier === 'monthly';
+      const isPaidTier = isPaidSubscriptionTier(rawTier);
       const subMs = prof?.subscription_ends_at ? Date.parse(String(prof.subscription_ends_at)) : NaN;
       if (isPaidTier && Number.isFinite(subMs) && subMs > nowMs) {
         await supabaseAdmin
@@ -372,8 +447,7 @@ export async function refreshUserSubscriptionStatus(
     const rawTier = String(prof?.subscription_tier ?? '').trim().toLowerCase();
     const rawStatus = String(prof?.subscription_status ?? '').trim().toLowerCase();
     if (rawStatus === 'revoked') return 'revoked';
-    const isPaidTier =
-      rawTier === 'tier_1' || rawTier === 'tier_2' || rawTier === 'tier_2_pro' || rawTier === 'monthly';
+    const isPaidTier = isPaidSubscriptionTier(rawTier);
     const subMs = prof?.subscription_ends_at ? Date.parse(String(prof.subscription_ends_at)) : NaN;
     if (isPaidTier && Number.isFinite(subMs) && subMs > nowMs) {
       return 'active';
@@ -457,8 +531,8 @@ export async function revokeEntitlementsForPayment(
     });
 
     if (rpcRes.error && !isMissingTableError(rpcRes.error)) {
-      // Fall back to direct updates
-      const { error: updErr } = await supabaseAdmin
+      // Fall back to direct updates (supports both modern resource_id and legacy target_id schemas)
+      let updRes = await supabaseAdmin
         .from('user_entitlements')
         .update({
           status: 'revoked',
@@ -468,25 +542,54 @@ export async function revokeEntitlementsForPayment(
         })
         .eq('source_payment_id', cleanPaymentId)
         .neq('status', 'revoked');
-      if (updErr && !isMissingTableError(updErr)) {
-        console.error('[entitlements] revokeEntitlementsForPayment update failed:', {
-          code: updErr.code,
-          message: updErr.message,
-          paymentId: cleanPaymentId,
-        });
+      if (updRes.error && isMissingColumnError(updRes.error)) {
+        updRes = await supabaseAdmin
+          .from('user_entitlements')
+          .update({
+            status: 'revoked',
+            updated_at: nowIso,
+          })
+          .eq('source_payment_id', cleanPaymentId)
+          .neq('status', 'revoked');
+      }
+      if (updRes.error && !isMissingTableError(updRes.error)) {
+        console.error(
+          `[entitlements] revokeEntitlementsForPayment update failed: ${JSON.stringify({
+            code: updRes.error.code,
+            message: updRes.error.message,
+            paymentId: cleanPaymentId,
+          })}`
+        );
       }
     }
 
-    // Also keep legacy short_course_enrollments and paid_material_unlocks in sync
-    await supabaseAdmin
+    // Keep short_course_enrollments in sync when status/payment_id columns exist
+    const enrollSync = await supabaseAdmin
       .from('short_course_enrollments')
       .update({ status: 'revoked', payment_verified: false })
       .eq('payment_id', cleanPaymentId);
+    if (enrollSync.error && !isMissingColumnError(enrollSync.error) && !isMissingTableError(enrollSync.error)) {
+      console.error(
+        `[entitlements] short_course_enrollments revoke sync failed: ${JSON.stringify({
+          code: enrollSync.error.code,
+          message: enrollSync.error.message,
+          paymentId: cleanPaymentId,
+        })}`
+      );
+    }
 
-    await supabaseAdmin
-      .from('paid_material_unlocks')
-      .update({ verified: false })
-      .eq('payment_id', cleanPaymentId);
+    // Skip paid_material_unlocks once confirmed absent in live schema (PGRST205 / 42P01)
+    if (paidMaterialUnlocksTableAvailable !== false) {
+      const unlockSync = await supabaseAdmin
+        .from('paid_material_unlocks')
+        .update({ verified: false })
+        .eq('payment_id', cleanPaymentId);
+      if (unlockSync.error && isMissingTableError(unlockSync.error)) {
+        paidMaterialUnlocksTableAvailable = false;
+      } else if (!unlockSync.error) {
+        paidMaterialUnlocksTableAvailable = true;
+      }
+    }
   }
 
   const userId = String(fallback?.userId ?? '').trim();
@@ -494,15 +597,9 @@ export async function revokeEntitlementsForPayment(
   const category = String(fallback?.paymentCategory ?? '').trim().toLowerCase();
 
   if (userId) {
-    if (
-      category === 'subscription' ||
-      planStr === 'subscription' ||
-      planStr === 'tier_2' ||
-      planStr === 'tier_1' ||
-      planStr === 'monthly'
-    ) {
+    if (isSubscriptionPaymentRecord({ category, plan: planStr })) {
       // Ensure subscription entitlement is revoked if linked without source_payment_id or legacy payment
-      const { error: subRevErr } = await supabaseAdmin
+      let subRev = await supabaseAdmin
         .from('user_entitlements')
         .update({
           status: 'revoked',
@@ -513,11 +610,24 @@ export async function revokeEntitlementsForPayment(
         .eq('user_id', userId)
         .eq('entitlement_type', 'subscription')
         .or(`source_payment_id.eq.${cleanPaymentId},source_payment_id.is.null`);
-      if (subRevErr && !isMissingTableError(subRevErr)) {
-        console.error('[entitlements] subscription revoke fallback failed:', {
-          code: subRevErr.code,
-          message: subRevErr.message,
-        });
+      if (subRev.error && isMissingColumnError(subRev.error)) {
+        subRev = await supabaseAdmin
+          .from('user_entitlements')
+          .update({
+            status: 'revoked',
+            updated_at: nowIso,
+          })
+          .eq('user_id', userId)
+          .eq('entitlement_type', 'subscription')
+          .or(`source_payment_id.eq.${cleanPaymentId},source_payment_id.is.null`);
+      }
+      if (subRev.error && !isMissingTableError(subRev.error)) {
+        console.error(
+          `[entitlements] subscription revoke fallback failed: ${JSON.stringify({
+            code: subRev.error.code,
+            message: subRev.error.message,
+          })}`
+        );
       }
 
       await supabaseAdmin
@@ -527,7 +637,7 @@ export async function revokeEntitlementsForPayment(
     } else if (planStr.startsWith('short_course:')) {
       const courseId = planStr.slice('short_course:'.length).trim();
       if (courseId) {
-        await supabaseAdmin
+        const modernRev = await supabaseAdmin
           .from('user_entitlements')
           .update({
             status: 'revoked',
@@ -538,24 +648,25 @@ export async function revokeEntitlementsForPayment(
           .eq('user_id', userId)
           .eq('entitlement_type', 'short_course')
           .eq('resource_id', courseId);
+        if (modernRev.error && isMissingColumnError(modernRev.error)) {
+          await supabaseAdmin
+            .from('user_entitlements')
+            .update({ status: 'revoked', updated_at: nowIso })
+            .eq('user_id', userId)
+            .eq('entitlement_type', 'short_course')
+            .eq('target_id', courseId);
+        }
 
         await supabaseAdmin
           .from('short_course_enrollments')
           .update({ status: 'revoked', payment_verified: false })
           .eq('user_id', userId)
           .eq('course_id', courseId);
-
-        await supabaseAdmin
-          .from('course_enrollments')
-          .delete()
-          .eq('user_id', userId)
-          .eq('course_id', courseId)
-          .eq('payment_id', cleanPaymentId);
       }
     } else if (planStr.startsWith('paid_material:')) {
       const resourceId = planStr.slice('paid_material:'.length).trim();
       if (resourceId) {
-        await supabaseAdmin
+        const modernRev = await supabaseAdmin
           .from('user_entitlements')
           .update({
             status: 'revoked',
@@ -566,12 +677,25 @@ export async function revokeEntitlementsForPayment(
           .eq('user_id', userId)
           .eq('entitlement_type', 'paid_material')
           .eq('resource_id', resourceId);
+        if (modernRev.error && isMissingColumnError(modernRev.error)) {
+          await supabaseAdmin
+            .from('user_entitlements')
+            .update({ status: 'revoked', updated_at: nowIso })
+            .eq('user_id', userId)
+            .eq('entitlement_type', 'paid_material')
+            .eq('target_id', resourceId);
+        }
 
-        await supabaseAdmin
-          .from('paid_material_unlocks')
-          .update({ verified: false })
-          .eq('user_id', userId)
-          .eq('resource_id', resourceId);
+        if (paidMaterialUnlocksTableAvailable !== false) {
+          const unlockRev = await supabaseAdmin
+            .from('paid_material_unlocks')
+            .update({ verified: false })
+            .eq('user_id', userId)
+            .eq('resource_id', resourceId);
+          if (unlockRev.error && isMissingTableError(unlockRev.error)) {
+            paidMaterialUnlocksTableAvailable = false;
+          }
+        }
       }
     } else if (
       category === 'tuition' ||
@@ -771,7 +895,7 @@ export async function checkActiveSubscriptionAccess(userId: string): Promise<boo
     const trialMs = prof?.trial_ends_at ? Date.parse(String(prof.trial_ends_at)) : NaN;
     return Number.isFinite(trialMs) && trialMs > nowMs;
   }
-  if (rawTier === 'tier_2' || rawTier === 'tier_1' || rawTier === 'tier_2_pro' || rawTier === 'monthly') {
+  if (isPaidSubscriptionTier(rawTier)) {
     const subMs = prof?.subscription_ends_at ? Date.parse(String(prof.subscription_ends_at)) : NaN;
     return Number.isFinite(subMs) && subMs > nowMs;
   }
@@ -846,14 +970,17 @@ export async function assertPaidAccess(
       const entLookup = await fetchSingleEntitlement(userId, 'paid_material', resourceId);
       if (!entLookup.missingTable && entLookup.row) {
         materialEntitlement = entLookup.row;
-      } else {
+      } else if (paidMaterialUnlocksTableAvailable !== false) {
         const { data: unlockData, error: unlockErr } = await supabaseAdmin
           .from('paid_material_unlocks')
           .select('id, verified, payment_id')
           .eq('user_id', userId)
           .eq('resource_id', resourceId)
           .maybeSingle();
-        if (!unlockErr && unlockData) {
+        if (unlockErr && isMissingTableError(unlockErr)) {
+          paidMaterialUnlocksTableAvailable = false;
+        } else if (!unlockErr && unlockData) {
+          paidMaterialUnlocksTableAvailable = true;
           if (unlockData.payment_id) {
             const { data: payRow } = await supabaseAdmin
               .from('payments')
@@ -886,13 +1013,20 @@ export async function assertPaidAccess(
   return { allowed: true };
 }
 
-export async function getUserAccessState(userId: string): Promise<UserAccessState> {
+export async function getUserAccessState(
+  userId: string,
+  authHeader?: string | null
+): Promise<UserAccessState> {
   const cleanUserId = String(userId ?? '').trim();
   if (!cleanUserId) {
     return deriveUserAccessState({ role: 'student' });
   }
 
-  const { data: prof } = await supabaseAdmin
+  // Forward the caller's verified Supabase JWT when SUPABASE_SERVICE_ROLE_KEY is absent
+  // so RLS allows reading the user's own profile, entitlements, and subscriptions rows.
+  const dbClient = createScopedSupabaseClient(authHeader);
+
+  const { data: prof } = await dbClient
     .from('profiles')
     .select('role, subscription_tier, subscription_status, subscription_ends_at, trial_ends_at')
     .eq('id', cleanUserId)
@@ -903,7 +1037,7 @@ export async function getUserAccessState(userId: string): Promise<UserAccessStat
   }
 
   let baseState: UserAccessState;
-  const rpcRes = await supabaseAdmin.rpc('get_user_access_state', {
+  const rpcRes = await dbClient.rpc('get_user_access_state', {
     p_user_id: cleanUserId,
   });
 
@@ -912,7 +1046,7 @@ export async function getUserAccessState(userId: string): Promise<UserAccessStat
       isAdmin: false,
     });
   } else {
-    const ents = await getActiveUserEntitlements(cleanUserId);
+    const ents = await getActiveUserEntitlements(cleanUserId, dbClient);
     baseState = deriveUserAccessState({
       role: prof?.role ?? 'student',
       subscription_tier: prof?.subscription_tier ?? null,
@@ -928,7 +1062,7 @@ export async function getUserAccessState(userId: string): Promise<UserAccessStat
     baseState.subscription_status !== 'revoked' &&
     String(prof?.subscription_status ?? '').trim().toLowerCase() !== 'revoked'
   ) {
-    const { data: subRows, error: subRowsErr } = await supabaseAdmin
+    const { data: subRows, error: subRowsErr } = await dbClient
       .from('user_entitlements')
       .select('id, status')
       .eq('user_id', cleanUserId)
@@ -938,8 +1072,7 @@ export async function getUserAccessState(userId: string): Promise<UserAccessStat
     if (!hasManagedEnts) {
       const nowMs = Date.now();
       const rawTier = String(prof?.subscription_tier ?? '').trim().toLowerCase();
-      const isPaidTier =
-        rawTier === 'tier_1' || rawTier === 'tier_2' || rawTier === 'tier_2_pro' || rawTier === 'monthly';
+      const isPaidTier = isPaidSubscriptionTier(rawTier);
       const subMs = prof?.subscription_ends_at ? Date.parse(String(prof.subscription_ends_at)) : NaN;
       if (isPaidTier && Number.isFinite(subMs) && subMs > nowMs) {
         return {
@@ -958,7 +1091,7 @@ export async function getUserAccessState(userId: string): Promise<UserAccessStat
           subscription_expires_at: prof?.trial_ends_at ?? null,
         };
       }
-      const { data: subRow } = await supabaseAdmin
+      const { data: subRow } = await dbClient
         .from('subscriptions')
         .select('status, expires_at')
         .eq('user_id', cleanUserId)
@@ -995,7 +1128,8 @@ export function isPathAllowedWhenExpired(pathname: string): boolean {
 }
 
 export function requireFullAccessMiddleware(
-  resolveIdentity: (req: Request) => Promise<{ valid: boolean; userId?: string; isAdmin?: boolean }>
+  resolveIdentity: (req: Request) => Promise<{ valid: boolean; userId?: string; isAdmin?: boolean }>,
+  extractAuthHeader: (req: Request) => string | undefined = (req) => req.headers.authorization
 ) {
   return async (req: Request, res: Response, next: NextFunction) => {
     const pathToCheck = `${req.baseUrl || ''}${req.path || ''}` || req.originalUrl || '';
@@ -1014,7 +1148,7 @@ export function requireFullAccessMiddleware(
       return;
     }
 
-    const state = await getUserAccessState(identity.userId);
+    const state = await getUserAccessState(identity.userId, extractAuthHeader(req));
     if (state.access_mode === 'payments_only') {
       res.status(402).json({
         error: 'SUBSCRIPTION_EXPIRED',

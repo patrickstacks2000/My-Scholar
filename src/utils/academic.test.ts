@@ -239,6 +239,10 @@ test('buildScholarStoragePath and buildLecturerCredentialPath format bucket path
     buildLecturerCredentialPath('user-123', 'PhD Certificate Final.pdf'),
     'user-123/PhD_Certificate_Final.pdf'
   );
+  assert.equal(
+    buildLecturerCredentialPath('user-123', "Photo 26-12-2026, 10'30 AM.HEIC"),
+    'user-123/Photo_26-12-2026_10_30_AM.HEIC'
+  );
 });
 
 test('findMatchingInstitution resolves short codes and ignores Self-Employed', () => {

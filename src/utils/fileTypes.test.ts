@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   derivePeerRelationshipStatus,
+  filterDiscoverablePeerRows,
   formatStorageUploadError,
   isNonAdminDirectoryProfile,
   isRlsStorageError,
   isVideoUploadFile,
+  normalizePeerDiscoveryQuery,
   normalizeStorageObjectPath,
   resolveBucketForHubType,
   resolveBucketForUpload,
@@ -104,7 +106,7 @@ test('derivePeerRelationshipStatus returns none, pending_sent, pending_received,
   );
   assert.equal(
     derivePeerRelationshipStatus(
-      [{ requester_id: target, recipient_id: me, status: 'accepted' }],
+      [{ requester_id: target, addressee_id: me, status: 'accepted' }],
       me,
       target
     ),
@@ -203,6 +205,42 @@ test('formatStorageUploadError includes project and error code alongside bucket,
       error: 'InvalidMimeType',
     }),
     'Storage upload failed { bucket: "social-hub-files", project: "vppnkktmckbnjehzpnbq.supabase.co", path: "videos/OTHER/1798_demo.mp4", contentType: "video/mp4", statusCode: 415, error: "InvalidMimeType", message: "mime type video/mp4 is not supported" }'
+  );
+});
+
+test('normalizePeerDiscoveryQuery strips leading @ and whitespace', () => {
+  assert.equal(normalizePeerDiscoveryQuery('  @@Alice  '), 'alice');
+  assert.equal(normalizePeerDiscoveryQuery(''), '');
+});
+
+test('filterDiscoverablePeerRows keeps all non-admin users including null role and excludes connected or pending ids', () => {
+  const rows = [
+    { id: 'me', role: 'student', username: 'me', full_name: 'Current User' },
+    { id: 'admin-1', role: 'admin', username: 'admin', full_name: 'Site Admin' },
+    { id: 'admin-2', role: 'student', is_admin: true, username: 'mod', full_name: 'Hidden Admin' },
+    { id: 'peer-1', role: 'student', username: 'accepted_peer', full_name: 'Accepted Peer' },
+    { id: 'inc-1', role: 'student', username: 'incoming_user', full_name: 'Incoming Request' },
+    { id: 'sent-1', role: 'student', username: 'sent_user', full_name: 'Sent Request' },
+    { id: 'null-role', role: null, username: 'new_scholar', full_name: 'Chanda Mulenga', institution_name: 'UNZA' },
+    { id: 'lect-1', role: 'lecturer', username: 'dr_banda', full_name: 'Dr. Banda', program_name: 'Computer Science' },
+  ];
+  const excluded = new Set(['peer-1', 'inc-1', 'sent-1']);
+
+  assert.deepEqual(
+    filterDiscoverablePeerRows(rows, 'me', excluded).map((r) => r.id),
+    ['null-role', 'lect-1']
+  );
+  assert.deepEqual(
+    filterDiscoverablePeerRows(rows, 'me', excluded, '@dr_banda').map((r) => r.id),
+    ['lect-1']
+  );
+  assert.deepEqual(
+    filterDiscoverablePeerRows(rows, 'me', excluded, 'unza').map((r) => r.id),
+    ['null-role']
+  );
+  assert.deepEqual(
+    filterDiscoverablePeerRows(rows, 'me', excluded, 'computer').map((r) => r.id),
+    ['lect-1']
   );
 });
 

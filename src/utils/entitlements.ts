@@ -207,6 +207,25 @@ function toStringArray(raw: unknown): string[] {
   );
 }
 
+export const PAID_SUBSCRIPTION_TIERS = new Set([
+  'tier_1',
+  'tier_2',
+  'tier_2_pro',
+  'monthly',
+  'quarterly',
+  'semester',
+  'annual',
+  'student',
+  'lecturer',
+  'subscription',
+  'subscription_30',
+]);
+
+export function isPaidSubscriptionTier(rawTier: string | null | undefined): boolean {
+  const cleaned = String(rawTier ?? '').trim().toLowerCase();
+  return PAID_SUBSCRIPTION_TIERS.has(cleaned);
+}
+
 /**
  * Normalize an RPC response from public.get_user_access_state and re-check
  * subscription_expires_at against nowMs so stale tabs lock immediately.
@@ -216,7 +235,9 @@ export function normalizeUserAccessState(
   options?: { isAdmin?: boolean; nowMs?: number }
 ): UserAccessState {
   const nowMs = options?.nowMs ?? Date.now();
-  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const unwrapped = Array.isArray(raw) ? raw[0] : raw;
+  const obj =
+    unwrapped && typeof unwrapped === 'object' ? (unwrapped as Record<string, unknown>) : {};
   const entitlements = Array.isArray(obj.entitlements)
     ? getActiveEntitlements(obj.entitlements as UserEntitlement[], nowMs)
     : [];
@@ -389,11 +410,7 @@ export function deriveUserAccessState(params: {
     }
   }
 
-  const isPaidTier =
-    rawTier === 'tier_1' ||
-    rawTier === 'tier_2' ||
-    rawTier === 'tier_2_pro' ||
-    rawTier === 'monthly';
+  const isPaidTier = isPaidSubscriptionTier(rawTier);
 
   const subMs = params.subscription_ends_at ? Date.parse(params.subscription_ends_at) : NaN;
   if (isPaidTier && rawStatus !== 'revoked' && Number.isFinite(subMs) && subMs > nowMs) {

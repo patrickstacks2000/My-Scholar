@@ -95,7 +95,7 @@ async function areUsersPeers(userId: string, peerId: string): Promise<boolean> {
     .select('id')
     .eq('status', 'accepted')
     .or(
-      `and(requester_id.eq.${userId},recipient_id.eq.${peerId}),and(requester_id.eq.${peerId},recipient_id.eq.${userId})`
+      `and(requester_id.eq.${userId},addressee_id.eq.${peerId}),and(requester_id.eq.${peerId},addressee_id.eq.${userId})`
     )
     .limit(1);
   if (pcError) {
@@ -203,14 +203,14 @@ router.get('/api/dm/threads', async (req: Request, res: Response): Promise<void>
     const acceptedPeerIds = new Set<string>();
     const { data: peerRows, error: peerError } = await supabaseAdmin
       .from('peer_connections')
-      .select('requester_id, recipient_id')
+      .select('requester_id, addressee_id')
       .eq('status', 'accepted')
-      .or(`requester_id.eq.${userId},recipient_id.eq.${userId}`);
+      .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`);
     if (peerError && !isMissingRelationOrColumnError(peerError)) {
       logDmError('GET /api/dm/threads', 'peer_connections', peerError, authPresent);
     } else {
       peerRows?.forEach((r) => {
-        acceptedPeerIds.add(r.requester_id === userId ? r.recipient_id : r.requester_id);
+        acceptedPeerIds.add(r.requester_id === userId ? r.addressee_id : r.requester_id);
       });
     }
 

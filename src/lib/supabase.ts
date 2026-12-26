@@ -26,8 +26,15 @@ import {
   type SubscriptionPlanId,
 } from '../utils/subscription';
 import {
+  isValidPaymentAmountZmw,
+  MAX_PAYMENT_AMOUNT_ZMW,
+  normalizePaymentMethod,
+  normalizePaymentPlan,
+} from '../utils/paymentConstraints';
+import {
   deriveUserAccessState,
   getActiveEntitlements,
+  isPaidSubscriptionTier,
   normalizeUserAccessState,
   type UserAccessState,
   type UserEntitlement,
@@ -1032,6 +1039,35 @@ export async function uploadObjectWithRlsFallback(params: {
       }
       return { publicUrl: data.publicUrl, bucket, contentType: normalizedContentType, storagePath };
     }
+
+    const isMimeRejected =
+      normalizedContentType !== 'application/octet-stream' &&
+      (String(uploadError.statusCode ?? uploadError.status ?? '') === '415' ||
+        /invalidmimetype|mime type .* is not supported/i.test(
+          `${uploadError.error ?? ''} ${uploadError.message ?? ''}`
+        ));
+    if (isMimeRejected) {
+      const octetRetry = await supabase.storage
+        .from(bucket)
+        .upload(storagePath, file, {
+          contentType: 'application/octet-stream',
+          upsert,
+          cacheControl: '3600',
+        });
+      if (!octetRetry.error) {
+        const { data } = supabase.storage.from(bucket).getPublicUrl(storagePath);
+        if (data?.publicUrl) {
+          return {
+            publicUrl: data.publicUrl,
+            bucket,
+            contentType: 'application/octet-stream',
+            storagePath,
+          };
+        }
+      } else {
+        uploadError = octetRetry.error;
+      }
+    }
   }
 
   const rawErrMeta = uploadError ?? {
@@ -1923,7 +1959,9 @@ export async function createStudyResource(params: CreateStudyResourceInput): Pro
   let error: { code?: string; message?: string } | null = null;
 
   try {
-    const token = await getSupabaseAccessToken();
+    const adminToken =
+      params.uploadedBy === ADMIN_SESSION_PROFILE_ID ? getEffectiveAdminSessionToken() : null;
+    const token = adminToken || (await getSupabaseAccessToken());
     const serverRes = await fetch('/api/resources', {
       method: 'POST',
       headers: {
@@ -1955,11 +1993,34 @@ export async function createStudyResource(params: CreateStudyResourceInput): Pro
       throw apiErr instanceof Error ? apiErr : new Error('Failed to save study resource.');
     }
 
-    const fallbackRes = await supabase
+    let fallbackRes = await supabase
       .from('resources')
       .insert(meta.basePayload)
       .select(RESOURCE_SELECT_MINIMAL)
       .single();
+    if (fallbackRes.error && isMissingResourceTrackingColumnError(fallbackRes.error)) {
+      const minimalDirect: Record<string, unknown> = {
+        title: meta.basePayload.title,
+        hub_type: meta.basePayload.hub_type,
+        category: meta.basePayload.category,
+        institution_id: isValidUuid(meta.basePayload.institution_id)
+          ? meta.basePayload.institution_id
+          : null,
+        program_id: isValidUuid(meta.basePayload.program_id) ? meta.basePayload.program_id : null,
+        course_code: meta.basePayload.course_code,
+        academic_year: meta.basePayload.academic_year,
+        media_url: meta.basePayload.media_url,
+        external_url: meta.basePayload.external_url,
+        attachments_json: meta.basePayload.attachments_json,
+        approval_status: meta.basePayload.approval_status,
+        uploaded_by: meta.basePayload.uploaded_by,
+      };
+      fallbackRes = await supabase
+        .from('resources')
+        .insert(minimalDirect)
+        .select(RESOURCE_SELECT_MINIMAL)
+        .single();
+    }
     data = (fallbackRes.data as unknown as Record<string, unknown> | null) ?? null;
     error = fallbackRes.error;
   }
@@ -2016,7 +2077,9 @@ export async function createStudyResourcesBatch(params: {
   let rawRows: Array<Record<string, unknown>> = [];
 
   try {
-    const token = await getSupabaseAccessToken();
+    const isAdminSession = params.items.some((item) => item.uploadedBy === ADMIN_SESSION_PROFILE_ID);
+    const adminToken = isAdminSession ? getEffectiveAdminSessionToken() : null;
+    const token = adminToken || (await getSupabaseAccessToken());
     const serverRes = await fetch('/api/resources', {
       method: 'POST',
       headers: {
@@ -2527,10 +2590,19 @@ export async function submitManualCheckoutPayment(params: {
 }): Promise<{ paymentId: string; paymentReference: string }> {
   const cleanPhone = params.payerPhone.trim();
   const cleanRef = params.paymentReference.trim();
+  const roundedAmount = Math.round(Number(params.amountZmw) * 100) / 100;
 
   if (!cleanRef) {
     throw new Error('Transaction Reference / SMS ID is required.');
   }
+  if (!isValidPaymentAmountZmw(roundedAmount)) {
+    throw new Error(
+      `Payment amount must be greater than ZMW 0 and no more than ZMW ${MAX_PAYMENT_AMOUNT_ZMW.toLocaleString()}.`
+    );
+  }
+
+  const normalizedPlan = normalizePaymentPlan(params.plan, 'subscription');
+  const normalizedMethod = normalizePaymentMethod(params.paymentMethod);
 
   // Soft uniqueness check before insert when RLS allows reading own/matching references
   const { data: existingRef } = await supabase
@@ -2548,11 +2620,12 @@ export async function submitManualCheckoutPayment(params: {
 
   const basePayload = {
     user_id: params.userId,
-    plan: params.plan,
-    amount_zmw: params.amountZmw,
-    payment_method: params.paymentMethod,
+    plan: normalizedPlan,
+    amount_zmw: roundedAmount,
+    payment_method: normalizedMethod,
     payer_phone: cleanPhone,
     payment_reference: cleanRef,
+    reference_code: cleanRef,
     status: 'pending',
   };
 
@@ -2560,7 +2633,7 @@ export async function submitManualCheckoutPayment(params: {
     .from('payments')
     .insert({
       ...basePayload,
-      provider: params.paymentMethod,
+      provider: normalizedMethod,
     })
     .select('id')
     .single();
@@ -2642,13 +2715,15 @@ export async function submitGeneralPaymentRequest(params: {
   }
 
   const resolvedCategory = params.paymentType ?? params.paymentCategory ?? 'general';
-  const resolvedPlan =
+  const resolvedPlan = normalizePaymentPlan(
     resolvedCategory === 'short_course'
       ? 'short_course'
       : resolvedCategory === 'paid_material'
         ? 'paid_material'
         : params.plan?.trim() ||
-          (resolvedCategory === 'subscription' ? 'subscription' : resolvedCategory);
+          (resolvedCategory === 'subscription' ? 'subscription' : resolvedCategory),
+    resolvedCategory
+  );
 
   const res = await fetch('/api/payments/request', {
     method: 'POST',
@@ -5564,11 +5639,7 @@ async function resolveActiveProfileOrSubscriptionFallback(
     return { ...baseState, access_mode: 'payments_only', subscription_status: 'revoked' };
   }
 
-  const isPaidTier =
-    effectiveTier === 'tier_1' ||
-    effectiveTier === 'tier_2' ||
-    effectiveTier === 'tier_2_pro' ||
-    effectiveTier === 'monthly';
+  const isPaidTier = isPaidSubscriptionTier(effectiveTier);
   const subMs = effectiveSubEnds ? Date.parse(effectiveSubEnds) : NaN;
   if (isPaidTier && Number.isFinite(subMs) && subMs > nowMs) {
     return {
@@ -5769,6 +5840,8 @@ let directorySupportsExtendedFlags: boolean | null = null;
 
 export async function fetchDirectoryProfiles(currentUserId: string): Promise<DirectoryProfile[]> {
   const baseCols =
+    'id, username, full_name, role, institution_id, institution_name, program_id, program_name, year_of_study, qualifications, lecturer_verified, verification_status, avatar_url';
+  const legacyBaseCols =
     'id, username, full_name, role, institution_id, institution_name, program_id, program_name, year_of_study, qualifications, lecturer_verified, verification_status';
   const selectCols =
     directorySupportsExtendedFlags === false
@@ -5778,7 +5851,7 @@ export async function fetchDirectoryProfiles(currentUserId: string): Promise<Dir
   let { data, error } = await supabase
     .from('profiles')
     .select(selectCols)
-    .neq('role', 'admin')
+    .or('role.is.null,role.neq.admin')
     .order('full_name', { ascending: true });
 
   if (
@@ -5792,12 +5865,27 @@ export async function fetchDirectoryProfiles(currentUserId: string): Promise<Dir
     const fallback = await supabase
       .from('profiles')
       .select(baseCols)
-      .neq('role', 'admin')
+      .or('role.is.null,role.neq.admin')
       .order('full_name', { ascending: true });
     data = fallback.data as typeof data;
     error = fallback.error;
   } else if (!error && selectCols !== baseCols) {
     directorySupportsExtendedFlags = true;
+  }
+
+  if (
+    error &&
+    (error.code === '42703' ||
+      error.code === 'PGRST204' ||
+      /avatar_url/i.test(error.message ?? ''))
+  ) {
+    const fallback = await supabase
+      .from('profiles')
+      .select(legacyBaseCols)
+      .or('role.is.null,role.neq.admin')
+      .order('full_name', { ascending: true });
+    data = fallback.data as typeof data;
+    error = fallback.error;
   }
 
   if (error) {
@@ -5851,7 +5939,7 @@ export type PeerConnectionStatus = 'pending' | 'accepted' | 'declined';
 export interface PeerConnection {
   id: string;
   requester_id: string;
-  recipient_id: string;
+  addressee_id: string;
   status: PeerConnectionStatus;
   created_at: string;
   updated_at: string;
@@ -5861,8 +5949,8 @@ export async function fetchPeerConnections(userId: string): Promise<PeerConnecti
   if (!userId || userId === ADMIN_SESSION_PROFILE_ID) return [];
   const { data, error } = await supabase
     .from('peer_connections')
-    .select('id, requester_id, recipient_id, status, created_at, updated_at')
-    .or(`requester_id.eq.${userId},recipient_id.eq.${userId}`)
+    .select('id, requester_id, addressee_id, status, created_at, updated_at')
+    .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`)
     .order('updated_at', { ascending: false });
 
   if (error) {
@@ -5875,16 +5963,16 @@ export async function fetchPeerConnections(userId: string): Promise<PeerConnecti
 
 export async function sendPeerRequest(
   requesterId: string,
-  recipientId: string
+  addresseeId: string
 ): Promise<PeerConnection> {
   const { data, error } = await supabase
     .from('peer_connections')
     .insert({
       requester_id: requesterId,
-      recipient_id: recipientId,
+      addressee_id: addresseeId,
       status: 'pending',
     })
-    .select('id, requester_id, recipient_id, status, created_at, updated_at')
+    .select('id, requester_id, addressee_id, status, created_at, updated_at')
     .single();
 
   if (error) {
@@ -5905,7 +5993,7 @@ export async function respondToPeerRequest(
     .from('peer_connections')
     .update({ status, updated_at: new Date().toISOString() })
     .eq('id', connectionId)
-    .select('id, requester_id, recipient_id, status, created_at, updated_at')
+    .select('id, requester_id, addressee_id, status, created_at, updated_at')
     .single();
 
   if (error) {

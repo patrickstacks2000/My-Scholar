@@ -716,7 +716,7 @@ export function ProfileView({
                   htmlFor="profile-credential-doc"
                   className="block text-sm font-medium text-slate-800 mb-1.5"
                 >
-                  Qualification Document (PDF, JPG, or PNG)
+                  Qualification Document (PDF, JPG, PNG, HEIC, WEBP, DOC, or DOCX)
                 </label>
                 <label
                   htmlFor="profile-credential-doc"
@@ -736,7 +736,7 @@ export function ProfileView({
                   <input
                     id="profile-credential-doc"
                     type="file"
-                    accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
+                    accept=".pdf,.jpg,.jpeg,.png,.heic,.heif,.webp,.doc,.docx,application/pdf,image/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                     onChange={handleCredentialFileChange}
                     className="sr-only"
                   />

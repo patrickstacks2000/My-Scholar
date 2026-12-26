@@ -699,37 +699,63 @@ export function validateQualificationFile(
     if (existingDocUrl && existingDocUrl.trim()) {
       return null;
     }
-    return 'Upload your qualification document (PDF, JPG, or PNG).';
+    return 'Upload your qualification document (PDF, JPG, PNG, HEIC, WEBP, DOC, or DOCX).';
   }
 
-  const lowerName = file.name.toLowerCase();
-  const mime = (file.type || '').toLowerCase();
+  const lowerName = (file.name || '').toLowerCase();
+  const mime = (file.type || '').toLowerCase().trim();
   const allowedExt =
     lowerName.endsWith('.pdf') ||
     lowerName.endsWith('.jpg') ||
     lowerName.endsWith('.jpeg') ||
-    lowerName.endsWith('.png');
+    lowerName.endsWith('.png') ||
+    lowerName.endsWith('.webp') ||
+    lowerName.endsWith('.heic') ||
+    lowerName.endsWith('.heif') ||
+    lowerName.endsWith('.doc') ||
+    lowerName.endsWith('.docx');
   const allowedMime =
+    mime === '' ||
+    mime === 'application/octet-stream' ||
     mime === 'application/pdf' ||
     mime === 'image/jpeg' ||
+    mime === 'image/jpg' ||
     mime === 'image/png' ||
-    mime === '';
+    mime === 'image/webp' ||
+    mime === 'image/heic' ||
+    mime === 'image/heif' ||
+    mime === 'image/heic-sequence' ||
+    mime === 'image/heif-sequence' ||
+    mime === 'application/msword' ||
+    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
-  if (!allowedExt || !allowedMime) {
-    return 'Qualification document must be a PDF, JPG, or PNG file.';
+  const hasValidMimeWithoutExt =
+    !lowerName.includes('.') &&
+    mime !== '' &&
+    mime !== 'application/octet-stream' &&
+    allowedMime;
+
+  if ((!allowedExt && !hasValidMimeWithoutExt) || !allowedMime) {
+    return 'Qualification document must be a PDF, image (JPG, PNG, HEIC, WEBP), or Word file (DOC/DOCX).';
+  }
+  if (file.size <= 0) {
+    return 'Selected file appears empty.';
   }
   if (file.size > MAX_CREDENTIAL_DOC_BYTES) {
-    return 'Qualification document exceeds the 10 MB maximum file size.';
+    return 'Qualification document exceeds the 50 MB maximum file size.';
   }
   return null;
 }
 
 export function buildLecturerCredentialPath(userId: string, fileName: string): string {
   const safeUser = userId.trim().replace(/[^A-Za-z0-9_-]/g, '');
-  const safeName = fileName
-    .trim()
-    .replace(/[/\\]+/g, '_')
-    .replace(/\s+/g, '_');
+  const trimmedName = (fileName || 'qualification').trim().replace(/[/\\]+/g, '_');
+  const safeName =
+    trimmedName
+      .replace(/\s+/g, '_')
+      .replace(/[^A-Za-z0-9._-]/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'qualification';
   return `${safeUser}/${safeName}`;
 }
 
