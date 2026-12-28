@@ -122,7 +122,9 @@ export function LecturerProfileView({
   const [additionalProofDocs, setAdditionalProofDocs] = useState<LecturerProofDocument[]>([]);
 
   const avatarInputRef = useRef<HTMLInputElement>(null);
+  const avatarCameraInputRef = useRef<HTMLInputElement>(null);
   const proofInputRef = useRef<HTMLInputElement>(null);
+  const proofCameraInputRef = useRef<HTMLInputElement>(null);
 
   const hydrateFromRecord = (rec: LecturerVerificationRecord) => {
     setServerRecord(rec);
@@ -349,6 +351,7 @@ export function LecturerProfileView({
     } finally {
       setUploadingAvatar(false);
       if (avatarInputRef.current) avatarInputRef.current.value = '';
+      if (avatarCameraInputRef.current) avatarCameraInputRef.current.value = '';
     }
   };
 
@@ -390,6 +393,7 @@ export function LecturerProfileView({
     } finally {
       setUploadingProof(false);
       if (proofInputRef.current) proofInputRef.current.value = '';
+      if (proofCameraInputRef.current) proofCameraInputRef.current.value = '';
     }
   };
 
@@ -680,6 +684,14 @@ export function LecturerProfileView({
                     className="sr-only"
                     onChange={handleAvatarSelected}
                   />
+                  <input
+                    ref={avatarCameraInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="user"
+                    className="sr-only"
+                    onChange={handleAvatarSelected}
+                  />
                   <button
                     type="button"
                     disabled={uploadingAvatar}
@@ -691,9 +703,18 @@ export function LecturerProfileView({
                     ) : (
                       <Camera className="h-3.5 w-3.5" aria-hidden="true" />
                     )}
-                    <span>{avatarUrl ? 'Change Photo' : 'Upload Photo (required)'}</span>
+                    <span>{avatarUrl ? 'Choose Photo' : 'Upload Photo (required)'}</span>
                   </button>
-                  <span className="text-xs text-slate-500">PNG/JPG/WEBP under 5 MB</span>
+                  <button
+                    type="button"
+                    disabled={uploadingAvatar}
+                    onClick={() => avatarCameraInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Take Selfie</span>
+                  </button>
+                  <span className="text-xs text-slate-500">PNG/JPG/WEBP/HEIC under 5 MB</span>
                 </div>
                 <input
                   type="url"
@@ -1095,12 +1116,20 @@ export function LecturerProfileView({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               <input
                 ref={proofInputRef}
                 type="file"
                 multiple
                 accept=".pdf,.png,.jpg,.jpeg,.heic,.heif,.webp,.doc,.docx,application/pdf,image/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                className="sr-only"
+                onChange={handleProofSelected}
+              />
+              <input
+                ref={proofCameraInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
                 className="sr-only"
                 onChange={handleProofSelected}
               />
@@ -1118,6 +1147,15 @@ export function LecturerProfileView({
                 <span>
                   {proofUrl ? 'Upload Another Document (max 50 MB)' : 'Upload ID / Certificate / CV (max 50 MB)'}
                 </span>
+              </button>
+              <button
+                type="button"
+                disabled={uploadingProof}
+                onClick={() => proofCameraInputRef.current?.click()}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+              >
+                <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Take Photo of Document</span>
               </button>
             </div>
 

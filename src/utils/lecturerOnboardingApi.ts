@@ -191,44 +191,16 @@ function canvasToBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob>
 }
 
 export async function resizeAvatarToUnder1MB(file: File): Promise<File> {
-  if (!file.type.startsWith('image/')) {
+  const { compressImageFileForUpload, isRasterImageFile } = await import('./imageUpload');
+  if (!isRasterImageFile(file)) {
     throw new Error('Please choose an image file for your profile photo.');
   }
-
-  const img = await loadImage(file);
-  const maxDimension = 1024;
-  const scale = Math.min(1, maxDimension / Math.max(img.width, img.height));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(img.width * scale));
-  canvas.height = Math.max(1, Math.round(img.height * scale));
-
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas 2D context unavailable.');
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-  let quality = 0.85;
-  let blob = await canvasToBlob(canvas, quality);
-
-  while (blob.size > MAX_AVATAR_BYTES && quality > 0.45) {
-    quality -= 0.1;
-    blob = await canvasToBlob(canvas, quality);
-  }
-
-  while (blob.size > MAX_AVATAR_BYTES && canvas.width > 480) {
-    canvas.width = Math.round(canvas.width * 0.75);
-    canvas.height = Math.round(canvas.height * 0.75);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    blob = await canvasToBlob(canvas, 0.75);
-  }
-
-  if (blob.size > MAX_AVATAR_BYTES) {
-    throw new Error('Profile photo could not be compressed under 1 MB.');
-  }
-
-  const safeName = file.name.replace(/\.[^.]+$/, '') + '.jpg';
-  return new File([blob], safeName, { type: 'image/jpeg' });
+  return compressImageFileForUpload(file, {
+    maxDimension: 1024,
+    maxBytes: 1024 * 1024,
+    initialQuality: 0.85,
+    outputMime: 'image/jpeg',
+  });
 }
 
 export async function uploadLecturerAvatar(params: {
@@ -239,7 +211,11 @@ export async function uploadLecturerAvatar(params: {
   if (err) throw new Error(err);
 
   const compressed = await resizeAvatarToUnder1MB(params.file);
-  const safePath = `${params.userId}/avatar_${Date.now()}.jpg`;
+  const { resolveImageUploadContentType } = await import('./imageUpload');
+  const contentType = resolveImageUploadContentType(compressed);
+  const extMatch = compressed.name.match(/\.([a-zA-Z0-9]+)$/);
+  const ext = extMatch ? extMatch[1].toLowerCase() : 'jpg';
+  const safePath = `${params.userId}/avatar_${Date.now()}.${ext}`;
 
   try {
     const { error } = await supabase.storage
@@ -247,7 +223,7 @@ export async function uploadLecturerAvatar(params: {
       .upload(safePath, compressed, {
         cacheControl: '3600',
         upsert: true,
-        contentType: 'image/jpeg',
+        contentType,
       });
 
     if (!error) {
@@ -267,7 +243,7 @@ export async function uploadLecturerAvatar(params: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ dataUrl: rawDataUrl, fileName: params.file.name }),
+      body: JSON.stringify({ dataUrl: rawDataUrl, fileName: compressed.name }),
     }, { timeoutMs: 25_000 });
     if (res.ok) {
       const payload = (await res.json()) as { url?: string };
@@ -289,14 +265,23 @@ export async function uploadLecturerProofFile(params: {
   const err = validateProofUploadFile(params.file);
   if (err) throw new Error(err);
 
-  const safeName = params.file.name.replace(/[^A-Za-z0-9._-]/g, '_');
+  const { compressImageFileForUpload, resolveImageUploadContentType } = await import('./imageUpload');
+  const preparedFile = await compressImageFileForUpload(params.file, {
+    maxDimension: 2048,
+    maxBytes: 2.5 * 1024 * 1024,
+    initialQuality: 0.85,
+    outputMime: 'image/jpeg',
+  });
+
+  const safeName = preparedFile.name.replace(/[^A-Za-z0-9._-]/g, '_');
   const objectPath = `${params.userId}/${Date.now()}_${safeName}`;
   try {
-    const contentType = resolveUploadContentType(params.file);
+    const contentType =
+      resolveImageUploadContentType(preparedFile) || resolveUploadContentType(preparedFile);
     await uploadObjectWithRlsFallback({
       bucket: 'lecturer-credentials',
       storagePath: objectPath,
-      file: params.file,
+      file: preparedFile,
       contentType,
       upsert: true,
     });

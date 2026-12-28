@@ -316,6 +316,58 @@ export function isExternalLinkStub(resource: Resource): boolean {
   return false;
 }
 
+function isSupabaseStorageUrl(url: string | null | undefined): boolean {
+  const clean = (url ?? '').trim().toLowerCase();
+  if (!clean) return false;
+  return (
+    clean.includes('/storage/v1/object/') ||
+    clean.includes('/scholar-files/') ||
+    clean.includes('/social-hub-files/') ||
+    clean.includes('myscholar.zm/storage/')
+  );
+}
+
+/**
+ * Returns true when a resource represents a real file uploaded into My Scholar
+ * storage rather than an external URL, web link, or aggregator stub.
+ */
+export function isLocallyUploadedResource(resource: Resource): boolean {
+  if (isExternalLinkStub(resource)) return false;
+
+  const attachments = normalizeResourceAttachments(resource);
+  const hasRealUploadedAttachment = attachments.some(
+    (a) =>
+      !a.is_external &&
+      (a.size_bytes > 0 ||
+        Boolean(a.storage_path?.trim()) ||
+        isSupabaseStorageUrl(a.url) ||
+        Boolean(a.url && !a.url.startsWith('http')))
+  );
+
+  // Explicit external-link entries only count as local uploads if they also carry an uploaded file
+  if (resource.source_type === 'external_link') {
+    return hasRealUploadedAttachment;
+  }
+
+  if (
+    resource.source_type === 'uploaded_file' ||
+    Boolean(resource.file_sha256?.trim()) ||
+    Boolean(resource.storage_path?.trim()) ||
+    (typeof resource.file_size_bytes === 'number' && resource.file_size_bytes > 0)
+  ) {
+    return true;
+  }
+
+  if (hasRealUploadedAttachment) return true;
+
+  const directUrl = resource.file_url || resource.media_url || '';
+  if (isSupabaseStorageUrl(directUrl)) {
+    return true;
+  }
+
+  return false;
+}
+
 export function resourceMatchesUserProgramOrInstitution(
   item: Resource,
   institutions: Institution[],
@@ -463,15 +515,8 @@ export function scoreResourcePriority(
 ): number {
   let score = 0;
 
-  // Real files uploaded by students, lecturers, or admins get high baseline priority
-  const isRealUpload = Boolean(
-    item.uploaded_by ||
-    item.contributor_id ||
-    item.submitted_by_user_id ||
-    item.file_sha256 ||
-    item.source_type === 'uploaded_file'
-  );
-  if (isRealUpload) {
+  // Real locally uploaded files get baseline priority ahead of non-uploaded links
+  if (isLocallyUploadedResource(item)) {
     score += 50;
   }
 
@@ -517,6 +562,11 @@ export function sortResourcesSmartPriority(
   savedCourses?: ProfileCourseEntry[]
 ): Resource[] {
   return [...resources].sort((a, b) => {
+    const localUploadA = isLocallyUploadedResource(a) ? 1 : 0;
+    const localUploadB = isLocallyUploadedResource(b) ? 1 : 0;
+    if (localUploadB !== localUploadA) {
+      return localUploadB - localUploadA;
+    }
     const scoreA = scoreResourcePriority(a, institutions, profile, savedCourses);
     const scoreB = scoreResourcePriority(b, institutions, profile, savedCourses);
     if (scoreB !== scoreA) {
@@ -560,25 +610,10 @@ export function filterFileHubResources(
     const isStub = isExternalLinkStub(item);
 
     // 1. Default view (empty search / course filter):
-    // Never show external link stubs (Studocu, Course Hero, Scribd, UNILUS fallbacks),
-    // and when a user profile is provided, only show real uploaded files matching the
-    // user's program, institution, courses, or own uploads.
-    if (!hasActiveQuery) {
-      if (isStub) {
-        return false;
-      }
-      if (criteria.profile && criteria.profile.role !== 'admin') {
-        if (
-          !resourceMatchesUserProgramOrInstitution(
-            item,
-            institutions,
-            criteria.profile,
-            criteria.savedCourses
-          )
-        ) {
-          return false;
-        }
-      }
+    // Hide external aggregator link stubs (Studocu, Course Hero, Scribd, UNILUS fallbacks),
+    // but show all real approved File Hub materials immediately without requiring a search query.
+    if (!hasActiveQuery && isStub) {
+      return false;
     }
 
     // 2. Active search / course filter:
@@ -729,7 +764,21 @@ export function filterVideoHubResources(
     return true;
   });
 
-  return sortResourcesLocalFirst(matched, institutions);
+  return [...matched].sort((a, b) => {
+    const localUploadA = isLocallyUploadedResource(a) ? 1 : 0;
+    const localUploadB = isLocallyUploadedResource(b) ? 1 : 0;
+    if (localUploadB !== localUploadA) {
+      return localUploadB - localUploadA;
+    }
+    const originA = resolveResourceOriginScope(a, institutions) === 'local' ? 1 : 0;
+    const originB = resolveResourceOriginScope(b, institutions) === 'local' ? 1 : 0;
+    if (originB !== originA) {
+      return originB - originA;
+    }
+    const dateA = a.created_at ? new Date(a.created_at).getTime() : 0;
+    const dateB = b.created_at ? new Date(b.created_at).getTime() : 0;
+    return dateB - dateA;
+  });
 }
 
 const INSTITUTION_SEARCH_TERMS: Record<FileHubInstitutionFilter, string> = {

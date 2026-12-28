@@ -114,6 +114,20 @@ import {
   parseLegalDocFromPathname,
   type LegalDocId,
 } from './utils/legalDocs';
+import {
+  normalizeDeepLinkSection,
+  parseAuthAndDeepLinkUrl,
+} from './utils/deepLinkAuth';
+import { setTelemetryAccessTokenGetter } from './utils/telemetry';
+import {
+  dismissPushPrompt,
+  getMeaningfulPushEventName,
+  getNotificationPermissionState,
+  isPushNotificationSupported,
+  isPushPromptDismissed,
+  notifyMeaningfulActionForPush,
+  subscribeBrowserToPush,
+} from './utils/pushNotifications';
 
 const ADMIN_TOKEN_STORAGE_KEY = 'myscholar_admin_token';
 
@@ -172,6 +186,9 @@ export default function App() {
   );
   const [legalModalDoc, setLegalModalDoc] = useState<LegalDocId | null>(null);
   const [tourOpen, setTourOpen] = useState(false);
+  const [sessionAccessToken, setSessionAccessToken] = useState<string | null>(null);
+  const [dmUnreadCount, setDmUnreadCount] = useState<number>(0);
+  const [pushPromptReason, setPushPromptReason] = useState<string | null>(null);
   const tourCheckedForUserRef = useRef<string | null>(null);
   const tourDismissedSessionRef = useRef<Set<string>>(new Set());
   const tourPreviewOpenedRef = useRef(false);
@@ -240,34 +257,93 @@ export default function App() {
   };
 
   useEffect(() => {
+    setTelemetryAccessTokenGetter(async () => {
+      try {
+        const { data } = await supabase.auth.getSession();
+        return data.session?.access_token ?? null;
+      } catch {
+        return null;
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePushNav = (event: Event) => {
+      const custom = event as CustomEvent<{ section?: string }>;
+      const target = normalizeDeepLinkSection(custom.detail?.section);
+      if (target) {
+        setCourseRoute(null);
+        setSection(target);
+      }
+    };
+    const handleDmUnreadUpdated = (event: Event) => {
+      const custom = event as CustomEvent<{ totalUnread?: number }>;
+      if (typeof custom.detail?.totalUnread === 'number' && Number.isFinite(custom.detail.totalUnread)) {
+        setDmUnreadCount(Math.max(0, Math.trunc(custom.detail.totalUnread)));
+      }
+    };
+    const handleMeaningfulPushAction = (event: Event) => {
+      const custom = event as CustomEvent<{ reason?: string }>;
+      if (
+        isPushNotificationSupported() &&
+        getNotificationPermissionState() === 'default' &&
+        !isPushPromptDismissed()
+      ) {
+        setPushPromptReason(custom.detail?.reason || 'your payment & study updates');
+      }
+    };
+
+    window.addEventListener('myscholar:push-navigate', handlePushNav);
+    window.addEventListener('myscholar:dm-unread-updated', handleDmUnreadUpdated);
+    window.addEventListener(getMeaningfulPushEventName(), handleMeaningfulPushAction);
+    return () => {
+      window.removeEventListener('myscholar:push-navigate', handlePushNav);
+      window.removeEventListener('myscholar:dm-unread-updated', handleDmUnreadUpdated);
+      window.removeEventListener(getMeaningfulPushEventName(), handleMeaningfulPushAction);
+    };
+  }, []);
+
+  useEffect(() => {
     let mounted = true;
     let isRecoveryUrl = false;
+    let pendingPkceCode: string | null = null;
+    let parsedDeepLink: ReturnType<typeof parseAuthAndDeepLinkUrl> | null = null;
 
     if (typeof window !== 'undefined') {
-      const pathname = window.location.pathname;
-      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-      const searchParams = new URLSearchParams(window.location.search);
-      const linkType = hashParams.get('type') || searchParams.get('type');
-      const hasRecoveryHash =
-        hashParams.get('type') === 'recovery' ||
-        window.location.hash.includes('access_token') ||
-        window.location.hash.includes('type=recovery');
-      const hasCode = searchParams.has('code');
-      const linkErrorDesc =
-        hashParams.get('error_description') || searchParams.get('error_description');
+      parsedDeepLink = parseAuthAndDeepLinkUrl(window.location.href);
 
-      if (
-        pathname.startsWith('/reset-password') ||
-        linkType === 'recovery' ||
-        hasRecoveryHash ||
-        hasCode
-      ) {
+      if (parsedDeepLink.isPasswordRecovery) {
         isRecoveryUrl = true;
         setPasswordRecoveryMode(true);
+      } else if (parsedDeepLink.pkceCode) {
+        pendingPkceCode = parsedDeepLink.pkceCode;
       }
-      if (linkErrorDesc) {
-        setAuthRedirectError(linkErrorDesc.replace(/\+/g, ' '));
-        window.history.replaceState(null, '', window.location.pathname);
+
+      if (parsedDeepLink.targetSection) {
+        setSection(parsedDeepLink.targetSection);
+      }
+      if (parsedDeepLink.courseSlug) {
+        setCourseRoute(parsedDeepLink.courseSlug);
+      }
+      if (parsedDeepLink.paymentReturnStatus || parsedDeepLink.paymentReturnRef) {
+        const refPart = parsedDeepLink.paymentReturnRef
+          ? ` (Ref: ${parsedDeepLink.paymentReturnRef})`
+          : '';
+        const statusLower = (parsedDeepLink.paymentReturnStatus || '').toLowerCase();
+        if (statusLower === 'cancelled' || statusLower === 'failed') {
+          setSubscriptionBanner(
+            `Payment checkout was ${statusLower}${refPart}. You can submit or retry verification below.`
+          );
+        } else {
+          setSubscriptionBanner(
+            `Returned from payment${refPart}. Your receipt status is displayed in Payments below.`
+          );
+        }
+        window.history.replaceState(null, '', parsedDeepLink.cleanPath);
+      } else if (parsedDeepLink.authError) {
+        setAuthRedirectError(parsedDeepLink.authError);
+        window.history.replaceState(null, '', parsedDeepLink.cleanPath);
       }
     }
 
@@ -278,6 +354,7 @@ export default function App() {
     } = supabase.auth.onAuthStateChange((event, session) => {
       if (!mounted) return;
       syncCachedSessionToken(session);
+      setSessionAccessToken(session?.access_token ?? null);
 
       if (event === 'PASSWORD_RECOVERY') {
         isRecoveryUrl = true;
@@ -294,6 +371,9 @@ export default function App() {
           return;
         }
         setProfile(null);
+        setSessionAccessToken(null);
+        setDmUnreadCount(0);
+        setPushPromptReason(null);
         setSection('dashboard');
         setUpgradeModalOpen(false);
         setSubscriptionBanner(null);
@@ -341,6 +421,29 @@ export default function App() {
       try {
         const result = await Promise.race([
           (async () => {
+            if (pendingPkceCode) {
+              const { error: exchangeErr } = await supabase.auth.exchangeCodeForSession(pendingPkceCode);
+              if (exchangeErr && mounted) {
+                setAuthRedirectError(
+                  sanitizeHttpErrorMessage(exchangeErr.message, 'Sign-in link expired or invalid.')
+                );
+              }
+              if (typeof window !== 'undefined' && parsedDeepLink) {
+                window.history.replaceState(null, '', parsedDeepLink.cleanPath);
+              }
+            } else if (
+              typeof window !== 'undefined' &&
+              parsedDeepLink?.hasAuthHashToken &&
+              !isRecoveryUrl
+            ) {
+              // Let Supabase process hash tokens cleanly, then strip token fragment once settled
+              window.setTimeout(() => {
+                if (parsedDeepLink) {
+                  window.history.replaceState(null, '', parsedDeepLink.cleanPath);
+                }
+              }, 350);
+            }
+
             const {
               data: { session },
               error,
@@ -354,6 +457,7 @@ export default function App() {
             const activeSession = compactedSession ?? session;
 
             if (activeSession?.user && mounted) {
+              setSessionAccessToken(activeSession.access_token ?? null);
               setRecoveryEmail(activeSession.user.email ?? null);
               const fallbackName = activeSession.user.email?.split('@')[0] ?? 'scholar';
               const loadedProfile = await fetchOrCreateProfile(activeSession.user.id, fallbackName, {
@@ -399,11 +503,45 @@ export default function App() {
 
     void bootstrapSession();
 
+    const refreshActiveSession = async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      try {
+        const { data } = await supabase.auth.getSession();
+        const expiresAt = data.session?.expires_at ?? 0;
+        if (!data.session) return;
+        // Refresh proactively if within 10 minutes of expiry or returning from background
+        if (!expiresAt || expiresAt * 1000 - Date.now() < 10 * 60_000) {
+          const refreshed = await supabase.auth.refreshSession();
+          if (refreshed.data.session && mounted) {
+            setSessionAccessToken(refreshed.data.session.access_token ?? null);
+          }
+        }
+      } catch {
+        // Silent background refresh
+      }
+    };
+
+    const onVisibilityOrOnline = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshActiveSession();
+      }
+    };
+    window.addEventListener('online', onVisibilityOrOnline);
+    document.addEventListener('visibilitychange', onVisibilityOrOnline);
+    const refreshInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshActiveSession();
+      }
+    }, 10 * 60_000);
+
     return () => {
       mounted = false;
       if (deferredProfileTimer !== null) {
         window.clearTimeout(deferredProfileTimer);
       }
+      window.removeEventListener('online', onVisibilityOrOnline);
+      document.removeEventListener('visibilitychange', onVisibilityOrOnline);
+      window.clearInterval(refreshInterval);
       subscription.unsubscribe();
     };
   }, []);
@@ -449,6 +587,40 @@ export default function App() {
       usePeerConnectionsStore.getState().stopRealtime();
     };
   }, []);
+
+  // Poll DM unread count cleanly for global sidebar badge when signed in
+  useEffect(() => {
+    if (!sessionAccessToken || !profile || !isQueryableUserUuid(profile.id)) {
+      setDmUnreadCount(0);
+      return;
+    }
+    let active = true;
+    const syncUnreadCount = async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      try {
+        const res = await fetch('/api/social/dm/threads', {
+          headers: { Authorization: `Bearer ${sessionAccessToken}` },
+        });
+        if (!res.ok || !active) return;
+        const payload = (await res.json()) as { totalUnread?: number };
+        if (active && typeof payload.totalUnread === 'number') {
+          setDmUnreadCount(Math.max(0, Math.trunc(payload.totalUnread)));
+        }
+      } catch {
+        // Ignore silent badge sync failure
+      }
+    };
+    void syncUnreadCount();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncUnreadCount();
+      }
+    }, 60_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [sessionAccessToken, profile?.id]);
 
   // Enforce payments_only routing: keep user on /payments unless viewing an already-purchased short course
   useEffect(() => {
@@ -590,9 +762,7 @@ export default function App() {
   const isPasswordRecoveryRoute =
     passwordRecoveryMode ||
     (typeof window !== 'undefined' &&
-      (window.location.pathname.startsWith('/reset-password') ||
-        window.location.search.includes('code=') ||
-        window.location.hash.includes('type=recovery')));
+      parseAuthAndDeepLinkUrl(window.location.href).isPasswordRecovery);
 
   if (isPasswordRecoveryRoute) {
     return (
@@ -788,6 +958,7 @@ export default function App() {
   const handlePaymentSubmitted = (paymentReference: string) => {
     setSubscriptionBanner(formatPaymentSubmittedBanner(paymentReference));
     setUpgradeModalOpen(false);
+    notifyMeaningfulActionForPush('payment verification status');
   };
 
   const handleUpgraded = (
@@ -820,6 +991,22 @@ export default function App() {
           setSection(nextSection);
         }}
         profile={profile}
+        accessToken={sessionAccessToken}
+        dmUnreadCount={dmUnreadCount}
+        pushPromptReason={pushPromptReason}
+        onEnablePush={async () => {
+          const result = await subscribeBrowserToPush({ accessToken: sessionAccessToken });
+          setPushPromptReason(null);
+          if (result.ok) {
+            setSubscriptionBanner(result.message);
+          } else {
+            setSubscriptionBanner(result.message);
+          }
+        }}
+        onDismissPushPrompt={() => {
+          dismissPushPrompt();
+          setPushPromptReason(null);
+        }}
         onSignOut={handleSignOut}
         onOpenUpgrade={handleOpenUpgrade}
         onOpenAdminPortal={() => setAdminPortalOpen(true)}
@@ -850,6 +1037,7 @@ export default function App() {
           ) : effectiveSection === 'dashboard' && (
             <DashboardView
               profile={profile}
+              adminToken={adminToken}
               entitlements={userEntitlements}
               onNavigate={setSection}
             />
@@ -858,8 +1046,8 @@ export default function App() {
           {effectiveSection === 'kuzipa' && (
             <KuzipaView profile={profile} entitlements={userEntitlements} />
           )}
-          {effectiveSection === 'files' && <FileHubView profile={profile} />}
-          {effectiveSection === 'videos' && <VideoHubView profile={profile} />}
+          {effectiveSection === 'files' && <FileHubView profile={profile} adminToken={adminToken} />}
+          {effectiveSection === 'videos' && <VideoHubView profile={profile} adminToken={adminToken} />}
           {!courseRoute && effectiveSection === 'courses' && <ShortCoursesView profile={profile} />}
           {effectiveSection === 'exams' && (
             <ExamFolderView profile={profile} initialTab="quizlets" />
@@ -974,7 +1162,7 @@ export default function App() {
                 }
               : current
           );
-          if (!profile.startup_tour_dismissed_at || profile.tour_dismissed !== true) {
+          if (!profile.startup_tour_dismissed_at) {
             void persistTourDismissed(profile.id, dismissedAt);
           }
         }}

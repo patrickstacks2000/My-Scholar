@@ -29,7 +29,8 @@ interface AdminFinanceTabProps {
   onMarkPaidOut: (ledgerId: string, nextStatus: 'paid_out' | 'ready_for_payout') => void;
   onPaymentDecision?: (
     payment: AdminPaymentRecord,
-    decision: 'approve' | 'reject' | 'refund' | 'cancel' | 'chargeback'
+    decision: 'approve' | 'reject' | 'refund' | 'cancel' | 'chargeback',
+    auditNote?: string
   ) => void;
 }
 
@@ -49,6 +50,7 @@ export function AdminFinanceTab({
 }: AdminFinanceTabProps) {
   const [sourceFilter, setSourceFilter] = useState<FinanceSourceFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [auditNotesById, setAuditNotesById] = useState<Record<string, string>>({});
 
   const paymentsList = overview.payments ?? [];
   const pendingPayments = useMemo(
@@ -259,15 +261,43 @@ export function AdminFinanceTab({
                         ? `Submitted ${new Date(payment.created_at).toLocaleString()}`
                         : ''}
                     </p>
+                    {(payment.admin_notes ||
+                      payment.rejection_reason ||
+                      (payment.metadata &&
+                        typeof payment.metadata.admin_audit_note === 'string' &&
+                        payment.metadata.admin_audit_note)) && (
+                      <p className="text-xs text-slate-700 bg-slate-100 rounded px-2.5 py-1">
+                        Audit Note:{' '}
+                        {payment.admin_notes ||
+                          payment.rejection_reason ||
+                          String(payment.metadata?.admin_audit_note)}
+                        {payment.reviewed_by ? ` (by ${payment.reviewed_by})` : ''}
+                      </p>
+                    )}
                   </div>
 
                   {isPending && onPaymentDecision && (
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                      <input
+                        type="text"
+                        value={auditNotesById[payment.id] ?? ''}
+                        onChange={(e) =>
+                          setAuditNotesById((prev) => ({
+                            ...prev,
+                            [payment.id]: e.target.value,
+                          }))
+                        }
+                        placeholder="Optional audit note…"
+                        aria-label={`Audit note for payment ${refText || payment.id}`}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none w-full sm:w-44"
+                      />
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => onPaymentDecision(payment, 'reject')}
-                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                        onClick={() =>
+                          onPaymentDecision(payment, 'reject', auditNotesById[payment.id])
+                        }
+                        className="inline-flex items-center justify-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
                       >
                         <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Reject</span>
@@ -275,8 +305,10 @@ export function AdminFinanceTab({
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => onPaymentDecision(payment, 'approve')}
-                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
+                        onClick={() =>
+                          onPaymentDecision(payment, 'approve', auditNotesById[payment.id])
+                        }
+                        className="inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
                       >
                         {busy ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -289,12 +321,27 @@ export function AdminFinanceTab({
                   )}
 
                   {isVerified && onPaymentDecision && (
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                      <input
+                        type="text"
+                        value={auditNotesById[payment.id] ?? ''}
+                        onChange={(e) =>
+                          setAuditNotesById((prev) => ({
+                            ...prev,
+                            [payment.id]: e.target.value,
+                          }))
+                        }
+                        placeholder="Revocation / refund reason…"
+                        aria-label={`Revocation audit note for payment ${refText || payment.id}`}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none w-full sm:w-44"
+                      />
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => onPaymentDecision(payment, 'refund')}
-                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                        onClick={() =>
+                          onPaymentDecision(payment, 'refund', auditNotesById[payment.id])
+                        }
+                        className="inline-flex items-center justify-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
                       >
                         <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Refund &amp; Revoke</span>

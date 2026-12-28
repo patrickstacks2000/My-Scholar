@@ -336,10 +336,16 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
             </div>
 
             <div className="shrink-0 text-xs font-medium">
-              <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-emerald-800 whitespace-nowrap">
-                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Verified</span>
-              </span>
+              {lecturer.lecturer_verified === true || lecturer.verification_status === 'approved' ? (
+                <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-emerald-800 whitespace-nowrap">
+                  <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Verified Lecturer</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-800 whitespace-nowrap">
+                  Pending Verification
+                </span>
+              )}
             </div>
           </div>
 

@@ -24,6 +24,7 @@ import {
   findInstitutionIdForTag,
   getCategoriesForContentType,
   isExternalLinkStub,
+  isLocallyUploadedResource,
   resourceMatchesUserProgramOrInstitution,
   SEED_UNILUS_LINK_STUB_IDS,
   scoreResourcePriority,
@@ -755,7 +756,7 @@ test('filterFileHubResources excludes UNILUS and aggregator stubs on empty searc
   assert.equal(isExternalLinkStub(realUploads[1]), false);
 
   // 2. Empty search on an account with CS110 enrolled (UNZA): stubs are excluded,
-  // and ONLY real uploads matching the user's program/institution/courses are returned.
+  // all real uploads appear immediately without requiring a search, and course matches rank first.
   const defaultResults = filterFileHubResources(allResources, [], {
     search: '',
     institutionTag: 'All',
@@ -780,7 +781,8 @@ test('filterFileHubResources excludes UNILUS and aggregator stubs on empty searc
   assert.equal(defaultResults[1].id, 'upload-ec201');
   assert.ok(!defaultResults.some((r) => SEED_UNILUS_LINK_STUB_IDS.has(r.id)));
 
-  // 2b. Even a UNILUS student with no real UNILUS uploads gets empty list (no UNILUS link stubs!)
+  // 2b. A UNILUS student with no real UNILUS uploads still sees real approved uploads from other
+  // institutions immediately without searching — while UNILUS link stubs remain excluded.
   const unilusStudentDefault = filterFileHubResources(allResources, [], {
     search: '',
     institutionTag: 'All',
@@ -799,7 +801,12 @@ test('filterFileHubResources excludes UNILUS and aggregator stubs on empty searc
       courses_taught: null,
     },
   });
-  assert.equal(unilusStudentDefault.length, 0);
+  assert.equal(unilusStudentDefault.length, 2);
+  assert.deepEqual(
+    unilusStudentDefault.map((r) => r.id),
+    ['upload-cs110', 'upload-ec201']
+  );
+  assert.ok(!unilusStudentDefault.some((r) => SEED_UNILUS_LINK_STUB_IDS.has(r.id)));
 
   // 2c. Video lectures on YouTube are NOT classified as external link stubs
   const videoLecture: Resource = {
@@ -927,4 +934,178 @@ test('classifyFileHubSearchError distinguishes 401, 402, HTTP 500, and network e
   const netErr = classifyFileHubSearchError(new Error('Failed to fetch'));
   assert.equal(netErr.kind, 'network');
   assert.match(netErr.message, /Failed to fetch/);
+});
+
+test('sortResourcesSmartPriority strictly places locally uploaded files before external links even when external links match saved courses', () => {
+  const matchedExternalLink: Resource = {
+    id: 'ext-matched',
+    hub_type: 'file',
+    category: 'past_paper',
+    course_code: 'CS110',
+    title: 'CS110 External Past Paper PDF',
+    media_url: 'https://example.org/cs110-exam.pdf',
+    external_url: 'https://example.org/cs110-exam.pdf',
+    source_type: 'external_link',
+    uploaded_by: 'user-lecturer-1',
+    attachments_json: [
+      {
+        name: 'cs110-exam.pdf',
+        url: 'https://example.org/cs110-exam.pdf',
+        type: 'application/pdf',
+        size_bytes: 0,
+        is_external: true,
+      },
+    ],
+    institution_tag: 'UNZA',
+    institution_id: 'inst-unza',
+    program_id: 'prog-cs',
+    academic_year: 2026,
+    thumbnail_url: null,
+    duration_seconds: null,
+    created_at: '2026-12-27T12:00:00.000Z',
+  };
+
+  const unrelatedLocalUpload: Resource = {
+    id: 'local-upload-other-course',
+    hub_type: 'file',
+    category: 'lecture_notes',
+    course_code: 'BIO101',
+    title: 'Cell Biology Lecture Notes',
+    media_url: 'https://vppnkktmckbnjehzpnbq.supabase.co/storage/v1/object/public/scholar-files/bio101.pdf',
+    source_type: 'uploaded_file',
+    uploaded_by: 'user-lecturer-2',
+    file_size_bytes: 204800,
+    attachments_json: [
+      {
+        name: 'bio101.pdf',
+        url: 'https://vppnkktmckbnjehzpnbq.supabase.co/storage/v1/object/public/scholar-files/bio101.pdf',
+        type: 'application/pdf',
+        size_bytes: 204800,
+        is_external: false,
+      },
+    ],
+    institution_tag: 'CBU',
+    institution_id: 'inst-cbu',
+    program_id: 'prog-bio',
+    academic_year: 2025,
+    thumbnail_url: null,
+    duration_seconds: null,
+    created_at: '2026-12-20T12:00:00.000Z',
+  };
+
+  const legacyLocalUpload: Resource = {
+    id: 'legacy-upload-no-source-type',
+    hub_type: 'file',
+    category: 'past_paper',
+    course_code: 'EC201',
+    title: 'Macroeconomics 2024 Exam',
+    media_url: 'https://example.org/ec201.pdf',
+    attachments_json: [
+      {
+        name: 'ec201.pdf',
+        url: 'https://example.org/ec201.pdf',
+        type: 'application/pdf',
+        size_bytes: 15000,
+      },
+    ],
+    institution_tag: 'UNZA',
+    institution_id: 'inst-unza',
+    program_id: null,
+    academic_year: 2024,
+    thumbnail_url: null,
+    duration_seconds: null,
+    created_at: '2026-12-21T12:00:00.000Z',
+  };
+
+  assert.equal(isLocallyUploadedResource(matchedExternalLink), false);
+  assert.equal(isLocallyUploadedResource(unrelatedLocalUpload), true);
+  assert.equal(isLocallyUploadedResource(legacyLocalUpload), true);
+
+  const profile = {
+    role: 'student' as const,
+    institution_id: 'inst-unza',
+    institution_name: 'UNZA',
+    program_id: 'prog-cs',
+    program_name: 'Computer Science',
+    enrolled_courses: [{ code: 'CS110', title: 'Data Structures' }],
+    teachable_courses: [],
+    courses_taught: null,
+  };
+  const savedCourses = [{ code: 'CS110', title: 'Data Structures' }];
+
+  // Even though the external link has a higher saved-course/program score,
+  // both locally uploaded files strictly sort ahead of it.
+  assert.ok(
+    scoreResourcePriority(matchedExternalLink, MOCK_INSTITUTIONS, profile, savedCourses) >
+      scoreResourcePriority(unrelatedLocalUpload, MOCK_INSTITUTIONS, profile, savedCourses)
+  );
+
+  const sorted = filterFileHubResources(
+    [matchedExternalLink, unrelatedLocalUpload, legacyLocalUpload],
+    MOCK_INSTITUTIONS,
+    {
+      search: '',
+      institutionTag: 'All',
+      category: 'all',
+      courseCode: '',
+      academicYear: 'all',
+      profile,
+      savedCourses,
+    }
+  );
+
+  assert.deepEqual(
+    sorted.map((r) => r.id),
+    ['legacy-upload-no-source-type', 'local-upload-other-course', 'ext-matched']
+  );
+});
+
+test('filterVideoHubResources ranks locally uploaded videos before external video links', () => {
+  const externalVideo: Resource = {
+    id: 'vid-ext',
+    title: 'UNZA Macroeconomics YouTube Lecture',
+    hub_type: 'video',
+    category: 'lecture_recording',
+    course_code: 'EC201',
+    academic_year: 2026,
+    media_url: 'https://www.youtube.com/watch?v=abc123def45',
+    external_url: 'https://www.youtube.com/watch?v=abc123def45',
+    source_type: 'external_link',
+    origin_scope: 'local',
+    thumbnail_url: null,
+    duration_seconds: 1200,
+    program_id: null,
+    institution_id: 'inst-unza',
+    created_at: '2026-12-27T12:00:00.000Z',
+  };
+  const uploadedVideo: Resource = {
+    id: 'vid-local-upload',
+    title: 'CBU Engineering Maths Lab Recording',
+    hub_type: 'video',
+    category: 'tutorial_lab',
+    course_code: 'MAT201',
+    academic_year: 2025,
+    media_url: 'https://vppnkktmckbnjehzpnbq.supabase.co/storage/v1/object/public/social-hub-files/lab.mp4',
+    source_type: 'uploaded_file',
+    origin_scope: 'international',
+    file_size_bytes: 1024000,
+    thumbnail_url: null,
+    duration_seconds: 600,
+    program_id: null,
+    institution_id: null,
+    created_at: '2026-12-10T12:00:00.000Z',
+  };
+
+  const ordered = filterVideoHubResources([externalVideo, uploadedVideo], MOCK_INSTITUTIONS, {
+    search: '',
+    originScope: 'all',
+    institutionTag: 'All',
+    category: 'all',
+    academicYear: 'all',
+  });
+
+  assert.deepEqual(
+    ordered.map((v) => v.id),
+    ['vid-local-upload', 'vid-ext']
+  );
 });

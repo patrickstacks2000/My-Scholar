@@ -80,6 +80,7 @@ import { computeSubscriptionState } from '../utils/subscription';
 import { formatZmw } from '../utils/tuition';
 import { AdminFinanceTab } from './AdminFinanceTab';
 import { AdminLecturersTab } from './AdminLecturersTab';
+import { AdminReadinessPanel } from './AdminReadinessPanel';
 
 interface AdminPortalViewProps {
   profile: Profile;
@@ -88,7 +89,7 @@ interface AdminPortalViewProps {
   onProfileMutated?: (updated: Profile) => void;
 }
 
-type AdminTab = 'members' | 'verification' | 'content' | 'finance';
+type AdminTab = 'members' | 'verification' | 'content' | 'finance' | 'readiness';
 type ContentFilter = 'all' | 'files' | 'videos' | 'courses' | 'social';
 
 function getMemberEffectiveTierKey(profile: Profile): 'trial' | 'tier_2' | 'expired' {
@@ -760,7 +761,8 @@ export function AdminPortalView({
 
   const handlePaymentDecision = async (
     payment: AdminPaymentRecord,
-    decision: 'approve' | 'reject' | 'refund' | 'cancel' | 'chargeback'
+    decision: 'approve' | 'reject' | 'refund' | 'cancel' | 'chargeback',
+    auditNote?: string
   ) => {
     const tok = await getTokenForRequest();
     if (!tok) return;
@@ -769,7 +771,7 @@ export function AdminPortalView({
     setNoticeMessage(null);
     try {
       const action = decision === 'approve' ? 'verify' : decision;
-      const result = await verifyPaymentRequestByAdmin(tok, payment.id, action);
+      const result = await verifyPaymentRequestByAdmin(tok, payment.id, action, auditNote);
       setOverview((prev) => {
         if (!prev) return prev;
         const nextPayments = result.payment
@@ -1083,6 +1085,19 @@ export function AdminPortalView({
                   {pendingPaymentsCount} pending
                 </span>
               )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'readiness'}
+              onClick={() => setTab('readiness')}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                tab === 'readiness'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900'
+              }`}
+            >
+              <span>System Readiness</span>
             </button>
           </div>
 
@@ -2395,6 +2410,11 @@ export function AdminPortalView({
                   onMarkPaidOut={handleTogglePayoutStatus}
                   onPaymentDecision={handlePaymentDecision}
                 />
+              )}
+
+              {/* TAB 5: SYSTEM READINESS CHECKLIST */}
+              {tab === 'readiness' && (
+                <AdminReadinessPanel adminToken={resolvedToken || adminToken} />
               )}
             </>
           )}

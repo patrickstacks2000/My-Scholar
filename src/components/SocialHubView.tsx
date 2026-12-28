@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Ban,
   BookOpen,
   CheckCircle2,
   ExternalLink,
@@ -42,7 +43,10 @@ import {
   type DirectoryProfile,
   type PeerConnection,
 } from '../lib/supabase';
-import { usePeerConnectionsStore } from '../stores/usePeerConnectionsStore';
+import {
+  DISCOVERABLE_LIMIT,
+  usePeerConnectionsStore,
+} from '../stores/usePeerConnectionsStore';
 import {
   derivePeerRelationshipStatus,
   type PeerRelationshipStatus,
@@ -86,18 +90,29 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
   const storeUserId = usePeerConnectionsStore((s) => s.currentUserId);
   const discoverableUsers = usePeerConnectionsStore((s) => s.discoverableUsers);
   const discoverableLoading = usePeerConnectionsStore((s) => s.discoverableLoading);
+  const discoverableLoadingMore = usePeerConnectionsStore((s) => s.discoverableLoadingMore);
+  const discoverableHasMore = usePeerConnectionsStore((s) => s.discoverableHasMore);
   const bindPeerUser = usePeerConnectionsStore((s) => s.bindUser);
   const refreshPeerStore = usePeerConnectionsStore((s) => s.refreshAll);
   const refreshDiscoverable = usePeerConnectionsStore((s) => s.refreshDiscoverable);
+  const loadMoreDiscoverable = usePeerConnectionsStore((s) => s.loadMoreDiscoverable);
   const sendPeerRequestViaStore = usePeerConnectionsStore((s) => s.sendRequestById);
   const acceptPeerRequestViaStore = usePeerConnectionsStore((s) => s.acceptRequest);
   const declinePeerRequestViaStore = usePeerConnectionsStore((s) => s.declineRequest);
   const [directorySubTab, setDirectorySubTab] = useState<'friends' | 'find'>('friends');
   const [directorySearch, setDirectorySearch] = useState('');
   const [peerActionId, setPeerActionId] = useState<string | null>(null);
+  const [blockedUserIds, setBlockedUserIds] = useState<Record<string, boolean>>({});
+  const [reportingUser, setReportingUser] = useState<{ id: string; username: string } | null>(null);
+  const [reportUserReason, setReportUserReason] = useState('');
+  const [submittingUserReport, setSubmittingUserReport] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [feedHasMore, setFeedHasMore] = useState(false);
+  const [loadingMoreFeed, setLoadingMoreFeed] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
+
+  const FEED_PAGE_SIZE = 20;
 
   // Filters
   const [postTypeFilter, setPostTypeFilter] = useState<PostTypeFilter>('all');
@@ -137,6 +152,25 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
       profile.lecturer_verified === true &&
       profile.verification_status === 'approved');
 
+  const syncDmUnreadBadge = async () => {
+    try {
+      const token = await getSocialHubAccessToken();
+      if (!token) return;
+      const res = await fetch('/api/social/dm/threads', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const payload = (await res.json().catch(() => ({}))) as { totalUnread?: number };
+      const unread = Number(payload.totalUnread) || 0;
+      setDmUnreadCount(unread);
+      window.dispatchEvent(
+        new CustomEvent('myscholar:dm-unread-updated', { detail: { totalUnread: unread } })
+      );
+    } catch {
+      // Ignore silent DM unread badge check failures
+    }
+  };
+
   const loadData = async () => {
     setLoading(true);
     setErrorMessage(null);
@@ -146,21 +180,64 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
           ? refreshPeerStore()
           : bindPeerUser(profile.id)
         : Promise.resolve();
-      const [postRows, groupRows, directoryRows] = await Promise.all([
-        fetchSocialPosts().catch(() => []),
+      const blocksTask = isQueryableUserUuid(profile.id)
+        ? supabase
+            .from('dm_blocks')
+            .select('blocked_id')
+            .eq('blocker_id', profile.id)
+        : Promise.resolve({ data: [], error: null });
+
+      const [postRows, groupRows, directoryRows, blocksRes] = await Promise.all([
+        fetchSocialPosts({ limit: FEED_PAGE_SIZE }).catch(() => []),
         fetchStudyGroups(profile.id).catch(() => []),
         fetchDirectoryProfiles(profile.id).catch(() => []),
+        blocksTask,
         peerSyncTask.catch(() => undefined),
       ]);
       setPosts(postRows);
+      setFeedHasMore(postRows.length >= FEED_PAGE_SIZE);
       setStudyGroups(groupRows);
       setPeers(directoryRows);
+      if (!blocksRes.error && Array.isArray(blocksRes.data)) {
+        const nextBlocked: Record<string, boolean> = {};
+        for (const row of blocksRes.data as Array<{ blocked_id?: string | null }>) {
+          if (row.blocked_id) nextBlocked[String(row.blocked_id)] = true;
+        }
+        setBlockedUserIds(nextBlocked);
+      }
+      void syncDmUnreadBadge();
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load Social Hub data.'
       );
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleLoadMoreFeed = async () => {
+    if (loadingMoreFeed || !feedHasMore || posts.length === 0) return;
+    const oldest = posts[posts.length - 1]?.created_at;
+    if (!oldest) {
+      setFeedHasMore(false);
+      return;
+    }
+    setLoadingMoreFeed(true);
+    try {
+      const olderRows = await fetchSocialPosts({
+        limit: FEED_PAGE_SIZE,
+        beforeCreatedAt: oldest,
+      });
+      setPosts((prev) => {
+        const existing = new Set(prev.map((p) => p.id));
+        const filtered = olderRows.filter((row) => !existing.has(row.id));
+        return [...prev, ...filtered];
+      });
+      setFeedHasMore(olderRows.length >= FEED_PAGE_SIZE);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to load older posts.');
+    } finally {
+      setLoadingMoreFeed(false);
     }
   };
 
@@ -290,6 +367,70 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
       setErrorMessage(err instanceof Error ? err.message : 'Unable to update peer request.');
     } finally {
       setPeerActionId(null);
+    }
+  };
+
+  const handleToggleBlockPeer = async (targetUserId: string, label: string) => {
+    const currentlyBlocked = Boolean(blockedUserIds[targetUserId]);
+    const action = currentlyBlocked ? 'unblock' : 'block';
+    setPeerActionId(targetUserId);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const token = await getSocialHubAccessToken();
+      if (!token) throw new Error('Sign in again to update safety controls.');
+      const res = await fetch('/api/social/dm/block', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ targetUserId, action }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) throw new Error(payload.error || 'Unable to update block setting.');
+      setBlockedUserIds((prev) => ({ ...prev, [targetUserId]: action === 'block' }));
+      setNoticeMessage(action === 'block' ? `Blocked @${label}.` : `Unblocked @${label}.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to update block setting.');
+    } finally {
+      setPeerActionId(null);
+    }
+  };
+
+  const handleSubmitUserReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reportingUser || submittingUserReport) return;
+    const reason = reportUserReason.trim();
+    if (reason.length < 3 || reason.length > 500) {
+      setErrorMessage('Please enter a brief report reason (3–500 characters).');
+      return;
+    }
+    setSubmittingUserReport(true);
+    setErrorMessage(null);
+    try {
+      const token = await getSocialHubAccessToken();
+      if (!token) throw new Error('Sign in again to submit a safety report.');
+      const res = await fetch('/api/social/dm/report', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          reportedUserId: reportingUser.id,
+          reason,
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) throw new Error(payload.error || 'Unable to submit report.');
+      setNoticeMessage(`Report submitted for @${reportingUser.username}.`);
+      setReportingUser(null);
+      setReportUserReason('');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to submit user report.');
+    } finally {
+      setSubmittingUserReport(false);
     }
   };
 
@@ -747,10 +888,17 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                               @{author?.username ?? 'scholar'}
                             </span>
                             {isLecturerAuthor ? (
-                              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs font-medium text-emerald-800">
-                                <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                                <span>Verified Lecturer</span>
-                              </span>
+                              author?.lecturer_verified === true ||
+                              author?.verification_status === 'approved' ? (
+                                <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs font-medium text-emerald-800">
+                                  <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                                  <span>Verified Lecturer</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 text-xs font-medium text-amber-800">
+                                  Lecturer (Pending Review)
+                                </span>
+                              )
                             ) : (
                               <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200 px-2 py-0.5 text-xs font-medium text-slate-700">
                                 Student
@@ -1004,6 +1152,19 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                   </article>
                 );
               })}
+              {feedHasMore && (
+                <div className="flex justify-center pt-2">
+                  <button
+                    type="button"
+                    disabled={loadingMoreFeed}
+                    onClick={() => void handleLoadMoreFeed()}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-5 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    {loadingMoreFeed && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                    <span>{loadingMoreFeed ? 'Loading older posts…' : 'Load Older Posts'}</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1375,7 +1536,7 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
                           <button
                             type="button"
                             onClick={() => {
@@ -1394,6 +1555,31 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                           >
                             <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>Share</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={peerActionId === peer.id}
+                            onClick={() => void handleToggleBlockPeer(peer.id, peer.username)}
+                            title={blockedUserIds[peer.id] ? 'Unblock peer' : 'Block peer'}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors ${
+                              blockedUserIds[peer.id]
+                                ? 'border-red-300 bg-red-50 text-red-700 hover:bg-red-100'
+                                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                            }`}
+                          >
+                            <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{blockedUserIds[peer.id] ? 'Blocked' : 'Block'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReportUserReason('');
+                              setReportingUser({ id: peer.id, username: peer.username });
+                            }}
+                            title={`Report @${peer.username}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-600 hover:border-red-200 hover:bg-red-50 hover:text-red-700"
+                          >
+                            <Flag className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
                         </div>
                       </div>
@@ -1431,6 +1617,7 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                 return (
                   <div
                     key={user.id}
+                    data-testid="discoverable-user"
                     className="bg-white border border-slate-200 rounded-xl p-5 flex items-center justify-between gap-4 shadow-xs"
                   >
                     <div className="flex items-center gap-3 min-w-0">
@@ -1470,24 +1657,67 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={busy || Boolean(blockedUserIds[user.id])}
                         onClick={() => void handleSendPeerRequest(user.id)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[#1E3A5F] px-3 py-2 text-xs font-semibold text-white hover:bg-[#162C49] disabled:opacity-60 whitespace-nowrap"
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#1E3A5F] px-3 py-2 text-xs font-semibold text-white hover:bg-[#162C49] disabled:opacity-50 whitespace-nowrap"
                       >
                         {busy ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                         ) : (
                           <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
                         )}
-                        <span>Add Peer</span>
+                        <span>{blockedUserIds[user.id] ? 'Blocked' : 'Add Peer'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleToggleBlockPeer(user.id, user.username)}
+                        title={blockedUserIds[user.id] ? 'Unblock user' : 'Block user'}
+                        className={`inline-flex items-center justify-center rounded-lg border p-2 text-xs transition-colors ${
+                          blockedUserIds[user.id]
+                            ? 'border-red-300 bg-red-50 text-red-700 hover:bg-red-100'
+                            : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+                        }`}
+                      >
+                        <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReportUserReason('');
+                          setReportingUser({ id: user.id, username: user.username });
+                        }}
+                        title={`Report @${user.username}`}
+                        className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-2 text-xs text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-700 transition-colors"
+                      >
+                        <Flag className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
                     </div>
                   </div>
                 );
               })}
+
+              <div className="md:col-span-2 flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-slate-200">
+                <p className="text-xs text-slate-500">
+                  Showing {discoverableUsers.length} members ({DISCOVERABLE_LIMIT} per page)
+                </p>
+                {discoverableHasMore && (
+                  <button
+                    type="button"
+                    disabled={discoverableLoadingMore}
+                    onClick={() => void loadMoreDiscoverable()}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    {discoverableLoadingMore && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    )}
+                    <span>{discoverableLoadingMore ? 'Loading more…' : 'Load More Members'}</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -1756,6 +1986,62 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                 >
                   {submittingGroup && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
                   <span>Create Group</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {reportingUser && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="report-user-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60"
+        >
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 id="report-user-title" className="font-display text-base font-semibold text-slate-900">
+                Report @{reportingUser.username}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setReportingUser(null)}
+                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSubmitUserReport} className="p-6 space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Reason for report
+                </label>
+                <textarea
+                  rows={3}
+                  value={reportUserReason}
+                  onChange={(e) => setReportUserReason(e.target.value)}
+                  placeholder="Describe spam, impersonation, or unsafe behaviour..."
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                  required
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReportingUser(null)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingUserReport}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-60"
+                >
+                  {submittingUserReport && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                  <span>Submit Report</span>
                 </button>
               </div>
             </form>

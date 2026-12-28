@@ -148,6 +148,11 @@ export function SocialHubInbox({
         setTotalUnread(unread);
         totalUnreadRef.current = unread;
         onUnreadChange?.(unread);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('myscholar:dm-unread-updated', { detail: { totalUnread: unread } })
+          );
+        }
 
         if (selectId && rows.some((thread) => thread.id === selectId)) {
           setSelectedThreadId(selectId);
@@ -206,6 +211,11 @@ export function SocialHubInbox({
           totalUnreadRef.current = nextUnread;
           setTotalUnread(nextUnread);
           onUnreadChange?.(nextUnread);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('myscholar:dm-unread-updated', { detail: { totalUnread: nextUnread } })
+            );
+          }
         }
       } catch (error) {
         setErrorMessage(error instanceof Error ? error.message : 'Unable to load this conversation.');

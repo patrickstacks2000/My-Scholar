@@ -25,11 +25,11 @@
       }
       .card {
         width: 100%;
-        max-width: 420px;
+        max-width: 460px;
         background: #ffffff;
         border: 1px solid #e2e8f0;
         border-radius: 16px;
-        padding: 36px 28px;
+        padding: 32px 24px;
         text-align: center;
         box-shadow: 0 10px 25px -10px rgba(15, 23, 42, 0.08);
       }
@@ -52,7 +52,7 @@
         color: #0f172a;
       }
       p {
-        margin: 0 0 24px;
+        margin: 0 0 20px;
         font-size: 14px;
         line-height: 1.55;
         color: #475569;
@@ -74,6 +74,48 @@
       }
       button:hover {
         background: #162c49;
+      }
+      .saved-wrap {
+        margin-top: 22px;
+        text-align: left;
+        border-top: 1px solid #e2e8f0;
+        padding-top: 16px;
+      }
+      .saved-title {
+        font-size: 12px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: #64748b;
+        margin: 0 0 10px;
+      }
+      .saved-list {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .saved-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 10px 12px;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        background: #f8fafc;
+        font-size: 13px;
+      }
+      .saved-item a {
+        color: #1e3a5f;
+        font-weight: 600;
+        text-decoration: none;
+        white-space: nowrap;
+      }
+      .saved-item a:hover {
+        text-decoration: underline;
       }
       .hint {
         margin: 16px 0 0;
@@ -97,10 +139,47 @@
       </div>
       <h1>You're currently offline</h1>
       <p>
-        My Scholar needs an internet connection to sign in, sync your study materials, and load lectures. Reconnect and try again.
+        My Scholar needs an internet connection to sync new materials and live lectures. Reconnect to continue, or open a saved document below.
       </p>
       <button type="button" onclick="window.location.reload()">Try Again</button>
-      <p class="hint">Your session and saved data stay safe on your device.</p>
+      <div id="saved-wrap" class="saved-wrap" style="display:none;">
+        <div class="saved-title">Saved Offline Materials</div>
+        <ul id="saved-list" class="saved-list"></ul>
+      </div>
+      <p class="hint">Your session and saved files remain stored on your device.</p>
     </main>
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('myscholar_offline_resources_v1');
+          if (!raw) return;
+          var parsed = JSON.parse(raw);
+          var entries = Object.values(parsed || {});
+          if (!entries.length) return;
+          var wrap = document.getElementById('saved-wrap');
+          var list = document.getElementById('saved-list');
+          if (!wrap || !list) return;
+          wrap.style.display = 'block';
+          entries.slice(0, 6).forEach(function (item) {
+            if (!item || !item.url || !item.title) return;
+            var li = document.createElement('li');
+            li.className = 'saved-item';
+            var label = document.createElement('span');
+            label.textContent = (item.courseCode ? item.courseCode + ' · ' : '') + item.title;
+            label.style.overflow = 'hidden';
+            label.style.textOverflow = 'ellipsis';
+            label.style.whiteSpace = 'nowrap';
+            var link = document.createElement('a');
+            link.href = item.url;
+            link.textContent = 'Open';
+            li.appendChild(label);
+            li.appendChild(link);
+            list.appendChild(li);
+          });
+        } catch (e) {
+          // Ignore offline storage read errors
+        }
+      })();
+    </script>
   </body>
 </html>

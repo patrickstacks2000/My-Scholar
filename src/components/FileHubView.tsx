@@ -1,6 +1,9 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Bookmark,
+  Check,
+  CloudDownload,
   Download,
   ExternalLink,
   File as FileIcon,
@@ -11,19 +14,24 @@ import {
   Link2,
   Loader2,
   Lock,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
+  Trash2,
+  WifiOff,
   X,
 } from 'lucide-react';
 import {
   ResourceEntitlementError,
+  deleteOwnStudyResource,
   fetchHubResources,
   fetchInstitutionsAndPrograms,
   fetchMyContributedResources,
   fetchResourceSignedAccess,
   getSupabaseAccessToken,
+  updateOwnStudyResource,
 } from '../lib/supabase';
 import {
   canContributeToHub,
@@ -50,14 +58,30 @@ import {
   classifyFileHubSearchError,
   filterFileHubResources,
   getCategoriesForContentType,
+  isLocallyUploadedResource,
   searchFileHubLive,
   type ClassifiedFileHubSearchError,
   type FileHubContentTypeFilter,
   type OpenAlexPaper,
   type OpenLibraryBook,
 } from '../utils/fileHubSearch';
+import {
+  canUserManageResource,
+  loadBookmarkedResourceIds,
+  loadCachedBookmarkMeta,
+  toggleBookmarkedResource,
+} from '../utils/bookmarks';
 import { formatFileSize } from '../utils/kuzipa';
+import {
+  cacheStudyResourceOffline,
+  getOfflineCachedBlobUrl,
+  getOfflineCachedResourceMap,
+  removeOfflineCachedResource,
+  type OfflineCachedResourceMeta,
+} from '../utils/offlineResources';
+import { notifyMeaningfulActionForPush } from '../utils/pushNotifications';
 import { GeneralPaymentRequestForm } from './GeneralPaymentRequestForm';
+import { EditResourceModal } from './EditResourceModal';
 
 const UploadResourceModal = lazy(() =>
   import('./UploadResourceModal').then((m) => ({ default: m.UploadResourceModal }))
@@ -65,9 +89,11 @@ const UploadResourceModal = lazy(() =>
 
 interface FileHubViewProps {
   profile: Profile;
+  adminToken?: string | null;
 }
 
 const DEFAULT_ACADEMIC_YEARS = [2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018];
+const FILE_HUB_PAGE_SIZE = 24;
 
 function renderAttachmentIcon(att: ResourceAttachment) {
   if (att.is_external) {
@@ -86,7 +112,7 @@ function renderAttachmentIcon(att: ResourceAttachment) {
   return <FileIcon className="h-4 w-4 text-slate-600 shrink-0" aria-hidden="true" />;
 }
 
-export function FileHubView({ profile }: FileHubViewProps) {
+export function FileHubView({ profile, adminToken }: FileHubViewProps) {
   const [files, setFiles] = useState<Resource[]>([]);
   const [myContributions, setMyContributions] = useState<Resource[]>([]);
   const [institutions, setInstitutions] = useState<Institution[]>([]);
@@ -101,6 +127,21 @@ export function FileHubView({ profile }: FileHubViewProps) {
   const [courseCodeFilter, setCourseCodeFilter] = useState('');
   const [yearFilter, setYearFilter] = useState('all');
   const [onlyMyCourses, setOnlyMyCourses] = useState(false);
+  const [onlySaved, setOnlySaved] = useState(false);
+  const [onlyOffline, setOnlyOffline] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(FILE_HUB_PAGE_SIZE);
+  const [offlineMap, setOfflineMap] = useState<Record<string, OfflineCachedResourceMeta>>(() =>
+    getOfflineCachedResourceMap()
+  );
+  const [cachingResourceId, setCachingResourceId] = useState<string | null>(null);
+  const [bookmarkedIds, setBookmarkedIds] = useState<string[]>(() =>
+    loadBookmarkedResourceIds(profile.id)
+  );
+  const [editingResource, setEditingResource] = useState<Resource | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const [uploadOpen, setUploadOpen] = useState(false);
 
@@ -240,6 +281,17 @@ export function FileHubView({ profile }: FileHubViewProps) {
   };
 
   useEffect(() => {
+    setBookmarkedIds(loadBookmarkedResourceIds(profile.id));
+  }, [profile.id]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncOffline = () => setOfflineMap(getOfflineCachedResourceMap());
+    window.addEventListener('myscholar:offline-cache-updated', syncOffline);
+    return () => window.removeEventListener('myscholar:offline-cache-updated', syncOffline);
+  }, []);
+
+  useEffect(() => {
     loadFiles();
   }, [profile.id, profile.program_id, profile.subscription_tier]);
 
@@ -254,6 +306,10 @@ export function FileHubView({ profile }: FileHubViewProps) {
     window.addEventListener('myscholar:resources-updated', handleResourcesUpdated);
     return () => window.removeEventListener('myscholar:resources-updated', handleResourcesUpdated);
   }, [profile.id, profile.program_id, profile.subscription_tier]);
+
+  useEffect(() => {
+    setVisibleCount(FILE_HUB_PAGE_SIZE);
+  }, [search, contentTypeFilter, categoryFilter, courseCodeFilter, yearFilter, onlyMyCourses, onlySaved, onlyOffline]);
 
   useEffect(() => {
     if (searchDebounceRef.current !== null) {
@@ -303,7 +359,65 @@ export function FileHubView({ profile }: FileHubViewProps) {
     };
   }, []);
 
-  const visibleScopeFiles = useMemo(() => filterRealResourcesOnly(files), [files]);
+  const visibleScopeFiles = useMemo(() => {
+    const live = filterRealResourcesOnly(files);
+    if (!onlySaved && !onlyOffline) return live;
+    // Include cached offline metadata for bookmarked or offline-cached files if the network fetch failed or excluded them
+    const liveIds = new Set(live.map((item) => item.id));
+    const cachedMeta = loadCachedBookmarkMeta(profile.id);
+    const offlineSaved: Resource[] = [];
+    for (const id of bookmarkedIds) {
+      if (liveIds.has(id)) continue;
+      const meta = cachedMeta[id];
+      if (!meta || meta.hub_type !== 'file') continue;
+      liveIds.add(meta.id);
+      offlineSaved.push({
+        id: meta.id,
+        title: meta.title,
+        hub_type: 'file',
+        course_code: meta.course_code,
+        category: meta.category,
+        academic_year: meta.academic_year,
+        media_url: meta.media_url,
+        external_url: meta.external_url ?? null,
+        source_type: meta.source_type ?? null,
+        thumbnail_url: null,
+        duration_seconds: null,
+        program_id: null,
+        institution_id: null,
+        created_at: meta.saved_at,
+      });
+    }
+    for (const meta of Object.values(offlineMap)) {
+      if (liveIds.has(meta.id)) continue;
+      liveIds.add(meta.id);
+      offlineSaved.push({
+        id: meta.id,
+        title: meta.title,
+        hub_type: 'file',
+        course_code: meta.courseCode ?? null,
+        category: meta.category ?? 'lecture_notes',
+        academic_year: null,
+        media_url: meta.url,
+        external_url: null,
+        source_type: 'uploaded_file',
+        thumbnail_url: null,
+        duration_seconds: null,
+        program_id: null,
+        institution_id: null,
+        created_at: meta.savedAt,
+      });
+    }
+    return [...live, ...offlineSaved];
+  }, [files, onlySaved, onlyOffline, bookmarkedIds, offlineMap, profile.id]);
+
+  const savedFileCount = useMemo(() => {
+    const cachedMeta = loadCachedBookmarkMeta(profile.id);
+    const fileIds = new Set(filterRealResourcesOnly(files).map((f) => f.id));
+    return bookmarkedIds.filter((id) => fileIds.has(id) || cachedMeta[id]?.hub_type === 'file').length;
+  }, [files, bookmarkedIds, profile.id]);
+
+  const offlineFileCount = useMemo(() => Object.keys(offlineMap).length, [offlineMap]);
 
   const categoriesForDropdown = useMemo(() => {
     const base = getCategoriesForContentType(contentTypeFilter);
@@ -332,6 +446,7 @@ export function FileHubView({ profile }: FileHubViewProps) {
   }, [visibleScopeFiles]);
 
   const filteredFiles = useMemo(() => {
+    const bookmarkedSet = new Set(bookmarkedIds);
     const base = filterFileHubResources(visibleScopeFiles, institutions, {
       search,
       contentType: contentTypeFilter,
@@ -343,10 +458,14 @@ export function FileHubView({ profile }: FileHubViewProps) {
       profile,
       savedCourses,
     });
-    if (!onlyMyCourses || savedCourses.length === 0) {
-      return base;
-    }
-    return base.filter((item) => resourceMatchesSavedCourses(item, savedCourses));
+    return base.filter((item) => {
+      if (onlySaved && !bookmarkedSet.has(item.id)) return false;
+      if (onlyOffline && !offlineMap[item.id]) return false;
+      if (onlyMyCourses && savedCourses.length > 0 && !resourceMatchesSavedCourses(item, savedCourses)) {
+        return false;
+      }
+      return true;
+    });
   }, [
     visibleScopeFiles,
     institutions,
@@ -356,6 +475,10 @@ export function FileHubView({ profile }: FileHubViewProps) {
     courseCodeFilter,
     yearFilter,
     onlyMyCourses,
+    onlySaved,
+    onlyOffline,
+    offlineMap,
+    bookmarkedIds,
     savedCourses,
     profile,
   ]);
@@ -382,7 +505,9 @@ export function FileHubView({ profile }: FileHubViewProps) {
       categoryFilter !== 'all' ||
       courseCodeFilter.trim() ||
       yearFilter !== 'all' ||
-      onlyMyCourses
+      onlyMyCourses ||
+      onlySaved ||
+      onlyOffline
   );
 
   const resetFilters = () => {
@@ -392,11 +517,101 @@ export function FileHubView({ profile }: FileHubViewProps) {
     setCourseCodeFilter('');
     setYearFilter('all');
     setOnlyMyCourses(false);
+    setOnlySaved(false);
+    setOnlyOffline(false);
+  };
+
+  const handleToggleBookmark = (item: Resource) => {
+    const wasSaved = bookmarkedIds.includes(item.id);
+    const next = toggleBookmarkedResource(profile.id, item);
+    setBookmarkedIds(next.ids);
+    if (!wasSaved) {
+      notifyMeaningfulActionForPush('saved study materials & exam prep');
+    }
+  };
+
+  const handleToggleOfflineCache = async (item: Resource, attachmentUrl?: string | null) => {
+    if (cachingResourceId === item.id) return;
+    if (offlineMap[item.id]) {
+      await removeOfflineCachedResource(item.id, attachmentUrl);
+      setOfflineMap(getOfflineCachedResourceMap());
+      setAccessNotice(`Removed "${item.title}" from offline device storage.`);
+      return;
+    }
+    if (!attachmentUrl) {
+      setErrorMessage('No downloadable file URL is attached to this material.');
+      return;
+    }
+    setCachingResourceId(item.id);
+    setErrorMessage(null);
+    const res = await cacheStudyResourceOffline({
+      id: item.id,
+      title: item.title,
+      courseCode: item.course_code,
+      category: item.category,
+      url: attachmentUrl,
+    });
+    setCachingResourceId(null);
+    setOfflineMap(getOfflineCachedResourceMap());
+    if (res.ok) {
+      setAccessNotice(`Saved "${item.title}" for offline reading.`);
+      notifyMeaningfulActionForPush('offline study materials');
+    } else if (res.error) {
+      setErrorMessage(res.error);
+    }
+  };
+
+  const handleSaveEdit = async (payload: {
+    title: string;
+    course_code: string;
+    category: string;
+    academic_year: number | null;
+  }) => {
+    if (!editingResource) return;
+    setSavingEdit(true);
+    setEditError(null);
+    try {
+      const updated = await updateOwnStudyResource(editingResource.id, payload, {
+        adminToken: profile.role === 'admin' ? adminToken : null,
+      });
+      setFiles((prev) =>
+        prev.map((row) => (row.id === updated.id ? { ...row, ...updated } : row))
+      );
+      setEditingResource(null);
+      setAccessNotice('Material details updated.');
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Unable to save changes.');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleConfirmDelete = async (resourceId: string) => {
+    setDeletingId(resourceId);
+    setErrorMessage(null);
+    try {
+      await deleteOwnStudyResource(resourceId, {
+        adminToken: profile.role === 'admin' ? adminToken : null,
+      });
+      setFiles((prev) => prev.filter((row) => row.id !== resourceId));
+      setMyContributions((prev) => prev.filter((row) => row.id !== resourceId));
+      setConfirmDeleteId(null);
+      setAccessNotice('Material removed from File Hub.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to delete material.');
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   const displayCards = useMemo(
     () => expandSeparateResourceCards(filteredFiles),
     [filteredFiles]
+  );
+
+  const visibleCards = useMemo(
+    () => displayCards.slice(0, visibleCount),
+    [displayCards, visibleCount]
   );
 
   const viewerAttachments = useMemo(
@@ -438,6 +653,18 @@ export function FileHubView({ profile }: FileHubViewProps) {
         setCheckingAccessId(null);
       }
       return;
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine && offlineMap[resource.id]?.url) {
+      const cachedBlobUrl = await getOfflineCachedBlobUrl(offlineMap[resource.id].url);
+      if (cachedBlobUrl) {
+        setViewerResource({
+          ...resource,
+          media_url: cachedBlobUrl,
+        });
+        setActiveAttachmentIndex(0);
+        return;
+      }
     }
 
     setViewerResource(resource);
@@ -512,30 +739,61 @@ export function FileHubView({ profile }: FileHubViewProps) {
         aria-label="Filter File Hub materials"
         className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
       >
-        <div
-          role="tablist"
-          aria-label="File Hub content types"
-          className="flex flex-wrap gap-1.5 p-1 bg-slate-100 rounded-xl w-fit"
-        >
-          {FILE_HUB_CONTENT_TYPES.map((ct) => {
-            const active = contentTypeFilter === ct.id;
-            return (
-              <button
-                key={ct.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => handleContentTypeChange(ct.id)}
-                className={`px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-                  active
-                    ? 'bg-[#1E3A5F] text-white shadow-xs'
-                    : 'text-slate-700 hover:text-slate-900 hover:bg-white/60'
-                }`}
-              >
-                {ct.label}
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div
+            role="tablist"
+            aria-label="File Hub content types"
+            className="flex items-center gap-1.5 p-1 bg-slate-100 rounded-xl max-w-full overflow-x-auto"
+          >
+            {FILE_HUB_CONTENT_TYPES.map((ct) => {
+              const active = contentTypeFilter === ct.id;
+              return (
+                <button
+                  key={ct.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => handleContentTypeChange(ct.id)}
+                  className={`px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-[#1E3A5F] text-white shadow-xs'
+                      : 'text-slate-700 hover:text-slate-900 hover:bg-white/60'
+                  }`}
+                >
+                  {ct.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-pressed={onlySaved}
+              onClick={() => setOnlySaved((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                onlySaved
+                  ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Bookmark className={`h-3.5 w-3.5 ${onlySaved ? 'fill-current' : ''}`} aria-hidden="true" />
+              <span>Saved ({savedFileCount})</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={onlyOffline}
+              onClick={() => setOnlyOffline((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                onlyOffline
+                  ? 'border-emerald-700 bg-emerald-700 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Offline ({offlineFileCount})</span>
+            </button>
+          </div>
         </div>
 
         <form onSubmit={handleSearchSubmit} className="flex flex-col sm:flex-row gap-3">
@@ -865,12 +1123,12 @@ export function FileHubView({ profile }: FileHubViewProps) {
                 <p className="text-sm font-medium text-slate-900">
                   {hasActiveFilters || search.trim() || courseCodeFilter.trim()
                     ? 'No matching items found for this search'
-                    : 'No papers uploaded for your courses yet'}
+                    : 'No study materials uploaded yet'}
                 </p>
                 <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
                   {hasActiveFilters || search.trim() || courseCodeFilter.trim()
                     ? 'Try a different topic or course code, or contribute a document link.'
-                    : 'Search a course code or upload a paper to get started.'}
+                    : 'Upload a file or add a study link to share with students.'}
                 </p>
                 {canContribute && (
                   <div className="mt-4">
@@ -891,10 +1149,15 @@ export function FileHubView({ profile }: FileHubViewProps) {
               </div>
             ) : (
             <div className="divide-y divide-slate-100">
-              {displayCards.map((card) => {
+              {visibleCards.map((card) => {
                 const file = card.resource;
                 const primaryAttachment = card.attachment;
                 const showBundleDrawer = card.isBundle && card.bundleFileCount > 1;
+                const isLocalUpload = isLocallyUploadedResource(file);
+                const isSaved = bookmarkedIds.includes(file.id);
+                const isOfflineCached = Boolean(offlineMap[file.id]);
+                const canManage = canUserManageResource(file, profile);
+                const isConfirmingDelete = confirmDeleteId === file.id;
 
                 const metaParts: string[] = [];
                 if (file.course_code?.trim()) {
@@ -920,6 +1183,17 @@ export function FileHubView({ profile }: FileHubViewProps) {
                         <h3 className="text-sm sm:text-base font-medium text-slate-900 leading-snug break-words">
                           {file.title}
                         </h3>
+                        {isLocalUpload ? (
+                          <span className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-900 shrink-0">
+                            <FileText className="h-3 w-3" aria-hidden="true" />
+                            <span>Uploaded File</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900 shrink-0">
+                            <Link2 className="h-3 w-3" aria-hidden="true" />
+                            <span>External Link</span>
+                          </span>
+                        )}
                         {file.is_paid && (
                           <span className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-900 shrink-0">
                             <Lock className="h-3 w-3" aria-hidden="true" />
@@ -949,19 +1223,62 @@ export function FileHubView({ profile }: FileHubViewProps) {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        aria-label={isSaved ? `Remove ${file.title} from saved` : `Save ${file.title}`}
+                        aria-pressed={isSaved}
+                        title={isSaved ? 'Saved for quick revisit' : 'Save for quick revisit'}
+                        onClick={() => handleToggleBookmark(file)}
+                        className={`inline-flex items-center justify-center rounded-lg border p-2 transition-colors ${
+                          isSaved
+                            ? 'border-[#1E3A5F] bg-[#1E3A5F]/10 text-[#1E3A5F]'
+                            : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+                        }`}
+                      >
+                        <Bookmark className={`h-3.5 w-3.5 ${isSaved ? 'fill-current' : ''}`} aria-hidden="true" />
+                      </button>
+
+                      {isLocalUpload && primaryAttachment && !file.is_paid && (
+                        <button
+                          type="button"
+                          disabled={cachingResourceId === file.id}
+                          aria-pressed={isOfflineCached}
+                          title={
+                            isOfflineCached
+                              ? 'Saved in browser cache for offline reading'
+                              : 'Save file to device cache for offline reading'
+                          }
+                          onClick={() => void handleToggleOfflineCache(file, primaryAttachment.url)}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                            isOfflineCached
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                          }`}
+                        >
+                          {cachingResourceId === file.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : isOfflineCached ? (
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <CloudDownload className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>{isOfflineCached ? 'Offline Ready' : 'Save Offline'}</span>
+                        </button>
+                      )}
+
                       {primaryAttachment && !file.is_paid && (
                         <a
                           href={primaryAttachment.url}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap"
                         >
-                          {showBundleDrawer ? (
+                          {showBundleDrawer || !isLocalUpload ? (
                             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                           ) : (
                             <Download className="h-3.5 w-3.5" aria-hidden="true" />
                           )}
-                          <span>{showBundleDrawer ? 'Open Link' : 'Open / Download'}</span>
+                          <span>{showBundleDrawer || !isLocalUpload ? 'Open Link' : 'Open / Download'}</span>
                         </a>
                       )}
                       {(primaryAttachment || showBundleDrawer || file.is_paid) && (
@@ -969,7 +1286,7 @@ export function FileHubView({ profile }: FileHubViewProps) {
                           type="button"
                           disabled={checkingAccessId === file.id}
                           onClick={() => openViewer(file)}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
                             file.is_paid
                               ? 'bg-[#1E3A5F] text-white hover:bg-[#162C49]'
                               : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
@@ -991,6 +1308,56 @@ export function FileHubView({ profile }: FileHubViewProps) {
                           </span>
                         </button>
                       )}
+
+                      {canManage && !isConfirmingDelete && (
+                        <>
+                          <button
+                            type="button"
+                            aria-label={`Edit ${file.title}`}
+                            title="Edit details"
+                            onClick={() => {
+                              setEditError(null);
+                              setEditingResource(file);
+                            }}
+                            className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                          >
+                            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Delete ${file.title}`}
+                            title="Delete item"
+                            onClick={() => setConfirmDeleteId(file.id)}
+                            className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-2 text-slate-600 hover:border-red-200 hover:bg-red-50 hover:text-red-700"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </>
+                      )}
+
+                      {canManage && isConfirmingDelete && (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={deletingId === file.id}
+                            onClick={() => void handleConfirmDelete(file.id)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-60"
+                          >
+                            {deletingId === file.id && (
+                              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                            )}
+                            <span>Delete</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingId === file.id}
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </article>
                 );
@@ -998,6 +1365,21 @@ export function FileHubView({ profile }: FileHubViewProps) {
             </div>
             )}
           </div>
+
+          {displayCards.length > visibleCount && (
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-1">
+              <p className="text-xs text-slate-500">
+                Showing {visibleCards.length} of {displayCards.length} materials
+              </p>
+              <button
+                type="button"
+                onClick={() => setVisibleCount((prev) => prev + FILE_HUB_PAGE_SIZE)}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+              >
+                Show More Materials
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -1405,6 +1787,17 @@ export function FileHubView({ profile }: FileHubViewProps) {
           />
         </Suspense>
       )}
+
+      <EditResourceModal
+        resource={editingResource}
+        categories={categoriesForDropdown}
+        saving={savingEdit}
+        error={editError}
+        onClose={() => {
+          if (!savingEdit) setEditingResource(null);
+        }}
+        onSave={handleSaveEdit}
+      />
     </div>
   );
 }

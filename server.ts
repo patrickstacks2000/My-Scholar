@@ -120,6 +120,9 @@ import videoHubRouter from './server/routes/video-hub.ts';
 import { createLecturerOnboardingRouter } from './server/routes/lecturer-onboarding.ts';
 import { createTuitionBookingsRouter } from './server/routes/tuition-bookings.ts';
 import { compactLecturerAuthMetadata } from './server/lib/lecturerMetadata.ts';
+import notificationsRouter from './server/routes/notifications.ts';
+import telemetryRouter from './server/routes/telemetry.ts';
+import { dispatchTransactionalNotificationAndPush } from './server/lib/notificationsHelper.ts';
 
 const SERVER_FILE_HUB_CACHE_TTL_MS = 5 * 60 * 1000;
 const fileHubSearchServerCache = new Map<
@@ -1127,8 +1130,266 @@ async function startServer() {
   app.use(socialDmRouter);
   app.use(shortCoursesRouter);
   app.use(videoHubRouter);
+  app.use(notificationsRouter);
+  app.use(telemetryRouter);
   app.get('/api/health', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true });
+  });
+
+  app.get('/api/admin/readiness', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req.headers.authorization);
+    if (!auth.valid) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    type CheckStatus = 'pass' | 'warn' | 'fail';
+    interface ReadinessCheck {
+      id: string;
+      category: 'security' | 'database' | 'storage' | 'mobile';
+      label: string;
+      status: CheckStatus;
+      detail: string;
+      fixHint?: string;
+    }
+
+    const checks: ReadinessCheck[] = [];
+    const { key: serverKey, usingServiceRole } = getSupabaseServerKey();
+    const zeroUuid = '00000000-0000-0000-0000-000000000000';
+
+    // 1. Server service-role configuration
+    checks.push({
+      id: 'service_role_key',
+      category: 'security',
+      label: 'Server Service-Role Key',
+      status: usingServiceRole ? 'pass' : 'warn',
+      detail: usingServiceRole
+        ? 'Configured on server for admin reviews, payment RPCs, and storage checks.'
+        : 'Not set on server — some admin actions and storage bucket checks fall back to limited RLS access.',
+      fixHint: usingServiceRole
+        ? undefined
+        : 'Set SUPABASE_SERVICE_ROLE_KEY in your server environment secrets.',
+    });
+
+    // 2. Unauthenticated anon RPC lockdown checks (MUST reject anon callers!)
+    const rpcProbes: ReadonlyArray<{ name: string; body: Record<string, unknown> }> = [
+      {
+        name: 'approve_payment_and_grant_access',
+        body: { p_payment_id: zeroUuid, p_admin_id: 'readiness_probe', p_days: 30 },
+      },
+      {
+        name: 'revoke_entitlements_for_payment',
+        body: { p_payment_id: zeroUuid, p_reason: 'readiness_probe' },
+      },
+      {
+        name: 'activate_subscription_from_payment',
+        body: { p_payment_id: zeroUuid },
+      },
+    ];
+    for (const probe of rpcProbes) {
+      try {
+        const rpcRes = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${probe.name}`, {
+          method: 'POST',
+          headers: {
+            apikey: SUPABASE_PUBLISHABLE_KEY,
+            Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(probe.body),
+        });
+        const bodyText = await rpcRes.text().catch(() => '');
+        const lower = bodyText.toLowerCase();
+        const isDenied =
+          rpcRes.status === 401 ||
+          rpcRes.status === 403 ||
+          lower.includes('permission denied') ||
+          lower.includes('42501') ||
+          lower.includes('pgrst202');
+        checks.push({
+          id: `rpc_lock_${probe.name}`,
+          category: 'security',
+          label: `RPC Lockdown: ${probe.name}`,
+          status: isDenied ? 'pass' : 'fail',
+          detail: isDenied
+            ? `Anon callers blocked (HTTP ${rpcRes.status}).`
+            : `Anon caller reached function body (HTTP ${rpcRes.status}).`,
+          fixHint: isDenied
+            ? undefined
+            : 'Run supabase/migrations/20261228020000_fix_live_p0_rpc_and_signup.sql in Supabase SQL Editor.',
+        });
+      } catch (err) {
+        checks.push({
+          id: `rpc_lock_${probe.name}`,
+          category: 'security',
+          label: `RPC Lockdown: ${probe.name}`,
+          status: 'warn',
+          detail: err instanceof Error ? err.message : 'Unable to probe RPC.',
+        });
+      }
+    }
+
+    // 3. Core table presence check via OpenAPI schema (read-only)
+    const expectedTables = [
+      'profiles',
+      'payments',
+      'subscriptions',
+      'user_entitlements',
+      'resources',
+      'short_course_enrollments',
+      'lecturer_verifications',
+    ];
+    try {
+      const specRes = await fetch(`${SUPABASE_URL}/rest/v1/`, {
+        headers: {
+          apikey: serverKey,
+          Authorization: `Bearer ${serverKey}`,
+          Accept: 'application/openapi+json',
+        },
+      });
+      if (specRes.ok) {
+        const spec = (await specRes.json()) as { definitions?: Record<string, unknown> };
+        const defs = spec.definitions || {};
+        const missing = expectedTables.filter((t) => !defs[t]);
+        const criticalMissing = missing.filter((t) => t !== 'lecturer_verifications');
+        checks.push({
+          id: 'core_tables',
+          category: 'database',
+          label: 'Core Database Tables',
+          status:
+            criticalMissing.length > 0 ? 'fail' : missing.length > 0 ? 'warn' : 'pass',
+          detail:
+            missing.length === 0
+              ? `All ${expectedTables.length} core tables present.`
+              : `Missing table(s): ${missing.join(', ')}.`,
+          fixHint:
+            missing.length > 0
+              ? 'Apply the latest SQL migrations under supabase/migrations/ in Supabase SQL Editor.'
+              : undefined,
+        });
+      } else {
+        checks.push({
+          id: 'core_tables',
+          category: 'database',
+          label: 'Core Database Tables',
+          status: 'warn',
+          detail: `Could not inspect schema (HTTP ${specRes.status}).`,
+        });
+      }
+    } catch (err) {
+      checks.push({
+        id: 'core_tables',
+        category: 'database',
+        label: 'Core Database Tables',
+        status: 'warn',
+        detail: err instanceof Error ? err.message : 'Unable to inspect schema.',
+      });
+    }
+
+    // 4. Storage bucket check for iPhone HEIC/HEIF & 50 MB limit
+    if (usingServiceRole) {
+      try {
+        const bucketRes = await fetch(`${SUPABASE_URL}/storage/v1/bucket/lecturer-credentials`, {
+          headers: {
+            apikey: serverKey,
+            Authorization: `Bearer ${serverKey}`,
+          },
+        });
+        if (bucketRes.ok) {
+          const bucket = (await bucketRes.json()) as {
+            file_size_limit?: number | null;
+            allowed_mime_types?: string[] | null;
+          };
+          const limit = Number(bucket.file_size_limit ?? 0);
+          const mimes = Array.isArray(bucket.allowed_mime_types)
+            ? bucket.allowed_mime_types.map((m) => m.toLowerCase())
+            : [];
+          const hasHeic = mimes.length === 0 || (mimes.includes('image/heic') && mimes.includes('image/heif'));
+          const has50Mb = limit === 0 || limit >= 52428800;
+          const ok = hasHeic && has50Mb;
+          checks.push({
+            id: 'bucket_lecturer_credentials',
+            category: 'storage',
+            label: 'Lecturer Uploads (50 MB & iPhone HEIC)',
+            status: ok ? 'pass' : 'fail',
+            detail: ok
+              ? 'Supports 50 MB and iPhone HEIC/HEIF qualification uploads.'
+              : `Current limit: ${(limit / (1024 * 1024)).toFixed(0)} MB; HEIC/HEIF allowed: ${hasHeic ? 'yes' : 'no'}.`,
+            fixHint: ok
+              ? undefined
+              : 'Run supabase/migrations/20261228020000_fix_live_p0_rpc_and_signup.sql in Supabase SQL Editor.',
+          });
+        } else {
+          checks.push({
+            id: 'bucket_lecturer_credentials',
+            category: 'storage',
+            label: 'Lecturer Uploads (50 MB & iPhone HEIC)',
+            status: 'warn',
+            detail: `Unable to inspect lecturer-credentials bucket (HTTP ${bucketRes.status}).`,
+          });
+        }
+      } catch (err) {
+        checks.push({
+          id: 'bucket_lecturer_credentials',
+          category: 'storage',
+          label: 'Lecturer Uploads (50 MB & iPhone HEIC)',
+          status: 'warn',
+          detail: err instanceof Error ? err.message : 'Storage check failed.',
+        });
+      }
+    } else {
+      checks.push({
+        id: 'bucket_lecturer_credentials',
+        category: 'storage',
+        label: 'Lecturer Uploads (50 MB & iPhone HEIC)',
+        status: 'warn',
+        detail: 'Skipped because SUPABASE_SERVICE_ROLE_KEY is not configured on the server.',
+      });
+    }
+
+    // 5. Android TWA Digital Asset Links file check
+    const assetLinksPath = fs.existsSync(path.resolve(__dirname, 'dist/.well-known/assetlinks.json'))
+      ? path.resolve(__dirname, 'dist/.well-known/assetlinks.json')
+      : path.resolve(__dirname, 'public/.well-known/assetlinks.json');
+    try {
+      const parsed = JSON.parse(fs.readFileSync(assetLinksPath, 'utf8')) as Array<{
+        target?: { package_name?: string; sha256_cert_fingerprints?: string[] };
+      }>;
+      const first = Array.isArray(parsed) ? parsed[0]?.target : undefined;
+      const fpCount = first?.sha256_cert_fingerprints?.length ?? 0;
+      const valid = Boolean(first?.package_name && fpCount > 0);
+      checks.push({
+        id: 'twa_assetlinks',
+        category: 'mobile',
+        label: 'Android APK Digital Asset Links',
+        status: valid ? 'pass' : 'fail',
+        detail: valid
+          ? `Configured for ${first?.package_name} with ${fpCount} SHA-256 fingerprint(s).`
+          : 'Missing valid package_name or SHA-256 fingerprint in assetlinks.json.',
+        fixHint: valid
+          ? undefined
+          : 'Add your APK package_name and SHA-256 fingerprint to public/.well-known/assetlinks.json and redeploy.',
+      });
+    } catch {
+      checks.push({
+        id: 'twa_assetlinks',
+        category: 'mobile',
+        label: 'Android APK Digital Asset Links',
+        status: 'fail',
+        detail: 'assetlinks.json could not be parsed.',
+        fixHint: 'Verify public/.well-known/assetlinks.json contains valid JSON.',
+      });
+    }
+
+    const passed = checks.filter((c) => c.status === 'pass').length;
+    const warnings = checks.filter((c) => c.status === 'warn').length;
+    const failed = checks.filter((c) => c.status === 'fail').length;
+
+    res.json({
+      ok: failed === 0,
+      checkedAt: new Date().toISOString(),
+      summary: { passed, warnings, failed },
+      checks,
+    });
   });
 
   // Protect AI, exam, and premium workspace APIs with HTTP 402 SUBSCRIPTION_EXPIRED
@@ -1865,12 +2126,16 @@ async function startServer() {
       return;
     }
 
-    const body = (req.body ?? {}) as { decision?: string };
+    const body = (req.body ?? {}) as { decision?: string; auditNote?: string; note?: string };
     const decision = body.decision === 'approve' ? 'approve' : body.decision === 'reject' ? 'reject' : null;
     if (!decision) {
       res.status(400).json({ error: 'Decision must be "approve" or "reject".' });
       return;
     }
+    const cleanLecturerNote =
+      typeof (body.auditNote ?? body.note) === 'string'
+        ? String(body.auditNote ?? body.note).trim().slice(0, 500)
+        : '';
 
     const { key, usingServiceRole } = getSupabaseServerKey();
     const corePayload =
@@ -1891,7 +2156,7 @@ async function startServer() {
             ...corePayload,
             is_verified_lecturer: true,
             lecturer_status: 'approved',
-            admin_note: null,
+            admin_note: cleanLecturerNote || null,
             rejection_reason: null,
             reviewed_at: new Date().toISOString(),
             reviewed_by: auth.username || 'admin',
@@ -1900,6 +2165,8 @@ async function startServer() {
             ...corePayload,
             is_verified_lecturer: false,
             lecturer_status: 'rejected',
+            admin_note: cleanLecturerNote || null,
+            rejection_reason: cleanLecturerNote || null,
             reviewed_at: new Date().toISOString(),
             reviewed_by: auth.username || 'admin',
           };
@@ -1962,6 +2229,21 @@ async function startServer() {
           extraPatch: extendedPayload,
         });
       }
+
+      void dispatchTransactionalNotificationAndPush({
+        userId: lecturerId,
+        title:
+          decision === 'approve'
+            ? 'Lecturer Profile Verified'
+            : 'Lecturer Verification Needs Attention',
+        body:
+          decision === 'approve'
+            ? 'Your My Scholar lecturer application is approved. Students can now book tuition with you.'
+            : cleanLecturerNote || 'Your lecturer verification submission was declined. Open Lecturer Profile to update your documents.',
+        category: 'lecturer',
+        linkSection: 'lecturer-profile',
+        metadata: { decision, note: cleanLecturerNote || null },
+      });
 
       res.json({ profile: rows[0] });
     } catch (err) {
@@ -2293,7 +2575,11 @@ async function startServer() {
       return;
     }
 
-    const body = (req.body ?? {}) as { decision?: string };
+    const body = (req.body ?? {}) as { decision?: string; auditNote?: string; note?: string };
+    const cleanAuditNote =
+      typeof (body.auditNote ?? body.note) === 'string'
+        ? String(body.auditNote ?? body.note).trim().slice(0, 500)
+        : '';
     const rawDecision = String(body.decision ?? '').trim().toLowerCase();
     const decision =
       rawDecision === 'approve'
@@ -2389,6 +2675,12 @@ async function startServer() {
         verification_status: nextVerificationStatus,
         reviewed_by: auth.username || 'Admin',
         reviewed_at: nowIso,
+        ...(cleanAuditNote
+          ? {
+              admin_notes: cleanAuditNote,
+              ...(decision === 'reject' || isPostApprovalRevoke ? { rejection_reason: cleanAuditNote } : {}),
+            }
+          : {}),
       };
       if (decision === 'refund' || decision === 'chargeback') {
         patchBody.is_refunded = true;
@@ -2811,6 +3103,32 @@ async function startServer() {
           const profAfter = await fetchContributorProfile(userId, headers);
           if (profAfter) updatedProfile = profAfter;
         }
+      }
+
+      if (userId) {
+        const refLabel = String(payment.reference_code || payment.payment_reference || paymentId).trim();
+        const titleMap: Record<string, string> = {
+          approve: 'Payment Verified',
+          reject: 'Payment Verification Declined',
+          refund: 'Payment Refunded & Access Revoked',
+          cancel: 'Payment Cancelled',
+          chargeback: 'Payment Reversed (Chargeback)',
+        };
+        const bodyMap: Record<string, string> = {
+          approve: `Your payment (${refLabel}) was approved and your access is now active.`,
+          reject: cleanAuditNote || `Payment (${refLabel}) could not be verified. Contact support on WhatsApp if needed.`,
+          refund: cleanAuditNote || `Payment (${refLabel}) was refunded and linked access was revoked.`,
+          cancel: cleanAuditNote || `Payment (${refLabel}) was cancelled.`,
+          chargeback: cleanAuditNote || `Payment (${refLabel}) was reversed due to a chargeback.`,
+        };
+        void dispatchTransactionalNotificationAndPush({
+          userId,
+          title: titleMap[decision] ?? 'Payment Status Updated',
+          body: bodyMap[decision] ?? `Payment (${refLabel}) status is now ${nextStatus}.`,
+          category: 'payment',
+          linkSection: 'payments',
+          metadata: { paymentId, status: nextStatus, decision, auditNote: cleanAuditNote || null },
+        });
       }
 
       res.json({
@@ -3581,6 +3899,184 @@ async function startServer() {
       res.json({ deletedId: resourceId });
     } catch (err) {
       logServerError('admin.resources.delete', err);
+      res.status(500).json({ error: 'Unable to delete resource.' });
+    }
+  });
+
+  app.patch('/api/resources/:id', async (req: Request, res: Response) => {
+    const authHeader = extractAuthHeaderFromRequest(req);
+    const identity = await verifyUserOrAdminIdentity(authHeader);
+    if (!identity.valid) {
+      res.status(401).json({ error: 'Authentication required to edit this resource.' });
+      return;
+    }
+
+    const resourceId = String(req.params.id || '').trim();
+    if (!resourceId || !/^[A-Za-z0-9-]+$/.test(resourceId)) {
+      res.status(400).json({ error: 'Invalid resource ID.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      title?: string;
+      course_code?: string;
+      category?: string;
+      academic_year?: number | null;
+    };
+
+    const payload: Record<string, unknown> = {};
+    if (typeof body.title === 'string' && body.title.trim()) {
+      payload.title = body.title.trim().slice(0, 200);
+    }
+    if (typeof body.course_code === 'string') {
+      payload.course_code = body.course_code.trim().toUpperCase().slice(0, 24);
+    }
+    if (typeof body.category === 'string' && body.category.trim()) {
+      payload.category = body.category.trim().slice(0, 64);
+    }
+    if (
+      body.academic_year === null ||
+      (typeof body.academic_year === 'number' &&
+        Number.isInteger(body.academic_year) &&
+        body.academic_year >= 1990 &&
+        body.academic_year <= 2035)
+    ) {
+      payload.academic_year = body.academic_year;
+    }
+
+    if (Object.keys(payload).length === 0) {
+      res.status(400).json({ error: 'No valid fields provided to update.' });
+      return;
+    }
+
+    const { key, usingServiceRole } = getSupabaseServerKey();
+    const bearer = usingServiceRole ? `Bearer ${key}` : authHeader || `Bearer ${key}`;
+    const headers = {
+      apikey: key,
+      Authorization: bearer,
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      const checkRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/resources?id=eq.${encodeURIComponent(resourceId)}&select=id,uploaded_by,contributor_id,submitted_by_user_id&limit=1`,
+        { headers }
+      );
+      if (!checkRes.ok) {
+        res.status(checkRes.status).json({ error: 'Unable to load resource for editing.' });
+        return;
+      }
+      const existingRows = (await checkRes.json()) as Array<Record<string, unknown>>;
+      const existing = existingRows[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Resource not found.' });
+        return;
+      }
+
+      if (!identity.isAdmin) {
+        const isOwner =
+          Boolean(identity.userId) &&
+          (existing.uploaded_by === identity.userId ||
+            existing.contributor_id === identity.userId ||
+            existing.submitted_by_user_id === identity.userId);
+        if (!isOwner) {
+          res.status(403).json({ error: 'You can only edit items you uploaded.' });
+          return;
+        }
+      }
+
+      const patchRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/resources?id=eq.${encodeURIComponent(resourceId)}`,
+        {
+          method: 'PATCH',
+          headers: { ...headers, Prefer: 'return=representation' },
+          body: JSON.stringify(payload),
+        }
+      );
+      const updatedRows = (await patchRes.json()) as Array<Record<string, unknown>> & { message?: string };
+      if (!patchRes.ok) {
+        res.status(patchRes.status).json({ error: updatedRows?.message || 'Unable to update resource.' });
+        return;
+      }
+      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+        res.status(403).json({ error: 'Update blocked by database permissions.' });
+        return;
+      }
+      res.json({ resource: updatedRows[0] });
+    } catch (err) {
+      logServerError('resources.patch_owner', err);
+      res.status(500).json({ error: 'Unable to update resource.' });
+    }
+  });
+
+  app.delete('/api/resources/:id', async (req: Request, res: Response) => {
+    const authHeader = extractAuthHeaderFromRequest(req);
+    const identity = await verifyUserOrAdminIdentity(authHeader);
+    if (!identity.valid) {
+      res.status(401).json({ error: 'Authentication required to delete this resource.' });
+      return;
+    }
+
+    const resourceId = String(req.params.id || '').trim();
+    if (!resourceId || !/^[A-Za-z0-9-]+$/.test(resourceId)) {
+      res.status(400).json({ error: 'Invalid resource ID.' });
+      return;
+    }
+
+    const { key, usingServiceRole } = getSupabaseServerKey();
+    const bearer = usingServiceRole ? `Bearer ${key}` : authHeader || `Bearer ${key}`;
+    const headers = {
+      apikey: key,
+      Authorization: bearer,
+    };
+
+    try {
+      const checkRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/resources?id=eq.${encodeURIComponent(resourceId)}&select=id,uploaded_by,contributor_id,submitted_by_user_id&limit=1`,
+        { headers }
+      );
+      if (!checkRes.ok) {
+        res.status(checkRes.status).json({ error: 'Unable to verify resource ownership.' });
+        return;
+      }
+      const existingRows = (await checkRes.json()) as Array<Record<string, unknown>>;
+      const existing = existingRows[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Resource not found.' });
+        return;
+      }
+
+      if (!identity.isAdmin) {
+        const isOwner =
+          Boolean(identity.userId) &&
+          (existing.uploaded_by === identity.userId ||
+            existing.contributor_id === identity.userId ||
+            existing.submitted_by_user_id === identity.userId);
+        if (!isOwner) {
+          res.status(403).json({ error: 'You can only delete items you uploaded.' });
+          return;
+        }
+      }
+
+      const delRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/resources?id=eq.${encodeURIComponent(resourceId)}`,
+        {
+          method: 'DELETE',
+          headers: { ...headers, Prefer: 'return=representation' },
+        }
+      );
+      const deletedRows = (await delRes.json()) as Array<Record<string, unknown>> & { message?: string };
+      if (!delRes.ok) {
+        res.status(delRes.status).json({ error: deletedRows?.message || 'Unable to delete resource.' });
+        return;
+      }
+      if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+        res.status(403).json({ error: 'Deletion blocked by database permissions.' });
+        return;
+      }
+      res.json({ deletedId: resourceId });
+    } catch (err) {
+      logServerError('resources.delete_owner', err);
       res.status(500).json({ error: 'Unable to delete resource.' });
     }
   });
@@ -7335,6 +7831,17 @@ async function startServer() {
           .eq('user_id', userId);
       }
 
+      if (data?.id) {
+        void dispatchTransactionalNotificationAndPush({
+          userId,
+          title: 'Payment Reference Submitted',
+          body: `Your ZMW ${amountZmw.toFixed(2)} receipt (${referenceCode}) is pending admin verification.`,
+          category: 'payment',
+          linkSection: 'payments',
+          metadata: { paymentId: String(data.id), referenceCode, amountZmw },
+        });
+      }
+
       res.status(201).json({ request: data });
     } catch (err) {
       logServerError('payments.request', err);
@@ -7524,7 +8031,17 @@ async function startServer() {
       return;
     }
 
-    const body = (req.body ?? {}) as { action?: string; course_id?: string; resource_id?: string };
+    const body = (req.body ?? {}) as {
+      action?: string;
+      course_id?: string;
+      resource_id?: string;
+      auditNote?: string;
+      note?: string;
+    };
+    const cleanAuditNote =
+      typeof (body.auditNote ?? body.note) === 'string'
+        ? String(body.auditNote ?? body.note).trim().slice(0, 500)
+        : '';
     const rawAction = String(body.action ?? '').trim().toLowerCase();
     const normalizedAction =
       rawAction === 'verify' || rawAction === 'approve'
@@ -7608,6 +8125,21 @@ async function startServer() {
             ? 'rejected'
             : nextStatus;
 
+      const existingMeta =
+        existing.metadata && typeof existing.metadata === 'object'
+          ? (existing.metadata as Record<string, unknown>)
+          : {};
+      const existingAuditTrail = Array.isArray(existing.audit_log)
+        ? (existing.audit_log as Array<Record<string, unknown>>)
+        : [];
+      const auditEntry = {
+        at: nowIso,
+        actor: verifiedBy,
+        action: normalizedAction,
+        status: nextStatus,
+        note: cleanAuditNote || null,
+      };
+
       const updateFields: Record<string, unknown> = {
         status: nextStatus,
         verification_status: nextVerificationStatus,
@@ -7615,6 +8147,21 @@ async function startServer() {
         verified_at: nowIso,
         reviewed_by: verifiedBy,
         reviewed_at: nowIso,
+        audit_log: [...existingAuditTrail, auditEntry],
+        ...(cleanAuditNote
+          ? {
+              admin_notes: cleanAuditNote,
+              ...(normalizedAction === 'reject' || isPostApprovalRevoke
+                ? { rejection_reason: cleanAuditNote }
+                : {}),
+            }
+          : {}),
+        metadata: {
+          ...existingMeta,
+          ...(cleanAuditNote ? { admin_audit_note: cleanAuditNote } : {}),
+          last_reviewed_by: verifiedBy,
+          last_reviewed_at: nowIso,
+        },
       };
       if (normalizedAction === 'refund' || normalizedAction === 'chargeback') {
         updateFields.is_refunded = true;
@@ -7623,6 +8170,15 @@ async function startServer() {
 
       const fallbackPayloads: Array<Record<string, unknown>> = [
         updateFields,
+        {
+          status: nextStatus,
+          verification_status: nextVerificationStatus,
+          verified_by: verifiedBy,
+          verified_at: nowIso,
+          reviewed_by: verifiedBy,
+          reviewed_at: nowIso,
+          ...(cleanAuditNote ? { metadata: { ...existingMeta, admin_audit_note: cleanAuditNote } } : {}),
+        },
         {
           status: nextStatus,
           verification_status: nextVerificationStatus,
@@ -7669,6 +8225,29 @@ async function startServer() {
             if (refreshedProf) {
               updatedProfile = refreshedProf as Record<string, unknown>;
             }
+          }
+          if (cleanAuditNote && updatedPayment) {
+            await supabaseAdmin
+              .from('payments')
+              .update({
+                admin_notes: cleanAuditNote,
+                audit_log: [...existingAuditTrail, auditEntry],
+              })
+              .eq('id', paymentId)
+              .then(() => undefined, () => undefined);
+          }
+          if (rpcUserId) {
+            const refLabel = String(
+              updatedPayment?.reference_code || updatedPayment?.payment_reference || paymentId
+            ).trim();
+            void dispatchTransactionalNotificationAndPush({
+              userId: rpcUserId,
+              title: 'Payment Verified',
+              body: `Your payment (${refLabel}) was verified and your access is now active.`,
+              category: 'payment',
+              linkSection: 'payments',
+              metadata: { paymentId, status: 'completed', auditNote: cleanAuditNote || null },
+            });
           }
           res.json({
             payment: updatedPayment,
@@ -8110,6 +8689,38 @@ async function startServer() {
         );
       }
 
+      if (userId) {
+        const refLabel = String(
+          updatedPayment.reference_code || updatedPayment.payment_reference || paymentId
+        ).trim();
+        const titleMap: Record<string, string> = {
+          verify: 'Payment Verified',
+          reject: 'Payment Verification Declined',
+          refund: 'Payment Refunded & Access Revoked',
+          cancel: 'Payment Cancelled',
+          chargeback: 'Payment Reversed (Chargeback)',
+        };
+        const bodyMap: Record<string, string> = {
+          verify: `Your payment (${refLabel}) was verified and your access is now active.`,
+          reject:
+            cleanAuditNote ||
+            `Payment (${refLabel}) could not be verified. Check your receipt details or message support on WhatsApp.`,
+          refund:
+            cleanAuditNote ||
+            `Payment (${refLabel}) was refunded and linked access was revoked.`,
+          cancel: cleanAuditNote || `Payment (${refLabel}) was cancelled.`,
+          chargeback: cleanAuditNote || `Payment (${refLabel}) was reversed due to a chargeback.`,
+        };
+        void dispatchTransactionalNotificationAndPush({
+          userId,
+          title: titleMap[normalizedAction] ?? 'Payment Updated',
+          body: bodyMap[normalizedAction] ?? `Payment (${refLabel}) status is now ${nextStatus}.`,
+          category: 'payment',
+          linkSection: 'payments',
+          metadata: { paymentId, status: nextStatus, action: normalizedAction, auditNote: cleanAuditNote || null },
+        });
+      }
+
       res.json({
         payment: updatedPayment,
         updatedProfile,
@@ -8175,7 +8786,8 @@ async function startServer() {
   });
 
   app.patch('/api/profile/tour', async (req: Request, res: Response) => {
-    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    const authHeader = req.headers.authorization;
+    const identity = await verifyUserOrAdminIdentity(authHeader);
     if (!identity.valid || !identity.userId) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
@@ -8189,12 +8801,19 @@ async function startServer() {
       !Number.isNaN(Date.parse(body.startup_tour_dismissed_at))
         ? new Date(body.startup_tour_dismissed_at).toISOString()
         : new Date().toISOString();
-    const { key } = getSupabaseServerKey();
+    const callerToken =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+    const { key, usingServiceRole } = getSupabaseServerKey();
+    // Without service role, forward the caller's own JWT so auth.uid() = id RLS passes.
+    const authToken = usingServiceRole ? key : callerToken || key;
     const patchUrl = `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(identity.userId)}`;
     const patchHeaders = {
       apikey: key,
-      Authorization: `Bearer ${key}`,
+      Authorization: `Bearer ${authToken}`,
       'Content-Type': 'application/json',
+      Prefer: 'return=representation',
     };
     const isMissingColumnError = (text: string) => {
       const lower = text.toLowerCase();
@@ -8205,41 +8824,35 @@ async function startServer() {
         text.includes('PGRST204')
       );
     };
+    const parseUpdatedCount = async (resp: globalThis.Response): Promise<number> => {
+      const text = await resp.text().catch(() => '');
+      if (!text.trim()) return 0;
+      try {
+        const parsed = JSON.parse(text);
+        return Array.isArray(parsed) ? parsed.length : parsed ? 1 : 0;
+      } catch {
+        return 0;
+      }
+    };
     try {
-      const fullResp = await fetch(patchUrl, {
-        method: 'PATCH',
-        headers: patchHeaders,
-        body: JSON.stringify({
-          startup_tour_dismissed_at: rawTimestamp,
-          tour_dismissed: true,
-        }),
-      });
-      if (fullResp.ok) {
-        res.json({
-          ok: true,
-          persisted: true,
-          startup_tour_dismissed_at: rawTimestamp,
-          tour_dismissed: true,
-        });
-        return;
-      }
-      const errText = await fullResp.text().catch(() => '');
-      if (!isMissingColumnError(errText)) {
-        res.status(fullResp.status).json({ error: 'Unable to save tour preference.' });
-        return;
-      }
-      // Fallback: persist whichever column exists on this schema.
       const tsOnlyResp = await fetch(patchUrl, {
         method: 'PATCH',
         headers: patchHeaders,
         body: JSON.stringify({ startup_tour_dismissed_at: rawTimestamp }),
       });
       if (tsOnlyResp.ok) {
+        const updated = await parseUpdatedCount(tsOnlyResp);
         res.json({
           ok: true,
-          persisted: true,
+          persisted: updated > 0,
           startup_tour_dismissed_at: rawTimestamp,
         });
+        return;
+      }
+      const errText = await tsOnlyResp.text().catch(() => '');
+      if (!isMissingColumnError(errText)) {
+        logServerError('profile.tour.patch', errText);
+        res.status(tsOnlyResp.status).json({ error: 'Unable to save tour preference.' });
         return;
       }
       const legacyResp = await fetch(patchUrl, {
@@ -8248,7 +8861,8 @@ async function startServer() {
         body: JSON.stringify({ tour_dismissed: true }),
       });
       if (legacyResp.ok) {
-        res.json({ ok: true, persisted: true, tour_dismissed: true });
+        const updated = await parseUpdatedCount(legacyResp);
+        res.json({ ok: true, persisted: updated > 0, tour_dismissed: true });
         return;
       }
       res.json({ ok: true, persisted: false });
@@ -8649,14 +9263,73 @@ async function startServer() {
 
   app.get('/.well-known/assetlinks.json', (_req: Request, res: Response) => {
     const filePath = resolvePublishedOrPublicFile(path.join('.well-known', 'assetlinks.json'));
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=300');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.status(200).sendFile(filePath, { dotfiles: 'allow' }, (err) => {
-      if (err && !res.headersSent) {
-        res.status(404).type('application/json').send('[]');
+    const defaultStatement = {
+      relation: ['delegate_permission/common.handle_all_urls'],
+      target: {
+        namespace: 'android_app',
+        package_name: 'dev.fly.my_scholar.twa',
+        sha256_cert_fingerprints: [
+          '33:34:11:67:26:8B:A1:FF:46:7F:1F:4E:0A:36:6C:F3:A7:B3:3E:A0:47:18:A3:C6:0C:41:5B:37:00:20:53:7D',
+        ],
+      },
+    };
+    type AssetLinkStatement = {
+      relation: string[];
+      target: {
+        namespace: string;
+        package_name: string;
+        sha256_cert_fingerprints: string[];
+      };
+    };
+    let statements: AssetLinkStatement[] = [defaultStatement];
+    try {
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          statements = parsed as AssetLinkStatement[];
+        }
       }
-    });
+    } catch (err) {
+      logServerError('assetlinks.read', err);
+    }
+
+    const extraPackage = process.env.ASSETLINKS_PACKAGE_NAME?.trim() || '';
+    const extraFingerprints = (process.env.ASSETLINKS_SHA256_FINGERPRINTS || '')
+      .split(',')
+      .map((fp) => fp.trim().toUpperCase())
+      .filter((fp) => /^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/.test(fp));
+
+    if (extraFingerprints.length > 0) {
+      const targetPackage =
+        extraPackage || statements[0]?.target?.package_name || 'dev.fly.my_scholar.twa';
+      const existing = statements.find((s) => s.target?.package_name === targetPackage);
+      if (existing) {
+        const merged = new Set([
+          ...(existing.target.sha256_cert_fingerprints || []).map((fp) => fp.toUpperCase()),
+          ...extraFingerprints,
+        ]);
+        existing.target.sha256_cert_fingerprints = Array.from(merged);
+      } else {
+        statements.push({
+          relation: ['delegate_permission/common.handle_all_urls'],
+          target: {
+            namespace: 'android_app',
+            package_name: targetPackage,
+            sha256_cert_fingerprints: extraFingerprints,
+          },
+        });
+      }
+    }
+
+    res
+      .status(200)
+      .set({
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'public, max-age=300',
+        'X-Content-Type-Options': 'nosniff',
+      })
+      .send(JSON.stringify(statements, null, 2));
   });
 
   app.get('/manifest.webmanifest', (_req: Request, res: Response) => {

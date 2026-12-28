@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   CreditCard,
   Loader2,
   RefreshCw,
@@ -12,6 +14,7 @@ import { fetchActiveUserEntitlements, fetchMyPaymentRequests, fetchProfile } fro
 import type { Profile } from '../utils/academic';
 import type { UserEntitlement } from '../utils/entitlements';
 import {
+  classifyPaymentReceiptState,
   computeSubscriptionState,
   type GeneralPaymentRequest,
 } from '../utils/subscription';
@@ -24,6 +27,20 @@ interface PaymentsViewProps {
   onProfileRefreshed?: (updated: Profile) => void;
 }
 
+function classifyRequestStatus(reqItem: GeneralPaymentRequest) {
+  const { state, verStatus, payStatus, auditNote } = classifyPaymentReceiptState(reqItem);
+  return {
+    state,
+    verStatus,
+    payStatus,
+    auditNote,
+    isRevoked: state === 'revoked',
+    isRejected: state === 'rejected',
+    isExpired: state === 'expired',
+    isVerified: state === 'verified',
+  };
+}
+
 export function PaymentsView({
   profile,
   entitlements,
@@ -34,8 +51,8 @@ export function PaymentsView({
   const [loading, setLoading] = useState(true);
   const [refreshingStatus, setRefreshingStatus] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-
   const [pendingNotice, setPendingNotice] = useState<string | null>(null);
+  const [copiedRefId, setCopiedRefId] = useState<string | null>(null);
 
   const subState = computeSubscriptionState(profile, Date.now(), entitlements);
 
@@ -90,6 +107,21 @@ export function PaymentsView({
     }
   };
 
+  const handleCopyRef = async (id: string, refCode: string) => {
+    try {
+      await navigator.clipboard.writeText(refCode);
+      setCopiedRefId(id);
+      setTimeout(() => {
+        setCopiedRefId((curr) => (curr === id ? null : curr));
+      }, 1800);
+    } catch {
+      // Clipboard may be restricted in some browsers
+    }
+  };
+
+  const pendingCount = requests.filter((r) => classifyRequestStatus(r).state === 'pending').length;
+  const verifiedCount = requests.filter((r) => classifyRequestStatus(r).state === 'verified').length;
+
   return (
     <div className="space-y-6" data-testid="payments-checkout-view">
       {/* Header Summary */}
@@ -102,7 +134,7 @@ export function PaymentsView({
             </h1>
           </div>
           <p className="mt-1 text-sm text-slate-600">
-            Submit any ZMW payment for subscriptions, short courses, exam unlocks, or general requests. Admin reviews and activates access once verified.
+            Pay with Airtel Money Send Money and enter your Reference / SMS Code below. Track every step from submission to activation right here.
           </p>
         </div>
 
@@ -141,7 +173,7 @@ export function PaymentsView({
         <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
           <div>
             <h2 className="font-display text-base font-semibold text-slate-900">
-              Submit Payment Verification Request
+              Submit Airtel Money Verification
             </h2>
             <p className="mt-0.5 text-xs text-slate-600">
               Enter the ZMW amount paid, category, purpose, and your Airtel Money Reference / SMS Code (required). Monthly ZMW 30 covers standard hubs; short courses &amp; paid materials are unlocked separately.
@@ -158,21 +190,35 @@ export function PaymentsView({
             onSubmitted={(created) => {
               setRequests((prev) => [created, ...prev.filter((r) => r.id !== created.id)]);
               setPendingNotice(
-                `Pending Manual Verification — Ref ${created.reference_code ?? created.payment_reference ?? 'submitted'}. Access unlocks automatically once approved.`
+                `Submitted — Ref ${created.reference_code ?? created.payment_reference ?? 'submitted'}. Your payment is now awaiting manual Airtel Money verification.`
               );
             }}
           />
         </section>
 
-        {/* User Request History */}
+        {/* User Request History with Visual Status Tracker */}
         <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
-            <h2 className="font-display text-base font-semibold text-slate-900">
-              My Payment Requests
-            </h2>
-            <span className="text-xs text-slate-500 tabular-nums">
-              {requests.length} {requests.length === 1 ? 'request' : 'requests'}
-            </span>
+          <div className="px-5 py-4 border-b border-slate-200 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-base font-semibold text-slate-900">
+                My Payment Tracker
+              </h2>
+              <span className="text-xs text-slate-500 tabular-nums">
+                {requests.length} {requests.length === 1 ? 'request' : 'requests'}
+              </span>
+            </div>
+            {requests.length > 0 && (
+              <div className="grid grid-cols-2 gap-2 text-[11px]">
+                <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 flex items-center justify-between">
+                  <span className="font-medium text-amber-900">Awaiting Review</span>
+                  <span className="font-semibold text-amber-950 tabular-nums">{pendingCount}</span>
+                </div>
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50/80 px-2.5 py-1.5 flex items-center justify-between">
+                  <span className="font-medium text-emerald-900">Verified</span>
+                  <span className="font-semibold text-emerald-950 tabular-nums">{verifiedCount}</span>
+                </div>
+              </div>
+            )}
           </div>
 
           {errorMessage && (
@@ -192,35 +238,24 @@ export function PaymentsView({
             </div>
           ) : requests.length === 0 ? (
             <div className="p-8 text-center text-sm text-slate-500">
-              No payment verification requests submitted yet.
+              No Airtel Money verification requests submitted yet.
             </div>
           ) : (
-            <div className="divide-y divide-slate-100 max-h-[540px] overflow-y-auto">
+            <div className="divide-y divide-slate-100 max-h-[600px] overflow-y-auto">
               {requests.map((reqItem) => {
-                const verStatus = String(
-                  reqItem.verification_status || reqItem.status || 'pending_verification'
-                ).toLowerCase();
-                const payStatus = String(reqItem.status || '').toLowerCase();
-                const isRevoked =
-                  payStatus === 'refunded' ||
-                  payStatus === 'cancelled' ||
-                  payStatus === 'chargeback' ||
-                  verStatus === 'refunded' ||
-                  verStatus === 'cancelled' ||
-                  verStatus === 'chargeback';
-                const isRejected = !isRevoked && (verStatus === 'rejected' || payStatus === 'rejected');
-                const isVerified =
-                  !isRevoked &&
-                  !isRejected &&
-                  (verStatus === 'verified' ||
-                    verStatus === 'approved' ||
-                    verStatus === 'completed' ||
-                    payStatus === 'approved' ||
-                    payStatus === 'completed');
+                const { state, verStatus, payStatus, auditNote, isRevoked, isRejected, isExpired, isVerified } =
+                  classifyRequestStatus(reqItem);
                 const refDisplay = reqItem.reference_code ?? reqItem.payment_reference;
+                const reasonText = auditNote;
+
+                const step1Done = true;
+                const step2Active = state === 'pending';
+                const step2Done = state !== 'pending';
+                const step3Done = isVerified || isExpired;
+                const step3Failed = isRejected || isRevoked;
 
                 return (
-                  <div key={reqItem.id} className="p-4 space-y-1.5">
+                  <div key={reqItem.id} className="p-4 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums">
                         ZMW {Number(reqItem.amount_zmw).toFixed(2)}
@@ -229,9 +264,11 @@ export function PaymentsView({
                         className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
                           isVerified
                             ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                            : isRejected || isRevoked
-                              ? 'border-red-200 bg-red-50 text-red-700'
-                              : 'border-amber-300 bg-amber-50 text-amber-900'
+                            : isExpired
+                              ? 'border-slate-300 bg-slate-100 text-slate-700'
+                              : isRejected || isRevoked
+                                ? 'border-red-200 bg-red-50 text-red-700'
+                                : 'border-amber-300 bg-amber-50 text-amber-900'
                         }`}
                       >
                         {isVerified ? (
@@ -243,12 +280,14 @@ export function PaymentsView({
                         )}
                         <span className="capitalize">
                           {isRevoked
-                            ? payStatus || verStatus
-                            : isVerified
-                              ? 'Verified'
-                              : isRejected
-                                ? 'Rejected'
-                                : 'Pending Admin Verification'}
+                            ? `Revoked (${payStatus || verStatus})`
+                            : isExpired
+                              ? 'Expired'
+                              : isVerified
+                                ? 'Verified & Active'
+                                : isRejected
+                                  ? 'Rejected'
+                                  : 'Pending Admin Verification'}
                         </span>
                       </span>
                     </div>
@@ -257,17 +296,117 @@ export function PaymentsView({
                       {reqItem.payment_purpose || reqItem.plan || 'General Payment'}
                     </p>
 
+                    {/* 3-Step Verification Progress Timeline */}
+                    <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                      <div className="space-y-1">
+                        <div
+                          className={`h-1.5 rounded-full ${
+                            step1Done ? 'bg-[#1E3A5F]' : 'bg-slate-200'
+                          }`}
+                        />
+                        <p className="text-[10px] font-medium text-slate-700">1. Submitted</p>
+                      </div>
+                      <div className="space-y-1">
+                        <div
+                          className={`h-1.5 rounded-full ${
+                            step2Done
+                              ? step3Failed
+                                ? 'bg-red-500'
+                                : 'bg-emerald-600'
+                              : step2Active
+                                ? 'bg-amber-400'
+                                : 'bg-slate-200'
+                          }`}
+                        />
+                        <p
+                          className={`text-[10px] font-medium ${
+                            step2Active ? 'text-amber-800' : 'text-slate-700'
+                          }`}
+                        >
+                          2. Admin Review
+                        </p>
+                      </div>
+                      <div className="space-y-1">
+                        <div
+                          className={`h-1.5 rounded-full ${
+                            isVerified
+                              ? 'bg-emerald-600'
+                              : isExpired
+                                ? 'bg-slate-400'
+                                : step3Failed
+                                  ? 'bg-red-500'
+                                  : 'bg-slate-200'
+                          }`}
+                        />
+                        <p
+                          className={`text-[10px] font-medium ${
+                            isVerified
+                              ? 'text-emerald-800'
+                              : isExpired
+                                ? 'text-slate-600'
+                                : step3Failed
+                                  ? 'text-red-700'
+                                  : 'text-slate-500'
+                          }`}
+                        >
+                          {step3Failed
+                            ? '3. Not Approved'
+                            : isExpired
+                              ? '3. Expired'
+                              : '3. Access Active'}
+                        </p>
+                      </div>
+                    </div>
+
                     <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                       <span className="rounded bg-slate-100 px-1.5 py-0.5 capitalize text-slate-700">
                         {String(reqItem.payment_category || 'general').replace(/_/g, ' ')}
                       </span>
-                      <span className="font-mono font-medium text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-1.5 py-0.5">
-                        Ref: {refDisplay || 'Not recorded'}
+                      <span className="inline-flex items-center gap-1 font-mono font-medium text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-1.5 py-0.5">
+                        <span>Ref: {refDisplay || 'Not recorded'}</span>
+                        {refDisplay && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyRef(reqItem.id, refDisplay)}
+                            aria-label={`Copy reference ${refDisplay}`}
+                            className="ml-0.5 text-[#1E3A5F]/80 hover:text-[#1E3A5F]"
+                          >
+                            {copiedRefId === reqItem.id ? (
+                              <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                            ) : (
+                              <Copy className="h-3 w-3" aria-hidden="true" />
+                            )}
+                          </button>
+                        )}
                       </span>
                       {reqItem.created_at && (
                         <span>{new Date(reqItem.created_at).toLocaleString()}</span>
                       )}
                     </div>
+
+                    <p
+                      className={`text-[11px] rounded-lg px-2.5 py-1.5 ${
+                        isVerified
+                          ? 'bg-emerald-50 text-emerald-900'
+                          : isExpired
+                            ? 'bg-slate-100 text-slate-700'
+                            : isRejected || isRevoked
+                              ? 'bg-red-50 text-red-800'
+                              : 'bg-slate-50 text-slate-600'
+                      }`}
+                    >
+                      {isVerified
+                        ? reasonText
+                          ? `Verified — ${reasonText}`
+                          : 'Verified — your access is active. Tap Refresh Status above if a locked screen has not updated yet.'
+                        : isExpired
+                          ? 'Expired — this 30-day cycle ended. Submit a new ZMW 30 monthly receipt above to renew.'
+                          : isRejected || isRevoked
+                            ? reasonText
+                              ? `Note: ${reasonText}`
+                              : 'This reference could not be verified or was revoked. Double-check your Airtel Money SMS code or message support.'
+                            : 'Next step: Admin matches your Airtel Money SMS code manually. Tap Refresh Status after approval to unlock access.'}
+                    </p>
                   </div>
                 );
               })}

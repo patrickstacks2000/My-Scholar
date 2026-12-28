@@ -1,5 +1,23 @@
 import express, { type Request, type Response } from 'express';
-import { supabaseAdmin, SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, SUPABASE_SERVICE_ROLE_KEY } from '../lib/supabaseAdmin.ts';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  createScopedSupabaseClient,
+  SUPABASE_URL,
+  SUPABASE_PUBLISHABLE_KEY,
+  SUPABASE_SERVICE_ROLE_KEY,
+} from '../lib/supabaseAdmin.ts';
+import {
+  createOrGetThreadBetweenUsers,
+  fetchThreadById,
+  fetchThreadMessages,
+  fetchThreadMessageStats,
+  fetchUserDmThreads,
+  isMissingColumnError,
+  isMissingRelationOrColumnError,
+  markThreadMessagesRead,
+  otherThreadParticipant,
+  sendMessageInThread,
+} from '../lib/dmHelpers.ts';
 import { enforceAiRateLimit, extractClientIp } from '../../src/utils/serverRateLimit.ts';
 
 const router = express.Router();
@@ -53,16 +71,6 @@ function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 }
 
-function isMissingRelationOrColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
-  if (!err) return false;
-  return (
-    err.code === '42P01' ||
-    err.code === '42703' ||
-    err.code === 'PGRST204' ||
-    err.code === 'PGRST205'
-  );
-}
-
 function logDmError(
   route: string,
   table: string,
@@ -79,10 +87,14 @@ function logDmError(
   });
 }
 
-async function areUsersPeers(userId: string, peerId: string): Promise<boolean> {
+async function areUsersPeers(
+  db: SupabaseClient,
+  userId: string,
+  peerId: string
+): Promise<boolean> {
   if (!userId || !peerId || userId === peerId) return false;
   try {
-    const { data, error } = await supabaseAdmin.rpc('are_peers', {
+    const { data, error } = await db.rpc('are_peers', {
       p_user_a: userId,
       p_user_b: peerId,
     });
@@ -90,7 +102,7 @@ async function areUsersPeers(userId: string, peerId: string): Promise<boolean> {
   } catch {
     // Fall back to peer_connections table
   }
-  const { data: rows, error: pcError } = await supabaseAdmin
+  const { data: rows, error: pcError } = await db
     .from('peer_connections')
     .select('id')
     .eq('status', 'accepted')
@@ -119,12 +131,10 @@ router.get('/api/dm/threads', async (req: Request, res: Response): Promise<void>
     return;
   }
 
+  const db = createScopedSupabaseClient(req.headers.authorization);
+
   try {
-    const { data: threads, error } = await supabaseAdmin
-      .from('dm_threads')
-      .select('id, user_a, user_b, last_message_text, last_message_at, updated_at')
-      .or(`user_a.eq.${userId},user_b.eq.${userId}`)
-      .order('updated_at', { ascending: false });
+    const { threads, variant, error } = await fetchUserDmThreads(db, userId);
 
     if (error) {
       logDmError('GET /api/dm/threads', 'dm_threads', error, authPresent);
@@ -139,97 +149,85 @@ router.get('/api/dm/threads', async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    if (!threads || threads.length === 0) {
+    if (threads.length === 0) {
       res.json({ threads: [] });
       return;
     }
 
-    // Collect peer IDs and thread IDs
     const peerIds = new Set<string>();
     const threadIds: string[] = [];
     threads.forEach((t) => {
       if (t.id) threadIds.push(t.id);
-      const peerId = t.user_a === userId ? t.user_b : t.user_a;
+      const peerId = otherThreadParticipant(t, userId);
       if (peerId) peerIds.add(peerId);
     });
 
+    const [profilesRes, msgStats, blocksRes, peersRes] = await Promise.all([
+      peerIds.size > 0
+        ? db
+            .from('profiles')
+            .select(
+              'id, username, full_name, role, program_id, year_of_study, institution_name, lecturer_verified'
+            )
+            .in('id', Array.from(peerIds))
+        : Promise.resolve({ data: [], error: null }),
+      fetchThreadMessageStats(db, threadIds, userId, threads, variant),
+      db
+        .from('dm_blocks')
+        .select('blocker_id, blocked_id')
+        .or(`blocker_id.eq.${userId},blocked_id.eq.${userId}`),
+      db
+        .from('peer_connections')
+        .select('requester_id, addressee_id')
+        .eq('status', 'accepted')
+        .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`),
+    ]);
+
+    if (profilesRes.error) {
+      logDmError('GET /api/dm/threads', 'profiles', profilesRes.error, authPresent);
+    }
+    if (msgStats.error && !isMissingRelationOrColumnError(msgStats.error)) {
+      logDmError('GET /api/dm/threads', 'dm_messages', msgStats.error, authPresent);
+    }
+    if (blocksRes.error && !isMissingRelationOrColumnError(blocksRes.error)) {
+      logDmError('GET /api/dm/threads', 'dm_blocks', blocksRes.error, authPresent);
+    }
+    if (peersRes.error && !isMissingRelationOrColumnError(peersRes.error)) {
+      logDmError('GET /api/dm/threads', 'peer_connections', peersRes.error, authPresent);
+    }
+
     const profileMap = new Map<string, SanitizedPeerProfile>();
-    if (peerIds.size > 0) {
-      const { data: profiles, error: profilesError } = await supabaseAdmin
-        .from('profiles')
-        .select('id, username, full_name, role, program_id, year_of_study, institution_name, lecturer_verified')
-        .in('id', Array.from(peerIds));
-      if (profilesError) {
-        logDmError('GET /api/dm/threads', 'profiles', profilesError, authPresent);
-      } else {
-        profiles?.forEach((p) => {
-          profileMap.set(p.id, sanitizeProfile(p));
-        });
-      }
-    }
+    ((profilesRes.data ?? []) as Record<string, unknown>[]).forEach((p) => {
+      profileMap.set(String(p.id), sanitizeProfile(p));
+    });
 
-    // Unread count per thread for current user (best-effort)
-    const unreadMap = new Map<string, number>();
-    if (threadIds.length > 0) {
-      const { data: unreadRows, error: unreadError } = await supabaseAdmin
-        .from('dm_messages')
-        .select('thread_id')
-        .in('thread_id', threadIds)
-        .eq('recipient_id', userId)
-        .is('read_at', null);
-      if (unreadError) {
-        logDmError('GET /api/dm/threads', 'dm_messages', unreadError, authPresent);
-      } else {
-        unreadRows?.forEach((msg) => {
-          unreadMap.set(msg.thread_id, (unreadMap.get(msg.thread_id) || 0) + 1);
-        });
-      }
-    }
-
-    // Check blocks (best-effort)
     const blockedUsers = new Set<string>();
-    const { data: blockRows, error: blocksError } = await supabaseAdmin
-      .from('dm_blocks')
-      .select('blocker_id, blocked_id')
-      .or(`blocker_id.eq.${userId},blocked_id.eq.${userId}`);
-    if (blocksError) {
-      logDmError('GET /api/dm/threads', 'dm_blocks', blocksError, authPresent);
-    } else {
-      blockRows?.forEach((b) => {
-        blockedUsers.add(b.blocker_id === userId ? b.blocked_id : b.blocker_id);
-      });
-    }
+    ((blocksRes.data ?? []) as Array<{ blocker_id: string; blocked_id: string }>).forEach((b) => {
+      blockedUsers.add(b.blocker_id === userId ? b.blocked_id : b.blocker_id);
+    });
 
     const acceptedPeerIds = new Set<string>();
-    const { data: peerRows, error: peerError } = await supabaseAdmin
-      .from('peer_connections')
-      .select('requester_id, addressee_id')
-      .eq('status', 'accepted')
-      .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`);
-    if (peerError && !isMissingRelationOrColumnError(peerError)) {
-      logDmError('GET /api/dm/threads', 'peer_connections', peerError, authPresent);
-    } else {
-      peerRows?.forEach((r) => {
-        acceptedPeerIds.add(r.requester_id === userId ? r.addressee_id : r.requester_id);
-      });
-    }
+    ((peersRes.data ?? []) as Array<{ requester_id: string; addressee_id: string }>).forEach((r) => {
+      acceptedPeerIds.add(r.requester_id === userId ? r.addressee_id : r.requester_id);
+    });
 
     const formattedThreads = threads.map((t) => {
-      const peerId = t.user_a === userId ? t.user_b : t.user_a;
+      const peerId = otherThreadParticipant(t, userId);
       const peer = profileMap.get(peerId) || {
         id: peerId,
         username: 'User',
         full_name: null,
         role: 'student',
       };
+      const lastMsg = msgStats.lastMessageByThread.get(t.id);
       return {
         id: t.id,
         user_a: t.user_a,
         user_b: t.user_b,
         peer,
-        last_message_text: t.last_message_text,
-        last_message_at: t.last_message_at,
-        unread_count: unreadMap.get(t.id) || 0,
+        last_message_text: t.last_message_text ?? lastMsg?.body ?? null,
+        last_message_at: t.last_message_at ?? lastMsg?.createdAt ?? null,
+        unread_count: msgStats.unreadByThread.get(t.id) || 0,
         is_peer: acceptedPeerIds.has(peerId),
         is_blocked: blockedUsers.has(peerId),
         updated_at: t.updated_at,
@@ -262,22 +260,25 @@ router.post('/api/dm/threads', async (req: Request, res: Response): Promise<void
     return;
   }
 
+  const db = createScopedSupabaseClient(req.headers.authorization);
+
   try {
-    // Check if either user has blocked the other
-    const { data: blockRows } = await supabaseAdmin
+    const { data: blockRows } = await db
       .from('dm_blocks')
-      .select('id')
+      .select('blocker_id')
       .or(
         `and(blocker_id.eq.${userId},blocked_id.eq.${targetUserId}),and(blocker_id.eq.${targetUserId},blocked_id.eq.${userId})`
       )
       .limit(1);
 
     if (blockRows && blockRows.length > 0) {
-      res.status(403).json({ error: 'Cannot start or send messages: this user is blocked or has blocked communications.' });
+      res.status(403).json({
+        error: 'Cannot start or send messages: this user is blocked or has blocked communications.',
+      });
       return;
     }
 
-    const peerCheck = await areUsersPeers(userId, targetUserId);
+    const peerCheck = await areUsersPeers(db, userId, targetUserId);
     if (!peerCheck) {
       res.status(403).json({
         error: 'Send a peer request and wait for acceptance before sending direct messages.',
@@ -286,62 +287,28 @@ router.post('/api/dm/threads', async (req: Request, res: Response): Promise<void
       return;
     }
 
-    // Deterministic ordering so user_a < user_b
-    const [userA, userB] = userId < targetUserId ? [userId, targetUserId] : [targetUserId, userId];
-
-    // Check if thread already exists
-    const { data: existingThreads } = await supabaseAdmin
-      .from('dm_threads')
-      .select('*')
-      .eq('user_a', userA)
-      .eq('user_b', userB)
-      .limit(1);
-
-    let thread = existingThreads?.[0];
-
-    if (!thread) {
-      const { data: created, error: createError } = await supabaseAdmin
-        .from('dm_threads')
-        .insert({
-          user_a: userA,
-          user_b: userB,
-          last_message_text: null,
-          last_message_at: new Date().toISOString(),
-          user_a_last_read_at: new Date().toISOString(),
-          user_b_last_read_at: new Date().toISOString(),
-        })
-        .select('*')
-        .single();
-
-      if (createError) {
-        // If unique constraint collided, fetch existing
-        const { data: refetched } = await supabaseAdmin
-          .from('dm_threads')
-          .select('*')
-          .eq('user_a', userA)
-          .eq('user_b', userB)
-          .single();
-        thread = refetched;
-      } else {
-        thread = created;
-      }
-    }
-
-    if (!thread) {
+    const { thread, error: threadError } = await createOrGetThreadBetweenUsers(
+      db,
+      userId,
+      targetUserId
+    );
+    if (threadError || !thread) {
       res.status(500).json({ error: 'Failed to initialize DM thread.' });
       return;
     }
 
-    const { data: peerProfile } = await supabaseAdmin
+    const { data: peerProfile } = await db
       .from('profiles')
-      .select('id, username, full_name, role, program_id, year_of_study, institution_name, lecturer_verified')
+      .select(
+        'id, username, full_name, role, program_id, year_of_study, institution_name, lecturer_verified'
+      )
       .eq('id', targetUserId)
-      .single();
+      .maybeSingle();
 
     res.json({
       thread: {
         ...thread,
-        peer: sanitizeProfile(peerProfile),
+        peer: sanitizeProfile(peerProfile as Record<string, unknown> | null),
         unread_count: 0,
         is_blocked: false,
       },
@@ -360,47 +327,28 @@ router.get('/api/dm/threads/:id/messages', async (req: Request, res: Response): 
   }
 
   const threadId = req.params.id;
-  try {
-    const { data: thread } = await supabaseAdmin
-      .from('dm_threads')
-      .select('id, user_a, user_b')
-      .eq('id', threadId)
-      .single();
+  const db = createScopedSupabaseClient(req.headers.authorization);
 
+  try {
+    const { thread, error: threadError } = await fetchThreadById(db, threadId);
+    if (threadError) {
+      res.status(500).json({ error: threadError.message || 'Unable to load thread.' });
+      return;
+    }
     if (!thread || (thread.user_a !== userId && thread.user_b !== userId)) {
       res.status(403).json({ error: 'Access denied to this conversation thread.' });
       return;
     }
 
-    const { data: messages, error } = await supabaseAdmin
-      .from('dm_messages')
-      .select('*')
-      .eq('thread_id', threadId)
-      .order('created_at', { ascending: true })
-      .limit(200);
-
+    const { messages, error } = await fetchThreadMessages(db, thread, { limit: 200 });
     if (error) {
-      res.status(500).json({ error: error.message });
+      res.status(500).json({ error: error.message || 'Failed to fetch messages.' });
       return;
     }
 
-    // Auto mark received messages as read
-    const isUserA = thread.user_a === userId;
-    const nowIso = new Date().toISOString();
-    await Promise.all([
-      supabaseAdmin
-        .from('dm_messages')
-        .update({ read_at: nowIso })
-        .eq('thread_id', threadId)
-        .eq('recipient_id', userId)
-        .is('read_at', null),
-      supabaseAdmin
-        .from('dm_threads')
-        .update(isUserA ? { user_a_last_read_at: nowIso } : { user_b_last_read_at: nowIso })
-        .eq('id', threadId),
-    ]);
+    await markThreadMessagesRead(db, thread, userId);
 
-    res.json({ messages: messages || [] });
+    res.json({ messages });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to fetch messages' });
   }
@@ -422,7 +370,6 @@ router.post('/api/dm/threads/:id/messages', async (req: Request, res: Response):
     return;
   }
 
-  // Rate limit: max 30 sends per 60s window
   const clientIp = extractClientIp(req);
   const rateLimitDecision = await enforceAiRateLimit({
     userId,
@@ -442,24 +389,25 @@ router.post('/api/dm/threads/:id/messages', async (req: Request, res: Response):
     return;
   }
 
+  const db = createScopedSupabaseClient(req.headers.authorization);
+
   try {
-    const { data: thread } = await supabaseAdmin
-      .from('dm_threads')
-      .select('id, user_a, user_b')
-      .eq('id', threadId)
-      .single();
+    const { thread, error: threadError } = await fetchThreadById(db, threadId);
+    if (threadError) {
+      res.status(500).json({ error: threadError.message || 'Unable to load thread.' });
+      return;
+    }
 
     if (!thread || (thread.user_a !== userId && thread.user_b !== userId)) {
       res.status(403).json({ error: 'Access denied to this conversation thread.' });
       return;
     }
 
-    const recipientId = thread.user_a === userId ? thread.user_b : thread.user_a;
+    const recipientId = otherThreadParticipant(thread, userId);
 
-    // Check blocks
-    const { data: blockRows } = await supabaseAdmin
+    const { data: blockRows } = await db
       .from('dm_blocks')
-      .select('id')
+      .select('blocker_id')
       .or(
         `and(blocker_id.eq.${userId},blocked_id.eq.${recipientId}),and(blocker_id.eq.${recipientId},blocked_id.eq.${userId})`
       )
@@ -470,7 +418,7 @@ router.post('/api/dm/threads/:id/messages', async (req: Request, res: Response):
       return;
     }
 
-    if (!(await areUsersPeers(userId, recipientId))) {
+    if (!(await areUsersPeers(db, userId, recipientId))) {
       res.status(403).json({
         error: 'Send a peer request and wait for acceptance before sending direct messages.',
         code: 'NOT_PEERS',
@@ -478,44 +426,25 @@ router.post('/api/dm/threads/:id/messages', async (req: Request, res: Response):
       return;
     }
 
-    const nowIso = new Date().toISOString();
-    const isUserA = thread.user_a === userId;
+    const { message, error: insertError } = await sendMessageInThread(
+      db,
+      thread,
+      userId,
+      recipientId,
+      bodyText
+    );
 
-    const { data: message, error: insertError } = await supabaseAdmin
-      .from('dm_messages')
-      .insert({
-        thread_id: threadId,
-        sender_id: userId,
-        recipient_id: recipientId,
-        body: bodyText,
-        created_at: nowIso,
-      })
-      .select('*')
-      .single();
-
-    if (insertError) {
-      if (insertError.code === '42501') {
+    if (insertError || !message) {
+      if (insertError?.code === '42501') {
         res.status(403).json({
           error: 'Direct messaging is restricted to accepted peers (blocked by security policy).',
           code: 'RLS_DENIED',
         });
         return;
       }
-      res.status(500).json({ error: insertError.message });
+      res.status(500).json({ error: insertError?.message || 'Unable to send direct message.' });
       return;
     }
-
-    // Update thread summary & sender last read
-    const snippet = bodyText.length > 80 ? bodyText.slice(0, 77) + '...' : bodyText;
-    await supabaseAdmin
-      .from('dm_threads')
-      .update({
-        last_message_text: snippet,
-        last_message_at: nowIso,
-        updated_at: nowIso,
-        ...(isUserA ? { user_a_last_read_at: nowIso } : { user_b_last_read_at: nowIso }),
-      })
-      .eq('id', threadId);
 
     res.json({ message });
   } catch (err) {
@@ -532,35 +461,27 @@ router.post('/api/dm/threads/:id/read', async (req: Request, res: Response): Pro
   }
 
   const threadId = req.params.id;
+  const db = createScopedSupabaseClient(req.headers.authorization);
+
   try {
-    const { data: thread } = await supabaseAdmin
-      .from('dm_threads')
-      .select('id, user_a, user_b')
-      .eq('id', threadId)
-      .single();
+    const { thread, error: threadError } = await fetchThreadById(db, threadId);
+    if (threadError) {
+      res.status(500).json({ error: threadError.message || 'Unable to load thread.' });
+      return;
+    }
 
     if (!thread || (thread.user_a !== userId && thread.user_b !== userId)) {
       res.status(403).json({ error: 'Access denied.' });
       return;
     }
 
-    const isUserA = thread.user_a === userId;
-    const nowIso = new Date().toISOString();
+    const { readAt, error: readError } = await markThreadMessagesRead(db, thread, userId);
+    if (readError) {
+      res.status(500).json({ error: readError.message || 'Failed to mark thread as read.' });
+      return;
+    }
 
-    await Promise.all([
-      supabaseAdmin
-        .from('dm_messages')
-        .update({ read_at: nowIso })
-        .eq('thread_id', threadId)
-        .eq('recipient_id', userId)
-        .is('read_at', null),
-      supabaseAdmin
-        .from('dm_threads')
-        .update(isUserA ? { user_a_last_read_at: nowIso } : { user_b_last_read_at: nowIso })
-        .eq('id', threadId),
-    ]);
-
-    res.json({ success: true, read_at: nowIso });
+    res.json({ success: true, read_at: readAt });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to mark thread as read' });
   }
@@ -580,18 +501,33 @@ router.post('/api/dm/blocks', async (req: Request, res: Response): Promise<void>
     return;
   }
 
+  const db = createScopedSupabaseClient(req.headers.authorization);
+
   try {
-    const { error } = await supabaseAdmin
-      .from('dm_blocks')
-      .upsert({
+    const withReason = await db.from('dm_blocks').upsert(
+      {
         blocker_id: userId,
         blocked_id: targetUserId,
         reason: reason?.trim() || null,
         created_at: new Date().toISOString(),
-      });
+      },
+      { onConflict: 'blocker_id,blocked_id' }
+    );
 
-    if (error) {
-      res.status(500).json({ error: error.message });
+    if (withReason.error && isMissingColumnError(withReason.error)) {
+      const minimal = await db.from('dm_blocks').upsert(
+        {
+          blocker_id: userId,
+          blocked_id: targetUserId,
+        },
+        { onConflict: 'blocker_id,blocked_id' }
+      );
+      if (minimal.error) {
+        res.status(500).json({ error: minimal.error.message });
+        return;
+      }
+    } else if (withReason.error) {
+      res.status(500).json({ error: withReason.error.message });
       return;
     }
 
@@ -609,8 +545,10 @@ router.delete('/api/dm/blocks/:targetUserId', async (req: Request, res: Response
   }
 
   const targetUserId = req.params.targetUserId;
+  const db = createScopedSupabaseClient(req.headers.authorization);
+
   try {
-    const { error } = await supabaseAdmin
+    const { error } = await db
       .from('dm_blocks')
       .delete()
       .eq('blocker_id', userId)

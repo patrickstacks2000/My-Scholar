@@ -29,6 +29,8 @@ export default defineConfig(() => {
           const publicDir = path.resolve(__dirname, 'public');
           const requiredPublicFiles = [
             path.join('.well-known', 'assetlinks.json'),
+            '_redirects',
+            '_headers',
             'robots.txt',
             'sitemap.xml',
             'manifest.webmanifest',

@@ -53,6 +53,10 @@ interface PeerState {
   sentRequestIds: string[];
   discoverableUsers: PeerProfile[];
   discoverableLoading: boolean;
+  discoverableLoadingMore: boolean;
+  discoverableHasMore: boolean;
+  discoverableOffset: number;
+  discoverableQuery: string;
   loading: boolean;
   realtimeStatus: 'disconnected' | 'connecting' | 'connected' | 'error';
   channels: RealtimeChannel[];
@@ -64,6 +68,7 @@ interface PeerActions {
   bindUser: (userId: string | null) => Promise<void>;
   refreshAll: () => Promise<void>;
   refreshDiscoverable: (query?: string) => Promise<void>;
+  loadMoreDiscoverable: () => Promise<void>;
   searchByUsername: (query: string) => Promise<PeerProfile[]>;
   sendRequestByUsername: (username: string) => Promise<void>;
   sendRequestById: (peerId: string) => Promise<PeerConnection | null>;
@@ -76,7 +81,7 @@ interface PeerActions {
 }
 
 const MAX_RETRIES = 3;
-const DISCOVERABLE_LIMIT = 200;
+export const DISCOVERABLE_LIMIT = 24;
 const PEER_CONNECTION_SELECT = 'id, requester_id, addressee_id, status, created_at, updated_at';
 const PROFILE_EXTENDED_SELECT =
   'id, username, full_name, avatar_url, role, is_admin, institution_name, program_name, qualifications, lecturer_verified, is_marketplace_player';
@@ -151,7 +156,12 @@ function degradeProfileSelectTier(): boolean {
   return false;
 }
 
-async function fetchDiscoverableRows(userId: string, cleanQuery: string): Promise<RawProfileRow[]> {
+async function fetchDiscoverableRows(
+  userId: string,
+  cleanQuery: string,
+  offset = 0
+): Promise<{ rows: RawProfileRow[]; hasMore: boolean }> {
+  const safeOffset = Math.max(0, Math.floor(offset));
   const buildQuery = (selectCols: string) => {
     let q = supabase
       .from('profiles')
@@ -159,7 +169,7 @@ async function fetchDiscoverableRows(userId: string, cleanQuery: string): Promis
       .neq('id', userId)
       .or('role.is.null,role.neq.admin')
       .order('username', { ascending: true, nullsFirst: false })
-      .limit(DISCOVERABLE_LIMIT);
+      .range(safeOffset, safeOffset + DISCOVERABLE_LIMIT);
 
     if (cleanQuery) {
       const escaped = escapeLikePattern(cleanQuery);
@@ -177,7 +187,14 @@ async function fetchDiscoverableRows(userId: string, cleanQuery: string): Promis
   while (true) {
     const selectCols = getCurrentProfileSelect();
     const { data, error } = await buildQuery(selectCols);
-    if (!error) return (data ?? []) as unknown as RawProfileRow[];
+    if (!error) {
+      const fetched = (data ?? []) as unknown as RawProfileRow[];
+      const hasMore = fetched.length > DISCOVERABLE_LIMIT;
+      return {
+        rows: hasMore ? fetched.slice(0, DISCOVERABLE_LIMIT) : fetched,
+        hasMore,
+      };
+    }
     if (isMissingColumnError(error) && degradeProfileSelectTier()) {
       continue;
     }
@@ -193,6 +210,10 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
   sentRequestIds: [],
   discoverableUsers: [],
   discoverableLoading: false,
+  discoverableLoadingMore: false,
+  discoverableHasMore: false,
+  discoverableOffset: 0,
+  discoverableQuery: '',
   loading: false,
   realtimeStatus: 'disconnected',
   channels: [],
@@ -217,6 +238,10 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
         sentRequestIds: [],
         discoverableUsers: [],
         discoverableLoading: false,
+        discoverableLoadingMore: false,
+        discoverableHasMore: false,
+        discoverableOffset: 0,
+        discoverableQuery: '',
         loading: false,
         retryCount: 0,
         lastError: null,
@@ -347,11 +372,16 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
 
     const clean = normalizePeerDiscoveryQuery(query);
     const reqId = ++discoverableRequestId;
-    set({ discoverableLoading: true });
+    set({
+      discoverableLoading: true,
+      discoverableLoadingMore: false,
+      discoverableOffset: 0,
+      discoverableQuery: clean,
+    });
 
     try {
-      const [matches, marketplaceRes] = await Promise.all([
-        fetchDiscoverableRows(userId, clean),
+      const [page, marketplaceRes] = await Promise.all([
+        fetchDiscoverableRows(userId, clean, 0),
         supabase
           .from('marketplace_profiles')
           .select('user_id, is_active')
@@ -373,11 +403,15 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
         ...get().sentRequestIds,
       ]);
 
-      const filtered = filterDiscoverablePeerRows(matches, userId, excluded, clean);
+      const filtered = filterDiscoverablePeerRows(page.rows, userId, excluded, clean);
       const results = await mapProfileRowsToPeerProfiles(filtered, marketplaceUserIds);
 
       if (reqId !== discoverableRequestId || get().currentUserId !== userId) return;
-      set({ discoverableUsers: results });
+      set({
+        discoverableUsers: results,
+        discoverableHasMore: page.hasMore,
+        discoverableOffset: page.rows.length,
+      });
     } catch (err) {
       if (reqId === discoverableRequestId && get().currentUserId === userId) {
         set({
@@ -387,6 +421,67 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
     } finally {
       if (reqId === discoverableRequestId && get().currentUserId === userId) {
         set({ discoverableLoading: false });
+      }
+    }
+  },
+
+  loadMoreDiscoverable: async () => {
+    const userId = get().currentUserId;
+    if (!userId || !isQueryableUserUuid(userId)) return;
+    if (get().discoverableLoading || get().discoverableLoadingMore || !get().discoverableHasMore) {
+      return;
+    }
+
+    const reqId = ++discoverableRequestId;
+    const clean = get().discoverableQuery;
+    const nextOffset = get().discoverableOffset;
+    set({ discoverableLoadingMore: true });
+
+    try {
+      const [page, marketplaceRes] = await Promise.all([
+        fetchDiscoverableRows(userId, clean, nextOffset),
+        supabase
+          .from('marketplace_profiles')
+          .select('user_id, is_active')
+          .eq('is_active', true),
+      ]);
+
+      if (reqId !== discoverableRequestId || get().currentUserId !== userId) return;
+
+      const marketplaceUserIds = new Set<string>();
+      if (!marketplaceRes.error && marketplaceRes.data) {
+        for (const row of marketplaceRes.data as Array<{ user_id?: string | null }>) {
+          if (row.user_id) marketplaceUserIds.add(String(row.user_id));
+        }
+      }
+
+      const existingIds = new Set(get().discoverableUsers.map((u) => u.id));
+      const excluded = new Set<string>([
+        ...get().peers.map((p) => p.id),
+        ...get().incomingRequests.map((r) => r.from.id),
+        ...get().sentRequestIds,
+      ]);
+
+      const filtered = filterDiscoverablePeerRows(page.rows, userId, excluded, clean);
+      const nextResults = (await mapProfileRowsToPeerProfiles(filtered, marketplaceUserIds)).filter(
+        (u) => !existingIds.has(u.id)
+      );
+
+      if (reqId !== discoverableRequestId || get().currentUserId !== userId) return;
+      set((s) => ({
+        discoverableUsers: [...s.discoverableUsers, ...nextResults],
+        discoverableHasMore: page.hasMore,
+        discoverableOffset: nextOffset + page.rows.length,
+      }));
+    } catch (err) {
+      if (reqId === discoverableRequestId && get().currentUserId === userId) {
+        set({
+          lastError: err instanceof Error ? err.message : 'Unable to load more discoverable users',
+        });
+      }
+    } finally {
+      if (reqId === discoverableRequestId && get().currentUserId === userId) {
+        set({ discoverableLoadingMore: false });
       }
     }
   },

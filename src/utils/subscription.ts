@@ -433,6 +433,13 @@ export const PAYMENT_CATEGORIES: Array<{
   },
 ];
 
+export type PaymentReceiptState =
+  | 'pending'
+  | 'verified'
+  | 'expired'
+  | 'revoked'
+  | 'rejected';
+
 export interface GeneralPaymentRequest {
   id: string;
   user_id: string;
@@ -452,10 +459,125 @@ export interface GeneralPaymentRequest {
   payer_phone?: string | null;
   payment_reference?: string | null;
   status: string;
-  verification_status: 'pending_verification' | 'verified' | 'rejected' | string;
+  verification_status:
+    | 'pending_verification'
+    | 'verified'
+    | 'rejected'
+    | 'expired'
+    | 'revoked'
+    | string;
   verified_by?: string | null;
   verified_at?: string | null;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  expires_at?: string | null;
+  admin_notes?: string | null;
+  rejection_reason?: string | null;
+  metadata?: Record<string, unknown> | null;
   created_at?: string | null;
+}
+
+export function classifyPaymentReceiptState(
+  reqItem: Partial<
+    Pick<
+      GeneralPaymentRequest,
+      | 'status'
+      | 'verification_status'
+      | 'payment_category'
+      | 'payment_type'
+      | 'plan'
+      | 'expires_at'
+      | 'verified_at'
+      | 'created_at'
+      | 'admin_notes'
+      | 'rejection_reason'
+      | 'metadata'
+    >
+  >,
+  nowMs: number = Date.now()
+): {
+  state: PaymentReceiptState;
+  verStatus: string;
+  payStatus: string;
+  auditNote: string | null;
+} {
+  const verStatus = String(
+    reqItem.verification_status || reqItem.status || 'pending_verification'
+  )
+    .trim()
+    .toLowerCase();
+  const payStatus = String(reqItem.status || '').trim().toLowerCase();
+  const metaNote =
+    reqItem.metadata &&
+    typeof reqItem.metadata === 'object' &&
+    typeof reqItem.metadata.admin_audit_note === 'string' &&
+    reqItem.metadata.admin_audit_note.trim()
+      ? reqItem.metadata.admin_audit_note.trim()
+      : null;
+  const auditNote =
+    (typeof reqItem.admin_notes === 'string' && reqItem.admin_notes.trim()) ||
+    (typeof reqItem.rejection_reason === 'string' && reqItem.rejection_reason.trim()) ||
+    metaNote ||
+    null;
+
+  if (
+    payStatus === 'revoked' ||
+    payStatus === 'refunded' ||
+    payStatus === 'cancelled' ||
+    payStatus === 'chargeback' ||
+    verStatus === 'revoked' ||
+    verStatus === 'refunded' ||
+    verStatus === 'cancelled' ||
+    verStatus === 'chargeback'
+  ) {
+    return { state: 'revoked', verStatus, payStatus, auditNote };
+  }
+
+  if (
+    verStatus === 'rejected' ||
+    payStatus === 'rejected' ||
+    verStatus === 'declined' ||
+    payStatus === 'declined' ||
+    payStatus === 'failed'
+  ) {
+    return { state: 'rejected', verStatus, payStatus, auditNote };
+  }
+
+  if (payStatus === 'expired' || verStatus === 'expired') {
+    return { state: 'expired', verStatus, payStatus, auditNote };
+  }
+
+  const isMarkedVerified =
+    verStatus === 'verified' ||
+    verStatus === 'approved' ||
+    verStatus === 'completed' ||
+    payStatus === 'approved' ||
+    payStatus === 'completed';
+
+  if (isMarkedVerified) {
+    const expiresMs = reqItem.expires_at ? Date.parse(reqItem.expires_at) : NaN;
+    if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
+      return { state: 'expired', verStatus, payStatus, auditNote };
+    }
+    const cat = String(reqItem.payment_category || reqItem.payment_type || '').toLowerCase();
+    const planLower = String(reqItem.plan || '').toLowerCase();
+    const isSubReceipt =
+      cat === 'subscription' ||
+      planLower === 'subscription' ||
+      planLower === 'tier_2' ||
+      planLower === 'tier_1' ||
+      planLower === 'monthly';
+    if (isSubReceipt && !reqItem.expires_at) {
+      const anchor = reqItem.verified_at || reqItem.created_at;
+      const anchorMs = anchor ? Date.parse(anchor) : NaN;
+      if (Number.isFinite(anchorMs) && anchorMs + 30 * 86_400_000 <= nowMs) {
+        return { state: 'expired', verStatus, payStatus, auditNote };
+      }
+    }
+    return { state: 'verified', verStatus, payStatus, auditNote };
+  }
+
+  return { state: 'pending', verStatus, payStatus, auditNote };
 }
 
 export function normalizePaymentCategory(raw: unknown): PaymentCategory {

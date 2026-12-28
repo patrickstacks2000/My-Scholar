@@ -1,11 +1,17 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Camera, Trash2 } from 'lucide-react';
+import { Camera, ImagePlus, Trash2 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { SOCIAL_BUCKET, extractStoragePath, resolveMediaUrl } from '../../lib/scholarMedia';
+import {
+  compressImageFileForUpload,
+  isHeicOrHeifFile,
+  resolveImageUploadContentType,
+} from '../../utils/imageUpload';
 import { Avatar } from './Avatar';
 import {
   MAX_FILE_SIZE,
   ALLOWED_FILE_TYPES,
+  AVATAR_ACCEPT_STRING,
   IMAGE_PROCESSING_DEFAULTS,
 } from './types';
 
@@ -36,7 +42,8 @@ export const AvatarUpload = ({
     type: 'success' | 'error';
     text: string;
   } | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const galleryInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     let active = true;
@@ -52,52 +59,22 @@ export const AvatarUpload = ({
   }, [currentAvatarValue, isPrivateBucket]);
 
   const validateFile = (file: File): string | null => {
-    if (!ALLOWED_FILE_TYPES.includes(file.type)) {
-      return `Invalid file type. Allowed: ${ALLOWED_FILE_TYPES.join(', ')}`;
+    const mime = (file.type || '').toLowerCase().trim();
+    const isAllowedMime =
+      ALLOWED_FILE_TYPES.includes(mime) ||
+      ((mime === '' || mime === 'application/octet-stream') &&
+        (/\.(jpe?g|png|gif|webp|heic|heif)$/i.test(file.name) || isHeicOrHeifFile(file)));
+    if (!isAllowedMime) {
+      return 'Please select a JPG, PNG, GIF, WEBP, or HEIC/HEIF photo.';
+    }
+    if (file.size <= 0) {
+      return 'Selected photo appears empty.';
     }
     if (file.size > MAX_FILE_SIZE) {
       return `File size must be under ${MAX_FILE_SIZE / 1024 / 1024}MB.`;
     }
     return null;
   };
-
-  const processImage = (file: File): Promise<Blob> =>
-    new Promise((resolve, reject) => {
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      const img = new Image();
-      const objectUrl = URL.createObjectURL(file);
-
-      img.onload = () => {
-        URL.revokeObjectURL(objectUrl);
-        const { maxWidth, maxHeight, quality, format } = IMAGE_PROCESSING_DEFAULTS;
-        let { width, height } = img;
-
-        if (width > height && width > maxWidth) {
-          height = (height * maxWidth) / width;
-          width = maxWidth;
-        } else if (height >= width && height > maxHeight) {
-          width = (width * maxHeight) / height;
-          height = maxHeight;
-        }
-
-        canvas.width = Math.round(width);
-        canvas.height = Math.round(height);
-        ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-        canvas.toBlob(
-          (blob) => (blob ? resolve(blob) : reject(new Error('Failed to process image'))),
-          `image/${format}`,
-          quality
-        );
-      };
-
-      img.onerror = () => {
-        URL.revokeObjectURL(objectUrl);
-        reject(new Error('Failed to load image'));
-      };
-      img.src = objectUrl;
-    });
 
   const isOwnedAvatarPath = (path: string | null): path is string =>
     Boolean(path && userId && path.startsWith(`avatars/${userId}/`));
@@ -109,23 +86,30 @@ export const AvatarUpload = ({
       return;
     }
 
-    const preview = URL.createObjectURL(file);
-    setPreviewUrl(preview);
+    const preview = isHeicOrHeifFile(file) ? null : URL.createObjectURL(file);
+    if (preview) setPreviewUrl(preview);
     setStatusMessage(null);
     setUploading(true);
     setUploadProgress(25);
 
     try {
-      const processedBlob = await processImage(file);
+      const processedFile = await compressImageFileForUpload(file, {
+        maxDimension: IMAGE_PROCESSING_DEFAULTS.maxWidth,
+        maxBytes: 1024 * 1024,
+        initialQuality: IMAGE_PROCESSING_DEFAULTS.quality,
+        outputMime: 'image/webp',
+      });
       setUploadProgress(55);
 
-      const ext = IMAGE_PROCESSING_DEFAULTS.format;
+      const contentType = resolveImageUploadContentType(processedFile);
+      const extMatch = processedFile.name.match(/\.([a-zA-Z0-9]+)$/);
+      const ext = extMatch ? extMatch[1].toLowerCase() : 'webp';
       const filePath = `avatars/${userId}/${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`;
 
       const { error: uploadError } = await supabase.storage
         .from(SOCIAL_BUCKET)
-        .upload(filePath, processedBlob, {
-          contentType: `image/${ext}`,
+        .upload(filePath, processedFile, {
+          contentType,
           upsert: false,
         });
 
@@ -153,7 +137,7 @@ export const AvatarUpload = ({
         text: err instanceof Error ? err.message : 'Could not upload avatar.',
       });
     } finally {
-      URL.revokeObjectURL(preview);
+      if (preview) URL.revokeObjectURL(preview);
       setPreviewUrl(null);
       setUploading(false);
       setUploadProgress(0);
@@ -190,9 +174,23 @@ export const AvatarUpload = ({
   return (
     <div className="flex flex-col items-center space-y-4">
       <input
-        ref={fileInputRef}
+        ref={galleryInputRef}
         type="file"
-        accept={ALLOWED_FILE_TYPES.join(',')}
+        accept={AVATAR_ACCEPT_STRING}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (file) void handleUpload(file);
+        }}
+        className="hidden"
+        disabled={disabled || uploading}
+      />
+
+      <input
+        ref={cameraInputRef}
+        type="file"
+        accept="image/*"
+        capture="user"
         onChange={(e) => {
           const file = e.target.files?.[0];
           e.target.value = '';
@@ -225,15 +223,25 @@ export const AvatarUpload = ({
         </div>
       )}
 
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-center gap-2">
         <button
           type="button"
-          onClick={() => fileInputRef.current?.click()}
+          onClick={() => galleryInputRef.current?.click()}
+          disabled={disabled || uploading}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+        >
+          <ImagePlus className="h-4 w-4" aria-hidden="true" />
+          <span>{uploading ? 'Uploading...' : 'Choose Photo'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => cameraInputRef.current?.click()}
           disabled={disabled || uploading}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
         >
           <Camera className="h-4 w-4" aria-hidden="true" />
-          <span>{uploading ? 'Uploading...' : 'Change Photo'}</span>
+          <span>Take Selfie</span>
         </button>
 
         {currentAvatarValue && (

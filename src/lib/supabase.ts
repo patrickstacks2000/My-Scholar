@@ -462,7 +462,9 @@ export async function signUpWithAccount(params: {
       emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
       data: {
         role: params.role,
+        username: cleanUsername,
         full_name: cleanFullName,
+        institution_name: cleanInstitutionName,
       },
     },
   });
@@ -481,6 +483,15 @@ export async function signUpWithAccount(params: {
     }
     if (msg.includes('invalid') && msg.includes('email')) {
       throw new Error('Please enter a valid email address.');
+    }
+    if (
+      msg.includes('database error saving new user') ||
+      (msg.includes('null value') && msg.includes('role')) ||
+      msg.includes('23502')
+    ) {
+      throw new Error(
+        'Sign-up is temporarily blocked by a database profile-trigger error. Please ask the administrator to check System Readiness in the Admin Portal.'
+      );
     }
     throw new Error(error.message);
   }
@@ -864,6 +875,19 @@ function mergeLecturerFallbackFromAuthMeta(
     merged = { ...merged, onboarding_completed: true };
   }
 
+  if (
+    !merged.startup_tour_dismissed_at &&
+    userMetadata &&
+    typeof userMetadata === 'object' &&
+    typeof userMetadata.startup_tour_dismissed_at === 'string' &&
+    userMetadata.startup_tour_dismissed_at.trim()
+  ) {
+    merged = {
+      ...merged,
+      startup_tour_dismissed_at: userMetadata.startup_tour_dismissed_at.trim(),
+    };
+  }
+
   return merged;
 }
 
@@ -1165,12 +1189,22 @@ export async function uploadLecturerCredentialDoc(params: {
   userId: string;
   file: File;
 }): Promise<{ docUrl: string; docName: string }> {
-  const storagePath = buildLecturerCredentialPath(params.userId, params.file.name);
-  const contentType = resolveUploadContentType(params.file);
+  const { compressImageFileForUpload, resolveImageUploadContentType } = await import(
+    '../utils/imageUpload'
+  );
+  const preparedFile = await compressImageFileForUpload(params.file, {
+    maxDimension: 2048,
+    maxBytes: 2.5 * 1024 * 1024,
+    initialQuality: 0.85,
+    outputMime: 'image/jpeg',
+  });
+  const storagePath = buildLecturerCredentialPath(params.userId, preparedFile.name);
+  const contentType =
+    resolveImageUploadContentType(preparedFile) || resolveUploadContentType(preparedFile);
   const { publicUrl } = await uploadObjectWithRlsFallback({
     bucket: 'lecturer-credentials',
     storagePath,
-    file: params.file,
+    file: preparedFile,
     contentType,
     upsert: true,
   });
@@ -1340,28 +1374,50 @@ export async function persistTourDismissed(
   const sessionKey = `${userId}:dismissed`;
   if (syncedTourKeysThisSession.has(sessionKey)) return;
   syncedTourKeysThisSession.add(sessionKey);
+
+  let persistedToProfile = false;
   try {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    const token = session?.access_token;
-    if (!token) {
-      syncedTourKeysThisSession.delete(sessionKey);
-      return;
+    // 1. Primary: update directly with the user's own authenticated session (passes auth.uid() = id RLS).
+    const { data: updatedRow, error: updateErr } = await supabase
+      .from('profiles')
+      .update({ startup_tour_dismissed_at: dismissedAt })
+      .eq('id', userId)
+      .select('id')
+      .maybeSingle();
+
+    if (!updateErr && updatedRow?.id) {
+      persistedToProfile = true;
     }
-    const resp = await fetch('/api/profile/tour', {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        startup_tour_dismissed_at: dismissedAt,
-        tour_dismissed: true,
-      }),
-    });
-    if (!resp.ok) {
-      syncedTourKeysThisSession.delete(sessionKey);
+
+    // 2. Fallback: server PATCH endpoint (handles legacy schemas & service-role setups).
+    if (!persistedToProfile) {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      const token = session?.access_token;
+      if (token) {
+        const resp = await fetch('/api/profile/tour', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            startup_tour_dismissed_at: dismissedAt,
+          }),
+        });
+        if (resp.ok) {
+          const payload = (await resp.json().catch(() => ({}))) as { persisted?: boolean };
+          persistedToProfile = payload.persisted === true;
+        }
+      }
+    }
+
+    // 3. Belt-and-suspenders: store in auth user_metadata if the profile row wasn't confirmed.
+    if (!persistedToProfile) {
+      await supabase.auth.updateUser({
+        data: { startup_tour_dismissed_at: dismissedAt },
+      });
     }
   } catch {
     // Best-effort profile sync; localStorage persists client state
@@ -4016,6 +4072,10 @@ export interface AdminPaymentRecord {
   verified_at?: string | null;
   reviewed_by?: string | null;
   reviewed_at?: string | null;
+  expires_at?: string | null;
+  admin_notes?: string | null;
+  rejection_reason?: string | null;
+  audit_log?: Array<Record<string, unknown>> | null;
   created_at?: string | null;
   payer?: {
     id: string;
@@ -4325,6 +4385,55 @@ export async function deleteResourceByAdmin(
   }
 }
 
+export async function updateOwnStudyResource(
+  resourceId: string,
+  payload: {
+    title?: string;
+    course_code?: string;
+    category?: string;
+    academic_year?: number | null;
+  },
+  options?: { adminToken?: string | null }
+): Promise<Resource> {
+  const token = options?.adminToken || (await getSupabaseAccessToken().catch(() => null));
+  if (!token) {
+    throw new Error('Please sign in again to edit this item.');
+  }
+  const res = await fetch(`/api/resources/${encodeURIComponent(resourceId)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as { resource?: Resource; error?: string };
+  if (!res.ok || !data.resource) {
+    throw new Error(data.error || 'Unable to update this item.');
+  }
+  return data.resource;
+}
+
+export async function deleteOwnStudyResource(
+  resourceId: string,
+  options?: { adminToken?: string | null }
+): Promise<void> {
+  const token = options?.adminToken || (await getSupabaseAccessToken().catch(() => null));
+  if (!token) {
+    throw new Error('Please sign in again to delete this item.');
+  }
+  const res = await fetch(`/api/resources/${encodeURIComponent(resourceId)}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const data = (await res.json().catch(() => ({}))) as { deletedId?: string; error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to delete this item.');
+  }
+}
+
 export async function updateShortCourseByAdmin(
   adminToken: string,
   courseId: string,
@@ -4406,7 +4515,8 @@ export async function markCommissionPaidOut(
 export async function decidePaymentByAdmin(
   adminToken: string,
   paymentId: string,
-  decision: 'approve' | 'reject' | 'refund' | 'cancel' | 'chargeback'
+  decision: 'approve' | 'reject' | 'refund' | 'cancel' | 'chargeback',
+  auditNote?: string
 ): Promise<{ payment: AdminPaymentRecord; updatedProfile: Profile | null }> {
   const res = await fetch(`/api/admin/payments/${encodeURIComponent(paymentId)}/decision`, {
     method: 'POST',
@@ -4414,7 +4524,10 @@ export async function decidePaymentByAdmin(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${adminToken}`,
     },
-    body: JSON.stringify({ decision }),
+    body: JSON.stringify({
+      decision,
+      ...(auditNote?.trim() ? { auditNote: auditNote.trim() } : {}),
+    }),
   });
   const data = (await res.json()) as {
     payment?: AdminPaymentRecord;
@@ -4433,7 +4546,8 @@ export async function decidePaymentByAdmin(
 export async function verifyPaymentRequestByAdmin(
   adminToken: string,
   paymentId: string,
-  action: 'verify' | 'reject' | 'refund' | 'cancel' | 'chargeback'
+  action: 'verify' | 'reject' | 'refund' | 'cancel' | 'chargeback',
+  auditNote?: string
 ): Promise<{ payment: AdminPaymentRecord; updatedProfile: Profile | null }> {
   const res = await fetch(`/api/payments/${encodeURIComponent(paymentId)}/verify`, {
     method: 'POST',
@@ -4441,7 +4555,10 @@ export async function verifyPaymentRequestByAdmin(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${adminToken}`,
     },
-    body: JSON.stringify({ action }),
+    body: JSON.stringify({
+      action,
+      ...(auditNote?.trim() ? { auditNote: auditNote.trim() } : {}),
+    }),
   });
   const data = (await res.json().catch(() => ({}))) as {
     payment?: AdminPaymentRecord;
@@ -4587,13 +4704,28 @@ function saveLocalReactions(items: Array<{ id: string; post_id: string; user_id:
   }
 }
 
-export async function fetchSocialPosts(): Promise<SocialPost[]> {
-  const { data, error } = await supabase
+export async function fetchSocialPosts(options?: {
+  limit?: number;
+  beforeCreatedAt?: string | null;
+}): Promise<SocialPost[]> {
+  const limit =
+    typeof options?.limit === 'number' && Number.isFinite(options.limit)
+      ? Math.max(1, Math.min(100, Math.floor(options.limit)))
+      : 25;
+
+  let query = supabase
     .from('social_posts')
     .select(
       'id, author_id, course_code, group_id, post_type, body, shared_url, contact_handle_or_note, attachment_url, attachment_name, attachment_type, created_at'
     )
-    .order('created_at', { ascending: false });
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  if (options?.beforeCreatedAt) {
+    query = query.lt('created_at', options.beforeCreatedAt);
+  }
+
+  const { data, error } = await query;
 
   if (error) {
     logSupabaseError('social_posts', 'select', error);

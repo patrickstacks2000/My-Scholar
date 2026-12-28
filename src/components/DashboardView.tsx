@@ -8,7 +8,9 @@ import {
   CalendarDays,
   ExternalLink,
   FileText,
+  Film,
   Layers,
+  Link2,
   Lock,
   PlaySquare,
   RefreshCw,
@@ -44,6 +46,7 @@ import {
 } from '../utils/engagement';
 import {
   isExternalLinkStub,
+  isLocallyUploadedResource,
   resourceMatchesUserProgramOrInstitution,
 } from '../utils/fileHubSearch';
 import type { PracticeAttempt } from '../utils/examFolder';
@@ -56,6 +59,7 @@ import {
 import { computeSubscriptionState } from '../utils/subscription';
 import type { UserEntitlement } from '../utils/entitlements';
 import type { WorkspaceSection } from './AppShell';
+import { AdminDashboardSummaryCard } from './AdminDashboardSummaryCard';
 
 const DashboardActivityChart = lazy(() => import('./DashboardActivityChart'));
 const UploadResourceModal = lazy(() =>
@@ -64,11 +68,17 @@ const UploadResourceModal = lazy(() =>
 
 interface DashboardViewProps {
   profile: Profile;
+  adminToken?: string | null;
   entitlements?: ReadonlyArray<UserEntitlement> | null;
   onNavigate: (section: WorkspaceSection) => void;
 }
 
-export function DashboardView({ profile, entitlements, onNavigate }: DashboardViewProps) {
+export function DashboardView({
+  profile,
+  adminToken,
+  entitlements,
+  onNavigate,
+}: DashboardViewProps) {
   const [resources, setResources] = useState<Resource[]>([]);
   const [allInstitutions, setAllInstitutions] = useState<Institution[]>([]);
   const [institution, setInstitution] = useState<Institution | null>(null);
@@ -82,6 +92,7 @@ export function DashboardView({ profile, entitlements, onNavigate }: DashboardVi
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [recentScope, setRecentScope] = useState<'all' | 'mine'>('all');
 
   const loadEpochRef = useRef(0);
 
@@ -164,21 +175,34 @@ export function DashboardView({ profile, entitlements, onNavigate }: DashboardVi
 
   const savedCourses = useMemo(() => getSavedCoursesForProfile(profile), [profile]);
 
-  const realResources = useMemo(() => {
+  const allApprovedResources = useMemo(() => {
     const nonDemo = filterRealResourcesOnly(resources);
-    return nonDemo.filter((item) => {
-      if (isExternalLinkStub(item)) return false;
-      if (profile.role === 'admin') return true;
-      return resourceMatchesUserProgramOrInstitution(
-        item,
-        allInstitutions,
-        profile,
-        savedCourses
-      );
-    });
-  }, [resources, allInstitutions, profile, savedCourses]);
-  const fileResources = realResources.filter((r) => r.hub_type === 'file');
-  const videoResources = realResources.filter((r) => r.hub_type === 'video');
+    return nonDemo
+      .filter((item) => !isExternalLinkStub(item))
+      .sort((a, b) => {
+        const localA = isLocallyUploadedResource(a) ? 1 : 0;
+        const localB = isLocallyUploadedResource(b) ? 1 : 0;
+        if (localB !== localA) return localB - localA;
+        const dateA = a.created_at ? new Date(a.created_at).getTime() : 0;
+        const dateB = b.created_at ? new Date(b.created_at).getTime() : 0;
+        return dateB - dateA;
+      });
+  }, [resources]);
+
+  const myCourseResources = useMemo(() => {
+    if (profile.role === 'admin') return allApprovedResources;
+    return allApprovedResources.filter((item) =>
+      resourceMatchesUserProgramOrInstitution(item, allInstitutions, profile, savedCourses)
+    );
+  }, [allApprovedResources, allInstitutions, profile, savedCourses]);
+
+  const fileResources = allApprovedResources.filter((r) => r.hub_type === 'file');
+  const videoResources = allApprovedResources.filter((r) => r.hub_type === 'video');
+  const myFileCount = myCourseResources.filter((r) => r.hub_type === 'file').length;
+  const myVideoCount = myCourseResources.filter((r) => r.hub_type === 'video').length;
+  const visibleRecentResources =
+    recentScope === 'mine' ? myCourseResources : allApprovedResources;
+  const realResources = allApprovedResources;
   const subState = computeSubscriptionState(profile, Date.now(), entitlements);
 
   const analytics = useMemo(
@@ -259,6 +283,13 @@ export function DashboardView({ profile, entitlements, onNavigate }: DashboardVi
           </button>
         </div>
       </section>
+
+      {profile.role === 'admin' && (
+        <AdminDashboardSummaryCard
+          adminToken={adminToken ?? null}
+          onOpenAdmin={() => onNavigate('admin')}
+        />
+      )}
 
       {profile.role === 'lecturer' && !isApprovedLecturer(profile) && (
         <section
@@ -346,6 +377,11 @@ export function DashboardView({ profile, entitlements, onNavigate }: DashboardVi
             </p>
             <p className="mt-1.5 text-sm text-slate-600">
               Course handouts, past papers, and reading guides.
+              {!loading && profile.role !== 'admin' && myFileCount > 0 && (
+                <span className="block mt-1 text-xs font-medium text-[#1E3A5F] tabular-nums">
+                  {myFileCount} in your courses &amp; program
+                </span>
+              )}
             </p>
           </div>
           <button
@@ -369,6 +405,11 @@ export function DashboardView({ profile, entitlements, onNavigate }: DashboardVi
             </p>
             <p className="mt-1.5 text-sm text-slate-600">
               Recorded lectures, worked tutorials, and lab walkthroughs.
+              {!loading && profile.role !== 'admin' && myVideoCount > 0 && (
+                <span className="block mt-1 text-xs font-medium text-[#1E3A5F] tabular-nums">
+                  {myVideoCount} in your courses &amp; program
+                </span>
+              )}
             </p>
           </div>
           <button
@@ -678,19 +719,54 @@ export function DashboardView({ profile, entitlements, onNavigate }: DashboardVi
 
       {/* Recent Accessible Resources */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
-          <h2 className="font-display text-base font-semibold text-slate-900">
-            Recent Program Resources
-          </h2>
-          <span className="text-xs font-mono text-slate-500 tabular-nums">
-            {loading ? 'Loading…' : `${realResources.length} total`}
-          </span>
+        <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900">
+              Recent Study Materials
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+              {loading
+                ? 'Loading…'
+                : `${visibleRecentResources.length} available · Uploaded files shown first`}
+            </p>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Recent materials scope"
+            className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1"
+          >
+            <button
+              type="button"
+              aria-pressed={recentScope === 'all'}
+              onClick={() => setRecentScope('all')}
+              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                recentScope === 'all'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              All ({allApprovedResources.length})
+            </button>
+            <button
+              type="button"
+              aria-pressed={recentScope === 'mine'}
+              onClick={() => setRecentScope('mine')}
+              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                recentScope === 'mine'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              My Courses ({myCourseResources.length})
+            </button>
+          </div>
         </div>
 
         {loading ? (
           <div className="divide-y divide-slate-100">
             {[1, 2, 3].map((row) => (
-              <div key={row} className="px-6 py-4 flex items-center justify-between gap-4">
+              <div key={row} className="px-4 sm:px-6 py-4 flex items-center justify-between gap-4">
                 <div className="space-y-2 flex-1">
                   <div className="h-4 w-56 bg-slate-100 rounded animate-pulse" />
                   <div className="h-3 w-36 bg-slate-100 rounded animate-pulse" />
@@ -699,25 +775,58 @@ export function DashboardView({ profile, entitlements, onNavigate }: DashboardVi
               </div>
             ))}
           </div>
-        ) : realResources.length === 0 ? (
+        ) : visibleRecentResources.length === 0 ? (
           <div className="px-6 py-12 text-center">
             <p className="text-sm font-medium text-slate-900">
-              No resources published for your program yet
+              {recentScope === 'mine'
+                ? 'No materials matched your saved courses yet'
+                : 'No study materials published yet'}
             </p>
             <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
-              Resources scoped to your degree program will appear here automatically as lecturers
-              and administrators add materials.
+              {recentScope === 'mine'
+                ? 'Switch to All Materials above to browse the full library, or add courses in your Profile.'
+                : 'Approved files and video lectures will appear here automatically as they are added.'}
             </p>
+            {recentScope === 'mine' && allApprovedResources.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setRecentScope('all')}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#162C49]"
+              >
+                Show All Materials
+              </button>
+            )}
           </div>
         ) : (
           <div className="divide-y divide-slate-100">
-            {realResources.slice(0, 6).map((item) => (
+            {visibleRecentResources.slice(0, 6).map((item) => {
+              const isLocalUpload = isLocallyUploadedResource(item);
+              return (
               <div
                 key={item.id}
-                className="px-6 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70 transition-colors"
+                className="px-4 sm:px-6 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70 transition-colors"
               >
                 <div className="min-w-0">
-                  <p className="text-sm font-medium text-slate-900 truncate">{item.title}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm font-medium text-slate-900 break-words sm:truncate">
+                      {item.title}
+                    </p>
+                    {isLocalUpload ? (
+                      <span className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-900 shrink-0">
+                        {item.hub_type === 'video' ? (
+                          <Film className="h-2.5 w-2.5" aria-hidden="true" />
+                        ) : (
+                          <FileText className="h-2.5 w-2.5" aria-hidden="true" />
+                        )}
+                        <span>{item.hub_type === 'video' ? 'Uploaded Video' : 'Uploaded File'}</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-900 shrink-0">
+                        <Link2 className="h-2.5 w-2.5" aria-hidden="true" />
+                        <span>External Link</span>
+                      </span>
+                    )}
+                  </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
                     <span>{item.hub_type === 'video' ? 'Video Lecture' : 'Study File'}</span>
                     {item.course_code && (
@@ -781,7 +890,8 @@ export function DashboardView({ profile, entitlements, onNavigate }: DashboardVi
                   )}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

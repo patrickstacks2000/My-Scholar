@@ -1,0 +1,6 @@
+/.well-known/assetlinks.json  /.well-known/assetlinks.json  200
+/sw.js                        /sw.js                        200
+/offline.html                 /offline.html                 200
+/manifest.webmanifest         /manifest.webmanifest         200
+/manifest.json                /manifest.json                200
+/*                            /index.html                   200

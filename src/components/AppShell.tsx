@@ -8,6 +8,7 @@ import {
   ClipboardCheck,
   Compass,
   CreditCard,
+  Download,
   FileText,
   GraduationCap,
   Layers,
@@ -41,6 +42,9 @@ import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
 import { BrandLogo } from './BrandLogo';
 import { InitialsAvatar } from './InitialsAvatar';
 import { LegalFooterBar } from './LegalFooterBar';
+import { NotificationsBellDrawer } from './NotificationsBellDrawer';
+import { OfflineBanner } from './OfflineBanner';
+import { usePWAInstall } from '../hooks/usePWAInstall';
 
 export type WorkspaceSection =
   | 'dashboard'
@@ -65,6 +69,11 @@ interface AppShellProps {
   activeSection: WorkspaceSection;
   onSelectSection: (section: WorkspaceSection) => void;
   profile: Profile;
+  accessToken?: string | null;
+  dmUnreadCount?: number;
+  pushPromptReason?: string | null;
+  onEnablePush?: () => void;
+  onDismissPushPrompt?: () => void;
   onSignOut: () => void;
   onOpenUpgrade: (preferredPlan?: SubscriptionPlanId) => void;
   onOpenAdminPortal?: () => void;
@@ -101,6 +110,11 @@ export function AppShell({
   activeSection,
   onSelectSection,
   profile,
+  accessToken,
+  dmUnreadCount = 0,
+  pushPromptReason,
+  onEnablePush,
+  onDismissPushPrompt,
   onSignOut,
   onOpenUpgrade,
   onOpenAdminPortal,
@@ -113,6 +127,7 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const { isInstallable, isInstalled, install } = usePWAInstall();
   const subState = computeSubscriptionState(profile, Date.now(), entitlements);
   const allowUpload = canUploadResources(profile);
   const showTeachingTab = isApprovedLecturer(profile);
@@ -236,6 +251,16 @@ export function AppShell({
               >
                 <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span className="truncate">{item.label}</span>
+                {item.id === 'social' && dmUnreadCount > 0 && (
+                  <span
+                    className={`ml-auto min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-semibold flex items-center justify-center tabular-nums shrink-0 ${
+                      isActive ? 'bg-white text-[#1E3A5F]' : 'bg-red-600 text-white'
+                    }`}
+                    aria-label={`${dmUnreadCount} unread direct messages`}
+                  >
+                    {dmUnreadCount > 99 ? '99+' : dmUnreadCount}
+                  </span>
+                )}
                 {item.badgeDot && (
                   <span
                     className="ml-auto h-2 w-2 rounded-full bg-amber-500 shrink-0"
@@ -264,6 +289,16 @@ export function AppShell({
               </p>
             </div>
           </div>
+          {isInstallable && !isInstalled && (
+            <button
+              type="button"
+              onClick={() => void install()}
+              className="w-full flex items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] px-3 py-2 text-sm font-semibold text-white hover:bg-[#162C49] transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+            >
+              <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Install App</span>
+            </button>
+          )}
           {onReplayTour && !isPaymentsOnly && (
             <button
               type="button"
@@ -323,6 +358,16 @@ export function AppShell({
                   >
                     <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                     <span className="truncate">{item.label}</span>
+                    {item.id === 'social' && dmUnreadCount > 0 && (
+                      <span
+                        className={`ml-auto min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-semibold flex items-center justify-center tabular-nums shrink-0 ${
+                          isActive ? 'bg-white text-[#1E3A5F]' : 'bg-red-600 text-white'
+                        }`}
+                        aria-label={`${dmUnreadCount} unread direct messages`}
+                      >
+                        {dmUnreadCount > 99 ? '99+' : dmUnreadCount}
+                      </span>
+                    )}
                     {item.badgeDot && (
                       <span
                         className="ml-auto h-2 w-2 rounded-full bg-amber-500 shrink-0"
@@ -348,6 +393,19 @@ export function AppShell({
                   <p className="truncate text-xs text-slate-500">{roleLabel}</p>
                 </div>
               </div>
+              {isInstallable && !isInstalled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    void install();
+                  }}
+                  className="w-full flex items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] px-3 py-2 text-sm font-semibold text-white hover:bg-[#162C49]"
+                >
+                  <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>Install App</span>
+                </button>
+              )}
               {onReplayTour && !isPaymentsOnly && (
                 <button
                   type="button"
@@ -380,6 +438,9 @@ export function AppShell({
           isKuzipaMobileFull ? 'h-[100dvh] overflow-hidden lg:h-auto lg:overflow-visible' : ''
         }`}
       >
+        <OfflineBanner
+          onOpenOfflineLibrary={() => handleNavClick(isPaymentsOnly ? 'payments' : 'files')}
+        />
         <header className="shrink-0 sticky top-0 z-20 bg-white/95 backdrop-blur-xs border-b border-slate-200 px-3 sm:px-8 py-2.5 sm:py-3.5">
           <div className="max-w-6xl mx-auto flex items-center justify-between gap-2 sm:gap-8 min-w-0">
             <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
@@ -466,6 +527,22 @@ export function AppShell({
                   {activeSection === 'files' ? 'Browse Video Hub' : 'Browse File Hub'}
                 </button>
               )}
+
+              <NotificationsBellDrawer
+                accessToken={accessToken ?? null}
+                onNavigateSection={(sec) => handleNavClick(sec as WorkspaceSection)}
+              />
+
+              <button
+                type="button"
+                onClick={onSignOut}
+                title="One-tap sign out"
+                aria-label="Sign out"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+              >
+                <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Sign Out</span>
+              </button>
             </div>
           </div>
         </header>
@@ -521,6 +598,38 @@ export function AppShell({
                     <X className="h-4 w-4" />
                   </button>
                 )}
+              </div>
+            )}
+            {pushPromptReason && onEnablePush && (
+              <div
+                role="region"
+                aria-label="Notification alert preference"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3 text-xs sm:text-sm text-slate-800 shrink-0"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold text-slate-900">Get instant alerts for {pushPromptReason}</p>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Enable push alerts so you are notified immediately when payment receipts or study updates finish.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onDismissPushPrompt && (
+                    <button
+                      type="button"
+                      onClick={onDismissPushPrompt}
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    >
+                      Not now
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onEnablePush}
+                    className="rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49]"
+                  >
+                    Enable Alerts
+                  </button>
+                </div>
               </div>
             )}
             {children}

@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Bookmark,
   CheckCircle2,
   ExternalLink,
   Film,
@@ -8,16 +9,19 @@ import {
   Link2,
   Loader2,
   Lock,
+  Pencil,
   Play,
   PlaySquare,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
   ResourceEntitlementError,
+  deleteOwnStudyResource,
   fetchHubResources,
   fetchInstitutionsAndPrograms,
   fetchMyContributedResources,
@@ -25,6 +29,7 @@ import {
   getFlaggedVideoReports,
   getSupabaseAccessToken,
   reportBrokenVideo,
+  updateOwnStudyResource,
 } from '../lib/supabase';
 import {
   VIDEO_HUB_CATEGORIES,
@@ -48,8 +53,15 @@ import {
   resolveResourceInstitutionTag,
   type FileHubInstitutionFilter,
 } from '../utils/fileHubSearch';
+import {
+  canUserManageResource,
+  loadBookmarkedResourceIds,
+  loadCachedBookmarkMeta,
+  toggleBookmarkedResource,
+} from '../utils/bookmarks';
 import { formatFileSize } from '../utils/kuzipa';
 import { GeneralPaymentRequestForm } from './GeneralPaymentRequestForm';
+import { EditResourceModal } from './EditResourceModal';
 
 const UploadResourceModal = lazy(() =>
   import('./UploadResourceModal').then((m) => ({ default: m.UploadResourceModal }))
@@ -57,6 +69,7 @@ const UploadResourceModal = lazy(() =>
 
 interface VideoHubViewProps {
   profile: Profile;
+  adminToken?: string | null;
 }
 
 interface VideoHubApiItem {
@@ -188,7 +201,7 @@ function getApprovalBadgeProps(status: string | null | undefined): {
   };
 }
 
-export function VideoHubView({ profile }: VideoHubViewProps) {
+export function VideoHubView({ profile, adminToken }: VideoHubViewProps) {
   const [videos, setVideos] = useState<Resource[]>([]);
   const [myContributions, setMyContributions] = useState<Resource[]>([]);
   const [institutions, setInstitutions] = useState<Institution[]>([]);
@@ -204,6 +217,15 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
     'all'
   );
   const [onlyMyCourses, setOnlyMyCourses] = useState(false);
+  const [onlySaved, setOnlySaved] = useState(false);
+  const [bookmarkedIds, setBookmarkedIds] = useState<string[]>(() =>
+    loadBookmarkedResourceIds(profile.id)
+  );
+  const [editingVideo, setEditingVideo] = useState<Resource | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const [activeVideo, setActiveVideo] = useState<Resource | null>(null);
   const [signedPlaybackUrl, setSignedPlaybackUrl] = useState<string | null>(null);
@@ -371,7 +393,18 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
     return Array.from(tags).sort();
   }, [visibleScopeVideos, institutions]);
 
+  useEffect(() => {
+    setBookmarkedIds(loadBookmarkedResourceIds(profile.id));
+  }, [profile.id]);
+
+  const savedVideoCount = useMemo(() => {
+    const cachedMeta = loadCachedBookmarkMeta(profile.id);
+    const videoIds = new Set(visibleScopeVideos.map((v) => v.id));
+    return bookmarkedIds.filter((id) => videoIds.has(id) || cachedMeta[id]?.hub_type === 'video').length;
+  }, [visibleScopeVideos, bookmarkedIds, profile.id]);
+
   const filteredVideos = useMemo(() => {
+    const bookmarkedSet = new Set(bookmarkedIds);
     const baseFiltered = filterVideoHubResources(visibleScopeVideos, institutions, {
       search,
       originScope: 'all',
@@ -381,6 +414,9 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
     });
 
     return baseFiltered.filter((item) => {
+      if (onlySaved && !bookmarkedSet.has(item.id)) {
+        return false;
+      }
       if (onlyMyCourses && savedCourses.length > 0 && !resourceMatchesSavedCourses(item, savedCourses)) {
         return false;
       }
@@ -405,6 +441,8 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
     institutionFilter,
     approvalFilter,
     onlyMyCourses,
+    onlySaved,
+    bookmarkedIds,
     savedCourses,
   ]);
 
@@ -472,6 +510,7 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
     setInstitutionFilter('All');
     setApprovalFilter('all');
     setOnlyMyCourses(false);
+    setOnlySaved(false);
   };
 
   const hasActiveFilters = Boolean(
@@ -481,8 +520,57 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
       yearFilter !== 'all' ||
       institutionFilter !== 'All' ||
       approvalFilter !== 'all' ||
-      onlyMyCourses
+      onlyMyCourses ||
+      onlySaved
   );
+
+  const handleToggleBookmark = (item: Resource) => {
+    const next = toggleBookmarkedResource(profile.id, item);
+    setBookmarkedIds(next.ids);
+  };
+
+  const handleSaveEdit = async (payload: {
+    title: string;
+    course_code: string;
+    category: string;
+    academic_year: number | null;
+  }) => {
+    if (!editingVideo) return;
+    setSavingEdit(true);
+    setEditError(null);
+    try {
+      const updated = await updateOwnStudyResource(editingVideo.id, payload, {
+        adminToken: profile.role === 'admin' ? adminToken : null,
+      });
+      setVideos((prev) =>
+        prev.map((row) => (row.id === updated.id ? { ...row, ...updated } : row))
+      );
+      setEditingVideo(null);
+      setAddedNotice('Video details updated.');
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Unable to save changes.');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleConfirmDelete = async (resourceId: string) => {
+    setDeletingId(resourceId);
+    setErrorMessage(null);
+    try {
+      await deleteOwnStudyResource(resourceId, {
+        adminToken: profile.role === 'admin' ? adminToken : null,
+      });
+      setVideos((prev) => prev.filter((row) => row.id !== resourceId));
+      setMyContributions((prev) => prev.filter((row) => row.id !== resourceId));
+      setConfirmDeleteId(null);
+      setAddedNotice('Video removed from Video Hub.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to delete video.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const handleReportBrokenVideo = async (video: Resource) => {
     setReportingId(video.id);
@@ -610,7 +698,20 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
             )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              aria-pressed={onlySaved}
+              onClick={() => setOnlySaved((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                onlySaved
+                  ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Bookmark className={`h-3.5 w-3.5 ${onlySaved ? 'fill-current' : ''}`} aria-hidden="true" />
+              <span>Saved ({savedVideoCount})</span>
+            </button>
             <span className="text-xs text-slate-600 tabular-nums whitespace-nowrap">
               {filteredVideos.length} {filteredVideos.length === 1 ? 'item' : 'items'}
             </span>
@@ -985,6 +1086,31 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      aria-label={
+                        bookmarkedIds.includes(video.id)
+                          ? `Remove ${video.title} from saved`
+                          : `Save ${video.title}`
+                      }
+                      aria-pressed={bookmarkedIds.includes(video.id)}
+                      title={
+                        bookmarkedIds.includes(video.id)
+                          ? 'Saved for quick revisit'
+                          : 'Save for quick revisit'
+                      }
+                      onClick={() => handleToggleBookmark(video)}
+                      className={`inline-flex items-center justify-center rounded-lg border p-2 transition-colors ${
+                        bookmarkedIds.includes(video.id)
+                          ? 'border-[#1E3A5F] bg-[#1E3A5F]/10 text-[#1E3A5F]'
+                          : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+                      }`}
+                    >
+                      <Bookmark
+                        className={`h-3.5 w-3.5 ${bookmarkedIds.includes(video.id) ? 'fill-current' : ''}`}
+                        aria-hidden="true"
+                      />
+                    </button>
                     {canPlayInApp && (
                       <button
                         type="button"
@@ -1009,6 +1135,54 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
                         <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                         <span>Open Link</span>
                       </a>
+                    )}
+                    {canUserManageResource(video, profile) && confirmDeleteId !== video.id && (
+                      <>
+                        <button
+                          type="button"
+                          aria-label={`Edit ${video.title}`}
+                          title="Edit details"
+                          onClick={() => {
+                            setEditError(null);
+                            setEditingVideo(video);
+                          }}
+                          className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Delete ${video.title}`}
+                          title="Delete video"
+                          onClick={() => setConfirmDeleteId(video.id)}
+                          className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-2 text-slate-600 hover:border-red-200 hover:bg-red-50 hover:text-red-700"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </>
+                    )}
+                    {canUserManageResource(video, profile) && confirmDeleteId === video.id && (
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={deletingId === video.id}
+                          onClick={() => void handleConfirmDelete(video.id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-60"
+                        >
+                          {deletingId === video.id && (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          )}
+                          <span>Delete</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingId === video.id}
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          Cancel
+                        </button>
+                      </div>
                     )}
                   </div>
                 </article>
@@ -1249,6 +1423,17 @@ export function VideoHubView({ profile }: VideoHubViewProps) {
           />
         </Suspense>
       )}
+
+      <EditResourceModal
+        resource={editingVideo}
+        categories={VIDEO_HUB_CATEGORIES}
+        saving={savingEdit}
+        error={editError}
+        onClose={() => {
+          if (!savingEdit) setEditingVideo(null);
+        }}
+        onSave={handleSaveEdit}
+      />
     </div>
   );
 }

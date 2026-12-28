@@ -37,6 +37,7 @@ import {
   type Program,
 } from '../utils/academic';
 import { CourseProfileSelector } from './CourseProfileSelector';
+import { AppInstallGuideCard } from './AppInstallGuideCard';
 import {
   OPERATOR_DETAILS,
   getStoredMarketingOptIn,
@@ -718,29 +719,45 @@ export function ProfileView({
                 >
                   Qualification Document (PDF, JPG, PNG, HEIC, WEBP, DOC, or DOCX)
                 </label>
-                <label
-                  htmlFor="profile-credential-doc"
-                  className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-3 cursor-pointer hover:border-[#1E3A5F] hover:bg-white transition-colors"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <FileUp className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />
-                    <span className="text-sm text-slate-800 truncate">
-                      {credentialFile
-                        ? credentialFile.name
-                        : profile.qualification_doc_name || 'Upload replacement qualification document…'}
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                  <label
+                    htmlFor="profile-credential-doc"
+                    className="flex-1 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-3 cursor-pointer hover:border-[#1E3A5F] hover:bg-white transition-colors"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <FileUp className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />
+                      <span className="text-sm text-slate-800 truncate">
+                        {credentialFile
+                          ? credentialFile.name
+                          : profile.qualification_doc_name || 'Upload replacement qualification document…'}
+                      </span>
+                    </div>
+                    <span className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 shrink-0">
+                      Choose File
                     </span>
-                  </div>
-                  <span className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 shrink-0">
-                    Choose File
-                  </span>
-                  <input
-                    id="profile-credential-doc"
-                    type="file"
-                    accept=".pdf,.jpg,.jpeg,.png,.heic,.heif,.webp,.doc,.docx,application/pdf,image/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                    onChange={handleCredentialFileChange}
-                    className="sr-only"
-                  />
-                </label>
+                    <input
+                      id="profile-credential-doc"
+                      type="file"
+                      accept=".pdf,.jpg,.jpeg,.png,.heic,.heif,.webp,.doc,.docx,application/pdf,image/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                      onChange={handleCredentialFileChange}
+                      className="sr-only"
+                    />
+                  </label>
+                  <label
+                    htmlFor="profile-credential-camera"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-3 text-xs font-medium text-slate-800 cursor-pointer hover:bg-slate-50 shrink-0"
+                  >
+                    <span>Take Photo</span>
+                    <input
+                      id="profile-credential-camera"
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={handleCredentialFileChange}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
               </div>
             </>
           )}
@@ -856,6 +873,9 @@ export function ProfileView({
           </button>
         </div>
       </section>
+
+      {/* Mobile App & Android APK Install / Troubleshooting Guide */}
+      <AppInstallGuideCard />
 
       {/* Delete Account & Personal Data Section */}
       <section className="bg-white border border-red-200 rounded-xl p-6 sm:p-8 space-y-4">

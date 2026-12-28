@@ -5,7 +5,14 @@ export const ALLOWED_FILE_TYPES: readonly string[] = [
   'image/png',
   'image/gif',
   'image/webp',
+  'image/heic',
+  'image/heif',
+  'image/heic-sequence',
+  'image/heif-sequence',
 ];
+
+export const AVATAR_ACCEPT_STRING =
+  'image/jpeg,image/png,image/gif,image/webp,image/heic,image/heif,.jpg,.jpeg,.png,.gif,.webp,.heic,.heif';
 
 export const IMAGE_PROCESSING_DEFAULTS = {
   maxWidth: 512,

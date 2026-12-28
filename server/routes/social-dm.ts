@@ -1,6 +1,23 @@
 import express, { type Request, type Response } from 'express';
-import { supabaseAdmin, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_URL } from '../lib/supabaseAdmin.ts';
+import {
+  createScopedSupabaseClient,
+  supabaseAdmin,
+  SUPABASE_SERVICE_ROLE_KEY,
+  SUPABASE_URL,
+} from '../lib/supabaseAdmin.ts';
+import {
+  createOrGetThreadBetweenUsers,
+  fetchThreadById,
+  fetchThreadMessages,
+  fetchThreadMessageStats,
+  fetchUserDmThreads,
+  isMissingRelationOrColumnError,
+  markThreadMessagesRead,
+  otherThreadParticipant,
+  sendMessageInThread,
+} from '../lib/dmHelpers.ts';
 import { enforceAiRateLimit, extractClientIp } from '../../src/utils/serverRateLimit.ts';
+import type { SupabaseClient } from '@supabase/supabase-js';
 
 const router = express.Router();
 
@@ -23,34 +40,33 @@ function requireUserId(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-async function getThread(threadId: string) {
-  return supabaseAdmin
-    .from('dm_threads')
-    .select('id, user_a, user_b')
-    .eq('id', threadId)
-    .maybeSingle();
-}
-
-function otherParticipant(thread: { user_a: string; user_b: string }, userId: string): string {
-  return thread.user_a === userId ? thread.user_b : thread.user_a;
-}
-
-async function hasEitherUserBlocked(userId: string, peerId: string): Promise<boolean> {
-  const { data, error } = await supabaseAdmin
+async function hasEitherUserBlocked(
+  db: SupabaseClient,
+  userId: string,
+  peerId: string
+): Promise<boolean> {
+  const { data, error } = await db
     .from('dm_blocks')
     .select('blocker_id')
     .or(
       `and(blocker_id.eq.${userId},blocked_id.eq.${peerId}),and(blocker_id.eq.${peerId},blocked_id.eq.${userId})`
     )
     .limit(1);
-  if (error) throw error;
+  if (error) {
+    if (isMissingRelationOrColumnError(error)) return false;
+    throw error;
+  }
   return (data?.length ?? 0) > 0;
 }
 
-async function areUsersPeers(userId: string, peerId: string): Promise<boolean> {
+async function areUsersPeers(
+  db: SupabaseClient,
+  userId: string,
+  peerId: string
+): Promise<boolean> {
   if (!userId || !peerId || userId === peerId) return false;
   try {
-    const { data, error } = await supabaseAdmin.rpc('are_peers', {
+    const { data, error } = await db.rpc('are_peers', {
       p_user_a: userId,
       p_user_b: peerId,
     });
@@ -58,7 +74,7 @@ async function areUsersPeers(userId: string, peerId: string): Promise<boolean> {
   } catch {
     // Fall back to direct peer_connections check if RPC not yet migrated
   }
-  const { data: rows, error: pcError } = await supabaseAdmin
+  const { data: rows, error: pcError } = await db
     .from('peer_connections')
     .select('id')
     .eq('status', 'accepted')
@@ -112,16 +128,6 @@ function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 }
 
-function isMissingRelationOrColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
-  if (!err) return false;
-  return (
-    err.code === '42P01' ||
-    err.code === '42703' ||
-    err.code === 'PGRST204' ||
-    err.code === 'PGRST205'
-  );
-}
-
 function logSocialDmError(
   route: string,
   table: string,
@@ -151,12 +157,13 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
     return;
   }
 
+  const db = createScopedSupabaseClient(req.headers.authorization);
+
   try {
-    const { data: threadRows, error: threadsError } = await supabaseAdmin
-      .from('dm_threads')
-      .select('id, user_a, user_b, last_message_text, last_message_at, updated_at')
-      .or(`user_a.eq.${userId},user_b.eq.${userId}`)
-      .order('updated_at', { ascending: false });
+    const { threads: threadList, variant, error: threadsError } = await fetchUserDmThreads(
+      db,
+      userId
+    );
 
     if (threadsError) {
       logSocialDmError('GET /api/social/dm/threads', 'dm_threads', threadsError, authPresent);
@@ -173,34 +180,26 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
       return;
     }
 
-    const threadList = threadRows ?? [];
     if (!threadList.length) {
       res.json({ totalUnread: 0, threads: [] });
       return;
     }
 
     const peerIds = Array.from(
-      new Set(threadList.map((thread) => otherParticipant(thread, userId)))
+      new Set(threadList.map((thread) => otherThreadParticipant(thread, userId)))
     ).filter(Boolean);
     const threadIds = threadList.map((thread) => thread.id).filter(Boolean);
 
-    const [profilesRes, unreadRes, blocksRes, peersRes] = await Promise.all([
+    const [profilesRes, msgStats, blocksRes, peersRes] = await Promise.all([
       peerIds.length > 0
-        ? supabaseAdmin.from('profiles').select('id, full_name, role').in('id', peerIds)
+        ? db.from('profiles').select('id, full_name, role').in('id', peerIds)
         : Promise.resolve({ data: [], error: null }),
-      threadIds.length > 0
-        ? supabaseAdmin
-            .from('dm_messages')
-            .select('thread_id')
-            .in('thread_id', threadIds)
-            .eq('recipient_id', userId)
-            .is('read_at', null)
-        : Promise.resolve({ data: [], error: null }),
-      supabaseAdmin
+      fetchThreadMessageStats(db, threadIds, userId, threadList, variant),
+      db
         .from('dm_blocks')
         .select('blocker_id, blocked_id')
         .or(`blocker_id.eq.${userId},blocked_id.eq.${userId}`),
-      supabaseAdmin
+      db
         .from('peer_connections')
         .select('requester_id, addressee_id')
         .eq('status', 'accepted')
@@ -210,10 +209,10 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
     if (profilesRes.error) {
       logSocialDmError('GET /api/social/dm/threads', 'profiles', profilesRes.error, authPresent);
     }
-    if (unreadRes.error) {
-      logSocialDmError('GET /api/social/dm/threads', 'dm_messages', unreadRes.error, authPresent);
+    if (msgStats.error && !isMissingRelationOrColumnError(msgStats.error)) {
+      logSocialDmError('GET /api/social/dm/threads', 'dm_messages', msgStats.error, authPresent);
     }
-    if (blocksRes.error) {
+    if (blocksRes.error && !isMissingRelationOrColumnError(blocksRes.error)) {
       logSocialDmError('GET /api/social/dm/threads', 'dm_blocks', blocksRes.error, authPresent);
     }
     if (peersRes.error && !isMissingRelationOrColumnError(peersRes.error)) {
@@ -230,10 +229,6 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
         (profile) => [profile.id, profile]
       )
     );
-    const unreadByThread = new Map<string, number>();
-    for (const row of (unreadRes.data ?? []) as Array<{ thread_id: string }>) {
-      unreadByThread.set(row.thread_id, (unreadByThread.get(row.thread_id) ?? 0) + 1);
-    }
 
     const blockedByMe = new Set<string>();
     const blockedYou = new Set<string>();
@@ -243,8 +238,13 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
     }
 
     const threads = threadList.map((thread) => {
-      const peerId = otherParticipant(thread, userId);
+      const peerId = otherThreadParticipant(thread, userId);
       const peer = profiles.get(peerId);
+      const lastMessage =
+        msgStats.lastMessageByThread.get(thread.id) ??
+        (thread.last_message_text
+          ? { body: thread.last_message_text, createdAt: thread.last_message_at }
+          : null);
       return {
         id: thread.id,
         peer: {
@@ -257,10 +257,8 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
         isBlocked: blockedByMe.has(peerId) || blockedYou.has(peerId),
         blockedByMe: blockedByMe.has(peerId),
         blockedYou: blockedYou.has(peerId),
-        lastMessage: thread.last_message_text
-          ? { body: thread.last_message_text, createdAt: thread.last_message_at }
-          : null,
-        unreadCount: unreadByThread.get(thread.id) ?? 0,
+        lastMessage,
+        unreadCount: msgStats.unreadByThread.get(thread.id) ?? 0,
         updatedAt: thread.updated_at,
       };
     });
@@ -302,25 +300,21 @@ router.get(
       return;
     }
 
+    const db = createScopedSupabaseClient(req.headers.authorization);
+
     try {
-      const { data: thread, error: threadError } = await getThread(req.params.threadId);
+      const { thread, error: threadError } = await fetchThreadById(db, req.params.threadId);
       if (threadError) throw threadError;
       if (!thread || (thread.user_a !== userId && thread.user_b !== userId)) {
         res.status(403).json({ error: 'Access denied to this conversation.' });
         return;
       }
 
-      let query = supabaseAdmin
-        .from('dm_messages')
-        .select('id, thread_id, sender_id, recipient_id, body, read_at, created_at')
-        .eq('thread_id', thread.id)
-        .order('created_at', { ascending: false })
-        .limit(limit);
-      if (typeof before === 'string') query = query.lt('created_at', before);
-
-      const { data: messageRows, error: messagesError } = await query;
+      const { messages, error: messagesError } = await fetchThreadMessages(db, thread, {
+        limit,
+        before: typeof before === 'string' ? before : undefined,
+      });
       if (messagesError) throw messagesError;
-      const messages = (messageRows ?? []).reverse();
       res.json({ messages });
     } catch (error) {
       res.status(500).json({
@@ -358,24 +352,27 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
     res.status(400).json({ error: 'Provide a threadId or recipientId.' });
     return;
   }
+
+  const db = createScopedSupabaseClient(req.headers.authorization);
+
   try {
     if (!(await checkRateLimit(req, res, userId, 'social_dm_send', 30, 60))) return;
 
     let thread;
     if (typeof threadId === 'string') {
-      const { data, error } = await getThread(threadId);
+      const { thread: found, error } = await fetchThreadById(db, threadId);
       if (error) throw error;
-      if (!data || (data.user_a !== userId && data.user_b !== userId)) {
+      if (!found || (found.user_a !== userId && found.user_b !== userId)) {
         res.status(403).json({ error: 'Access denied to this conversation.' });
         return;
       }
-      thread = data;
+      thread = found;
     } else {
       if (recipientId === userId) {
         res.status(400).json({ error: 'You cannot message yourself.' });
         return;
       }
-      const { data: recipient, error: recipientError } = await supabaseAdmin
+      const { data: recipient, error: recipientError } = await db
         .from('profiles')
         .select('id')
         .eq('id', recipientId)
@@ -385,11 +382,11 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
         res.status(404).json({ error: 'Recipient not found.' });
         return;
       }
-      if (await hasEitherUserBlocked(userId, recipientId)) {
+      if (await hasEitherUserBlocked(db, userId, recipientId)) {
         res.status(403).json({ error: 'This conversation is blocked. Unblock the user to send messages.' });
         return;
       }
-      if (!(await areUsersPeers(userId, recipientId))) {
+      if (!(await areUsersPeers(db, userId, recipientId))) {
         res.status(403).json({
           error: 'Send a peer request and wait for acceptance before sending direct messages.',
           code: 'NOT_PEERS',
@@ -397,51 +394,20 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
         return;
       }
 
-      const [userA, userB] = userId < recipientId ? [userId, recipientId] : [recipientId, userId];
-      const { data: existing, error: existingError } = await supabaseAdmin
-        .from('dm_threads')
-        .select('id, user_a, user_b')
-        .eq('user_a', userA)
-        .eq('user_b', userB)
-        .maybeSingle();
-      if (existingError) throw existingError;
-      thread = existing;
-
-      if (!thread) {
-        const now = new Date().toISOString();
-        const { data: created, error: createError } = await supabaseAdmin
-          .from('dm_threads')
-          .insert({
-            user_a: userA,
-            user_b: userB,
-            last_message_text: null,
-            last_message_at: now,
-            user_a_last_read_at: now,
-            user_b_last_read_at: now,
-          })
-          .select('id, user_a, user_b')
-          .single();
-        if (createError) {
-          const { data: racedThread, error: racedError } = await supabaseAdmin
-            .from('dm_threads')
-            .select('id, user_a, user_b')
-            .eq('user_a', userA)
-            .eq('user_b', userB)
-            .maybeSingle();
-          if (racedError || !racedThread) throw createError;
-          thread = racedThread;
-        } else {
-          thread = created;
-        }
+      const { thread: createdOrExisting, error: threadCreateError } =
+        await createOrGetThreadBetweenUsers(db, userId, recipientId);
+      if (threadCreateError || !createdOrExisting) {
+        throw threadCreateError ?? new Error('Unable to initialize direct-message thread.');
       }
+      thread = createdOrExisting;
     }
 
-    const peerId = otherParticipant(thread, userId);
-    if (await hasEitherUserBlocked(userId, peerId)) {
+    const peerId = otherThreadParticipant(thread, userId);
+    if (await hasEitherUserBlocked(db, userId, peerId)) {
       res.status(403).json({ error: 'This conversation is blocked. Unblock the user to send messages.' });
       return;
     }
-    if (!(await areUsersPeers(userId, peerId))) {
+    if (!(await areUsersPeers(db, userId, peerId))) {
       res.status(403).json({
         error: 'Send a peer request and wait for acceptance before sending direct messages.',
         code: 'NOT_PEERS',
@@ -449,41 +415,23 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
       return;
     }
 
-    const now = new Date().toISOString();
-    const { data: message, error: messageError } = await supabaseAdmin
-      .from('dm_messages')
-      .insert({
-        thread_id: thread.id,
-        sender_id: userId,
-        recipient_id: peerId,
-        body,
-        created_at: now,
-      })
-      .select('id, thread_id, sender_id, recipient_id, body, read_at, created_at')
-      .single();
-    if (messageError) {
-      if (messageError.code === '42501') {
+    const { message, error: messageError } = await sendMessageInThread(
+      db,
+      thread,
+      userId,
+      peerId,
+      body
+    );
+    if (messageError || !message) {
+      if (messageError?.code === '42501') {
         res.status(403).json({
           error: 'Direct messaging is restricted to accepted peers (blocked by security policy).',
           code: 'RLS_DENIED',
         });
         return;
       }
-      throw messageError;
+      throw messageError ?? new Error('Unable to send direct message.');
     }
-
-    const isUserA = thread.user_a === userId;
-    const snippet = body.length > 80 ? `${body.slice(0, 77)}...` : body;
-    const { error: updateError } = await supabaseAdmin
-      .from('dm_threads')
-      .update({
-        last_message_text: snippet,
-        last_message_at: now,
-        updated_at: now,
-        ...(isUserA ? { user_a_last_read_at: now } : { user_b_last_read_at: now }),
-      })
-      .eq('id', thread.id);
-    if (updateError) throw updateError;
 
     res.status(201).json({ message, threadId: thread.id });
   } catch (error) {
@@ -514,33 +462,18 @@ router.post('/api/social/dm/read', async (req: Request, res: Response): Promise<
     return;
   }
 
+  const db = createScopedSupabaseClient(req.headers.authorization);
+
   try {
-    const { data: thread, error: threadError } = await getThread(threadId);
+    const { thread, error: threadError } = await fetchThreadById(db, threadId);
     if (threadError) throw threadError;
     if (!thread || (thread.user_a !== userId && thread.user_b !== userId)) {
       res.status(403).json({ error: 'Access denied to this conversation.' });
       return;
     }
 
-    const now = new Date().toISOString();
-    const isUserA = thread.user_a === userId;
-    const [
-      { error: messagesError },
-      { error: updateError },
-    ] = await Promise.all([
-      supabaseAdmin
-        .from('dm_messages')
-        .update({ read_at: now })
-        .eq('thread_id', threadId)
-        .eq('recipient_id', userId)
-        .is('read_at', null),
-      supabaseAdmin
-        .from('dm_threads')
-        .update(isUserA ? { user_a_last_read_at: now } : { user_b_last_read_at: now })
-        .eq('id', threadId),
-    ]);
-    if (messagesError) throw messagesError;
-    if (updateError) throw updateError;
+    const { error: readError } = await markThreadMessagesRead(db, thread, userId);
+    if (readError) throw readError;
     res.json({ ok: true });
   } catch (error) {
     res.status(500).json({
@@ -562,14 +495,16 @@ router.post('/api/social/dm/block', async (req: Request, res: Response): Promise
     return;
   }
 
+  const db = createScopedSupabaseClient(req.headers.authorization);
+
   try {
     const result =
       action === 'block'
-        ? await supabaseAdmin.from('dm_blocks').upsert(
+        ? await db.from('dm_blocks').upsert(
             { blocker_id: userId, blocked_id: targetUserId },
             { onConflict: 'blocker_id,blocked_id' }
           )
-        : await supabaseAdmin
+        : await db
             .from('dm_blocks')
             .delete()
             .eq('blocker_id', userId)
@@ -591,53 +526,82 @@ router.post('/api/social/dm/report', async (req: Request, res: Response): Promis
     return;
   }
 
-  const { threadId, messageId } = req.body ?? {};
+  const { threadId, messageId, reportedUserId: bodyReportedUserId } = req.body ?? {};
   const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
-  if (!requireUserId(threadId) || (messageId !== undefined && !requireUserId(messageId))) {
-    res.status(400).json({ error: 'A valid threadId and optional messageId are required.' });
+  const hasThreadId = threadId !== undefined && threadId !== null && String(threadId).trim() !== '';
+  const hasDirectTarget =
+    bodyReportedUserId !== undefined &&
+    bodyReportedUserId !== null &&
+    String(bodyReportedUserId).trim() !== '';
+
+  if ((!hasThreadId && !hasDirectTarget) || (hasThreadId && !requireUserId(threadId)) || (hasDirectTarget && !requireUserId(bodyReportedUserId)) || (messageId !== undefined && !requireUserId(messageId))) {
+    res.status(400).json({ error: 'Provide a valid threadId or reportedUserId, and optional messageId.' });
+    return;
+  }
+  if (hasDirectTarget && bodyReportedUserId === userId) {
+    res.status(400).json({ error: 'You cannot report your own account.' });
     return;
   }
   if (reason.length < 3 || reason.length > 500) {
     res.status(400).json({ error: 'Report reason must be between 3 and 500 characters.' });
     return;
   }
+
+  const db = createScopedSupabaseClient(req.headers.authorization);
+
   try {
     if (!(await checkRateLimit(req, res, userId, 'social_dm_report', 5, 3600))) return;
 
-    const { data: thread, error: threadError } = await getThread(threadId);
-    if (threadError) throw threadError;
-    if (!thread || (thread.user_a !== userId && thread.user_b !== userId)) {
-      res.status(403).json({ error: 'Access denied to this conversation.' });
-      return;
-    }
+    let resolvedReportedUserId: string;
+    let resolvedThreadId: string | null = null;
 
-    const reportedUserId = otherParticipant(thread, userId);
-    if (messageId !== undefined) {
-      const { data: message, error: messageError } = await supabaseAdmin
-        .from('dm_messages')
-        .select('id, thread_id, sender_id')
-        .eq('id', messageId)
-        .maybeSingle();
-      if (messageError) throw messageError;
-      if (!message || message.thread_id !== threadId || message.sender_id !== reportedUserId) {
-        res.status(400).json({ error: 'The reported message must be from the other participant in this thread.' });
+    if (hasThreadId) {
+      const { thread, error: threadError } = await fetchThreadById(db, threadId);
+      if (threadError) throw threadError;
+      if (!thread || (thread.user_a !== userId && thread.user_b !== userId)) {
+        res.status(403).json({ error: 'Access denied to this conversation.' });
         return;
       }
+      resolvedThreadId = threadId;
+      resolvedReportedUserId = otherThreadParticipant(thread, userId);
+
+      if (messageId !== undefined) {
+        const { data: message, error: messageError } = await db
+          .from('dm_messages')
+          .select('id, thread_id, sender_id')
+          .eq('id', messageId)
+          .maybeSingle();
+        if (messageError) throw messageError;
+        if (!message || message.thread_id !== threadId || message.sender_id !== resolvedReportedUserId) {
+          res.status(400).json({ error: 'The reported message must be from the other participant in this thread.' });
+          return;
+        }
+      }
+    } else {
+      resolvedReportedUserId = String(bodyReportedUserId).trim();
     }
 
-    const { data: report, error: reportError } = await supabaseAdmin
+    const { data: report, error: reportError } = await db
       .from('dm_reports')
       .insert({
         reporter_id: userId,
-        reported_user_id: reportedUserId,
-        thread_id: threadId,
-        message_id: messageId ?? null,
+        reported_user_id: resolvedReportedUserId,
+        thread_id: resolvedThreadId,
+        message_id: hasThreadId ? (messageId ?? null) : null,
         reason,
         status: 'open',
       })
       .select('id')
       .single();
-    if (reportError) throw reportError;
+    if (reportError) {
+      if (isMissingRelationOrColumnError(reportError)) {
+        res.status(503).json({
+          error: 'User reporting is not yet enabled on this database.',
+        });
+        return;
+      }
+      throw reportError;
+    }
     res.status(201).json({ ok: true, reportId: report.id });
   } catch (error) {
     res.status(500).json({

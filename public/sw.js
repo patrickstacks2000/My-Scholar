@@ -1,4 +1,5 @@
-const CACHE_NAME = 'myscholar-pwa-cache-v8';
+const CACHE_NAME = 'myscholar-pwa-cache-v9';
+const STUDY_DOCS_CACHE = 'myscholar-study-docs-v1';
 const OFFLINE_URL = '/offline.html';
 const PRECACHE_ASSETS = [
   OFFLINE_URL,
@@ -82,10 +83,149 @@ self.addEventListener('activate', (event) => {
       .keys()
       .then((keys) =>
         Promise.all(
-          keys.map((key) => (key !== CACHE_NAME ? caches.delete(key) : Promise.resolve(false)))
+          keys.map((key) =>
+            key !== CACHE_NAME && key !== STUDY_DOCS_CACHE ? caches.delete(key) : Promise.resolve(false)
+          )
         )
       )
       .then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('message', (event) => {
+  const payload = event.data;
+  if (!payload || typeof payload !== 'object') return;
+
+  if (payload.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+    return;
+  }
+
+  if (payload.type === 'CACHE_STUDY_ASSET' && typeof payload.url === 'string') {
+    const targetUrl = payload.url;
+    const resourceId = payload.resourceId || '';
+    event.waitUntil(
+      (async () => {
+        let ok = false;
+        try {
+          const cache = await caches.open(STUDY_DOCS_CACHE);
+          const response = await fetch(targetUrl, {
+            method: 'GET',
+            mode: 'cors',
+            credentials: 'omit',
+          });
+          if (response && response.ok) {
+            await cache.put(targetUrl, response.clone());
+            ok = true;
+          }
+        } catch {
+          ok = false;
+        }
+        if (event.source && typeof event.source.postMessage === 'function') {
+          event.source.postMessage({
+            type: 'CACHE_STUDY_ASSET_RESULT',
+            ok,
+            resourceId,
+            url: targetUrl,
+          });
+        }
+      })()
+    );
+    return;
+  }
+
+  if (payload.type === 'REMOVE_STUDY_ASSET' && typeof payload.url === 'string') {
+    const targetUrl = payload.url;
+    event.waitUntil(
+      caches
+        .open(STUDY_DOCS_CACHE)
+        .then((cache) => cache.delete(targetUrl))
+        .catch(() => false)
+    );
+  }
+});
+
+self.addEventListener('push', (event) => {
+  let payload = {
+    title: 'My Scholar',
+    body: 'You have a new academic update.',
+    section: 'dashboard',
+    url: '/',
+    tag: 'myscholar-alert',
+  };
+
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        payload = {
+          title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : payload.title,
+          body: typeof parsed.body === 'string' && parsed.body.trim() ? parsed.body.trim() : payload.body,
+          section:
+            typeof parsed.linkSection === 'string' && parsed.linkSection.trim()
+              ? parsed.linkSection.trim()
+              : typeof parsed.section === 'string' && parsed.section.trim()
+                ? parsed.section.trim()
+                : payload.section,
+          url: typeof parsed.url === 'string' && parsed.url.trim() ? parsed.url.trim() : payload.url,
+          tag: typeof parsed.tag === 'string' && parsed.tag.trim() ? parsed.tag.trim() : payload.tag,
+        };
+      }
+    } catch {
+      try {
+        const text = event.data.text();
+        if (text && text.trim()) {
+          payload.body = text.trim();
+        }
+      } catch {
+        // Use default payload
+      }
+    }
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: '/pwa-192x192.png',
+      badge: '/pwa-192x192.png',
+      tag: payload.tag,
+      renotify: true,
+      data: {
+        section: payload.section,
+        url: payload.url,
+      },
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const notifData = (event.notification && event.notification.data) || {};
+  const section = typeof notifData.section === 'string' ? notifData.section : 'dashboard';
+  const rawUrl = typeof notifData.url === 'string' && notifData.url ? notifData.url : '/';
+  const targetUrl = new URL(
+    rawUrl.includes('?') ? rawUrl : `${rawUrl}?section=${encodeURIComponent(section)}`,
+    self.location.origin
+  ).toString();
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+      for (const client of clientList) {
+        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+          client.focus();
+          client.postMessage({
+            type: 'MYSCHOLAR_PUSH_NAVIGATE',
+            section,
+            url: targetUrl,
+          });
+          return;
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
   );
 });
 
@@ -98,11 +238,32 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Allow explicitly saved study slides/past papers in STUDY_DOCS_CACHE to open offline
+  if (
+    request.method === 'GET' &&
+    !request.headers.has('authorization') &&
+    !request.headers.has('range') &&
+    (url.pathname.includes('/storage/') || url.pathname.endsWith('.pdf') || url.pathname.endsWith('.pptx'))
+  ) {
+    event.respondWith(
+      fetch(request).catch(async () => {
+        const docsCache = await caches.open(STUDY_DOCS_CACHE);
+        const cachedDoc = await docsCache.match(request.url);
+        if (cachedDoc) return cachedDoc;
+        return new Response('Offline — this material was not saved for offline reading.', {
+          status: 503,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      })
+    );
+    return;
+  }
+
   if (shouldBypassCache(request, url)) {
     return;
   }
 
-  // Navigation requests: network-first so auth/session/413 resets always get fresh HTML;
+  // Navigation requests: network-first so auth/session resets always get fresh HTML;
   // fall back to /offline.html when offline.
   if (request.mode === 'navigate') {
     event.respondWith(

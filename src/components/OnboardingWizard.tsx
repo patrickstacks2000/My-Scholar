@@ -709,35 +709,51 @@ export function OnboardingWizard({
                         >
                           Qualification Document (PDF, JPG, or PNG)
                         </label>
-                        <label
-                          htmlFor="onboard-credential-doc"
-                          className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-3.5 cursor-pointer hover:border-[#1E3A5F] hover:bg-white transition-colors"
-                        >
-                          <div className="flex items-center gap-3 min-w-0">
-                            <FileUp className="h-5 w-5 text-[#1E3A5F] shrink-0" aria-hidden="true" />
-                            <div className="min-w-0">
-                              <p className="text-sm font-medium text-slate-900 truncate">
-                                {credentialFile
-                                  ? credentialFile.name
-                                  : profile.qualification_doc_name ||
-                                    'Choose degree certificate or teaching CV…'}
-                              </p>
-                              <p className="text-xs text-slate-500">
-                                Optional now · Accepted formats: .pdf, .jpg, .png, .heic, .webp, .doc, .docx (max 50 MB)
-                              </p>
+                        <div className="flex flex-col sm:flex-row sm:items-stretch gap-2.5">
+                          <label
+                            htmlFor="onboard-credential-doc"
+                            className="flex-1 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-3.5 cursor-pointer hover:border-[#1E3A5F] hover:bg-white transition-colors"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <FileUp className="h-5 w-5 text-[#1E3A5F] shrink-0" aria-hidden="true" />
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-slate-900 truncate">
+                                  {credentialFile
+                                    ? credentialFile.name
+                                    : profile.qualification_doc_name ||
+                                      'Choose degree certificate or teaching CV…'}
+                                </p>
+                                <p className="text-xs text-slate-500">
+                                  Optional now · Accepted formats: .pdf, .jpg, .png, .heic, .webp, .doc, .docx (max 50 MB)
+                                </p>
+                              </div>
                             </div>
-                          </div>
-                          <span className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 shrink-0">
-                            Browse File
-                          </span>
-                          <input
-                            id="onboard-credential-doc"
-                            type="file"
-                            accept=".pdf,.jpg,.jpeg,.png,.heic,.heif,.webp,.doc,.docx,application/pdf,image/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                            onChange={handleCredentialFileChange}
-                            className="sr-only"
-                          />
-                        </label>
+                            <span className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 shrink-0">
+                              Browse File
+                            </span>
+                            <input
+                              id="onboard-credential-doc"
+                              type="file"
+                              accept=".pdf,.jpg,.jpeg,.png,.heic,.heif,.webp,.doc,.docx,application/pdf,image/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                              onChange={handleCredentialFileChange}
+                              className="sr-only"
+                            />
+                          </label>
+                          <label
+                            htmlFor="onboard-credential-camera"
+                            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-3 text-xs font-medium text-slate-800 cursor-pointer hover:bg-slate-50 shrink-0"
+                          >
+                            <span>Take Photo</span>
+                            <input
+                              id="onboard-credential-camera"
+                              type="file"
+                              accept="image/*"
+                              capture="environment"
+                              onChange={handleCredentialFileChange}
+                              className="sr-only"
+                            />
+                          </label>
+                        </div>
                         <p className="mt-1.5 text-xs text-slate-500">
                           After setup, complete your dedicated Lecturer Profile (100%) to submit for Admin verification and unlock paid tuition listings.
                         </p>
