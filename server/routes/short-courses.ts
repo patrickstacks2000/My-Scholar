@@ -11,6 +11,7 @@ import {
 import { getPreviewPageContent } from '../../src/utils/coursePreview.ts';
 import { enforceAiRateLimit, extractClientIp } from '../../src/utils/serverRateLimit.ts';
 import {
+  CATALOG_25_SHORT_COURSES,
   enrichWithCatalogMetadata,
   getCatalogAssessmentById,
   getCatalogCourseById,
@@ -318,7 +319,35 @@ async function ownsCourse(courseId: string, user: UserIdentity): Promise<boolean
   return Boolean(data);
 }
 
+let catalogSynced = false;
+async function ensureCatalogSyncedToDb() {
+  if (catalogSynced) return;
+  try {
+    const rows = CATALOG_25_SHORT_COURSES.map((c) => {
+      const rec = c as unknown as Record<string, unknown>;
+      return {
+        id: c.id,
+        title: c.title,
+        slug: typeof rec.slug === 'string' ? rec.slug : normalizeSlug(c.title),
+        summary: c.summary ?? '',
+        category: c.category ?? 'General',
+        institution_code: typeof rec.institution_code === 'string' ? rec.institution_code : 'GEN',
+        instructor_type: typeof rec.instructor_type === 'string' ? rec.instructor_type : 'lecturer',
+        instructor_display_name: typeof rec.instructor_display_name === 'string' ? rec.instructor_display_name : 'Kuzipa Faculty',
+        price_zmw: c.price_zmw ?? 149.99,
+        preview_slide_limit: typeof rec.preview_slide_limit === 'number' ? rec.preview_slide_limit : 2,
+        is_published: true,
+      };
+    });
+    await supabaseAdmin.from('short_courses').upsert(rows, { onConflict: 'id' });
+    catalogSynced = true;
+  } catch (err) {
+    console.error('[short-courses] Catalog sync error:', err);
+  }
+}
+
 router.get('/api/short-courses', async (req, res) => {
+  await ensureCatalogSyncedToDb();
   const user = await authenticate(req);
   if (!user) return fail(res, 401, 'Sign in to browse short courses.');
   const slug = typeof req.query.slug === 'string' ? req.query.slug : null;
