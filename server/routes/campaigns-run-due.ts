@@ -3,6 +3,12 @@ import { supabaseAdmin } from '../lib/supabaseAdmin.ts';
 import { dispatchWhatsAppReminder } from '../lib/whatsappReminders.ts';
 import { runExpiringSubscriptions3dReminders } from '../lib/brevoEmailService.ts';
 
+// WhatsApp reminders are paused by default; email (Brevo) is the primary channel.
+// Setting REMINDER_CHANNEL=email or REMINDER_WHATSAPP_PAUSED=true keeps WhatsApp off.
+const WHATSAPP_PAUSED =
+  (process.env.REMINDER_WHATSAPP_PAUSED ?? 'true').toLowerCase() !== 'false' ||
+  (process.env.REMINDER_CHANNEL ?? 'email').toLowerCase() !== 'whatsapp';
+
 export async function handleRunDueCampaigns(req: Request, res: Response): Promise<void> {
   const cronSecret = req.headers['x-cron-secret'];
   const expectedCron = process.env.CRON_SECRET?.trim();

@@ -125,6 +125,7 @@ import { compactLecturerAuthMetadata } from './server/lib/lecturerMetadata.ts';
 import notificationsRouter from './server/routes/notifications.ts';
 import telemetryRouter from './server/routes/telemetry.ts';
 import { createAdminEmailsRouter } from './server/routes/admin-emails.ts';
+import { createReminderSettingsRouter } from './server/routes/reminder-settings.ts';
 import { dispatchTransactionalNotificationAndPush } from './server/lib/notificationsHelper.ts';
 import {
   resolveReceiptItemKey,
@@ -1244,6 +1245,7 @@ async function startServer() {
   app.use(notificationsRouter);
   app.use(telemetryRouter);
   app.use(createAdminEmailsRouter({ verifyAdmin: verifyAdminRequest }));
+  app.use(createReminderSettingsRouter({ verifyAdmin: verifyAdminRequest }));
   app.get('/api/health', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true });
   });

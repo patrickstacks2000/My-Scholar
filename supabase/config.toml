@@ -1,0 +1,2 @@
+[functions.send-email-reminders]
+verify_jwt = false
