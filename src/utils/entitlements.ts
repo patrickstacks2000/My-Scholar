@@ -1,7 +1,9 @@
 export type EntitlementType =
   | 'subscription'
   | 'trial'
+  | 'course'
   | 'short_course'
+  | 'paper'
   | 'paid_material'
   | 'material'
   | 'tuition'
@@ -15,7 +17,9 @@ export const SUBSCRIPTION_EXPIRED_BANNER =
   'Your subscription has expired. Submit or verify your renewal payment here to restore full access immediately.';
 
 export const ONE_TIME_ENTITLEMENT_TYPES: ReadonlyArray<EntitlementType> = [
+  'course',
   'short_course',
+  'paper',
   'paid_material',
   'material',
   'tuition',
@@ -215,15 +219,18 @@ export const PAID_SUBSCRIPTION_TIERS = new Set([
   'quarterly',
   'semester',
   'annual',
+  'yearly',
   'student',
   'lecturer',
   'subscription',
   'subscription_30',
+  'subscription:30d',
 ]);
 
 export function isPaidSubscriptionTier(rawTier: string | null | undefined): boolean {
   const cleaned = String(rawTier ?? '').trim().toLowerCase();
-  return PAID_SUBSCRIPTION_TIERS.has(cleaned);
+  if (!cleaned) return false;
+  return PAID_SUBSCRIPTION_TIERS.has(cleaned) || cleaned.startsWith('subscription:');
 }
 
 /**
@@ -386,20 +393,58 @@ export function deriveUserAccessState(params: {
         entitlements: activeEnts,
       };
     }
-    const hasSubOrTrialRecord = (params.entitlements ?? []).some((e) => {
-      const t = String(e.entitlement_type ?? '').trim().toLowerCase();
-      return t === 'subscription' || t === 'trial';
-    });
-    if (hasSubOrTrialRecord || rawStatus === 'revoked') {
+    const hasSubRecord = (params.entitlements ?? []).some(
+      (e) => String(e.entitlement_type ?? '').trim().toLowerCase() === 'subscription'
+    );
+    const hasRevokedSub = (params.entitlements ?? []).some(
+      (e) =>
+        String(e.entitlement_type ?? '').trim().toLowerCase() === 'subscription' &&
+        String(e.status ?? '').trim().toLowerCase() === 'revoked'
+    );
+    const hasTrialRecord = (params.entitlements ?? []).some(
+      (e) => String(e.entitlement_type ?? '').trim().toLowerCase() === 'trial'
+    );
+    const profileSubMs = params.subscription_ends_at ? Date.parse(params.subscription_ends_at) : NaN;
+    const hasFutureProfilePaidSub =
+      isPaidSubscriptionTier(rawTier) &&
+      rawStatus !== 'revoked' &&
+      !hasRevokedSub &&
+      Number.isFinite(profileSubMs) &&
+      profileSubMs > nowMs;
+
+    if (hasRevokedSub || rawStatus === 'revoked') {
+      return {
+        access_mode: 'payments_only',
+        subscription_status: 'revoked',
+        subscription_expires_at: params.subscription_ends_at ?? params.trial_ends_at ?? null,
+        active_short_course_ids: Array.from(new Set(activeShortCourseIds)),
+        active_material_ids: Array.from(new Set(activeMaterialIds)),
+        active_tuition_ids: Array.from(new Set(activeTuitionIds)),
+        pending_payment_count: 0,
+        entitlements: activeEnts,
+      };
+    }
+
+    // Do not let an old expired trial row shadow a valid paid subscription date on profiles.
+    if (hasFutureProfilePaidSub && !hasSubRecord) {
+      return {
+        access_mode: 'full',
+        subscription_status: 'active',
+        subscription_expires_at: params.subscription_ends_at ?? null,
+        active_short_course_ids: Array.from(new Set(activeShortCourseIds)),
+        active_material_ids: Array.from(new Set(activeMaterialIds)),
+        active_tuition_ids: Array.from(new Set(activeTuitionIds)),
+        pending_payment_count: 0,
+        entitlements: activeEnts,
+      };
+    }
+
+    if (hasSubRecord || hasTrialRecord) {
       const derived = deriveSubscriptionStatus(params.entitlements, nowMs);
       return {
         access_mode: 'payments_only',
         subscription_status:
-          rawStatus === 'revoked'
-            ? 'revoked'
-            : derived === 'active' || derived === 'trial'
-              ? 'expired'
-              : derived,
+          derived === 'active' || derived === 'trial' ? 'expired' : derived,
         subscription_expires_at: params.subscription_ends_at ?? params.trial_ends_at ?? null,
         active_short_course_ids: Array.from(new Set(activeShortCourseIds)),
         active_material_ids: Array.from(new Set(activeMaterialIds)),

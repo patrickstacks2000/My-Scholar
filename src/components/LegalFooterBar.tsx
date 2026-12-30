@@ -1,5 +1,10 @@
 import React from 'react';
-import { LEGAL_DOCUMENTS, OPERATOR_DETAILS, type LegalDocId } from '../utils/legalDocs';
+import {
+  LEGAL_DOCUMENTS,
+  OPERATOR_DETAILS,
+  buildSupportAccountDeletionMailtoUrl,
+  type LegalDocId,
+} from '../utils/legalDocs';
 
 interface LegalFooterBarProps {
   onOpenLegal: (docId: LegalDocId) => void;
@@ -7,6 +12,19 @@ interface LegalFooterBarProps {
 }
 
 export function LegalFooterBar({ onOpenLegal, compact = false }: LegalFooterBarProps) {
+  const handleAccountDeletionClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (typeof document !== 'undefined') {
+      const target = document.getElementById('account-deletion');
+      if (target) {
+        event.preventDefault();
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+    }
+    // Outside Profile view (e.g. signed out or other tabs), open mailto support & Privacy Policy rights section
+    onOpenLegal('privacy');
+  };
+
   return (
     <footer
       aria-label="Legal and support links"
@@ -32,15 +50,25 @@ export function LegalFooterBar({ onOpenLegal, compact = false }: LegalFooterBarP
               </button>
             </React.Fragment>
           ))}
+          <span aria-hidden="true" className="text-slate-400">
+            •
+          </span>
+          <a
+            href={buildSupportAccountDeletionMailtoUrl()}
+            onClick={handleAccountDeletionClick}
+            className="font-medium text-slate-700 hover:text-[#1E3A5F] hover:underline underline-offset-4 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] rounded"
+          >
+            Account &amp; Data Deletion
+          </a>
         </div>
 
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-600">
           <span className="font-medium text-slate-700">Support:</span>
           <a
-            href={`mailto:${OPERATOR_DETAILS.email}`}
-            className="hover:text-[#1E3A5F] hover:underline underline-offset-4 break-all sm:break-normal"
+            href={`mailto:${OPERATOR_DETAILS.supportEmail}`}
+            className="font-medium text-[#1E3A5F] hover:underline underline-offset-4 break-all sm:break-normal"
           >
-            {OPERATOR_DETAILS.email}
+            {OPERATOR_DETAILS.supportEmail}
           </a>
           <span aria-hidden="true" className="text-slate-400">
             |

@@ -1,4 +1,5 @@
 import { getSafeExternalHttpUrl } from './tuition';
+import type { PeerRelationshipStatus } from './fileTypes';
 
 export type PostType = 'discussion' | 'shared_link' | 'peer_link' | 'lecturer_promo';
 
@@ -121,6 +122,9 @@ export const ALLOWED_SOCIAL_MIME_TYPES = new Set([
   'image/png',
   'image/jpeg',
   'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
   'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'text/plain',
@@ -140,12 +144,12 @@ export function validateSocialAttachment(file: File): { ok: boolean; error?: str
 
   const isValidType =
     ALLOWED_SOCIAL_MIME_TYPES.has(mime) ||
-    ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'doc', 'docx', 'txt'].includes(ext);
+    ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'heic', 'heif', 'doc', 'docx', 'txt'].includes(ext);
 
   if (!isValidType) {
     return {
       ok: false,
-      error: 'Unsupported file format. Allowed formats: PDF, Images (PNG, JPEG, WebP), Word (.doc, .docx), and Text (.txt).',
+      error: 'Unsupported file format. Allowed formats: PDF, Images (PNG, JPEG, WebP, GIF, HEIC), Word (.doc, .docx), and Text (.txt).',
     };
   }
 
@@ -172,4 +176,88 @@ export function sanitizePeerDisplayName(peer?: { full_name?: string | null; user
   return peer.full_name?.trim() || peer.username?.trim() || 'Scholar';
 }
 
+export const FRIEND_REQUEST_DM_REQUIRED_MESSAGE =
+  'Direct messages require an accepted peer connection';
+
+export function canMessageDirectoryPeer(
+  relationshipStatus: PeerRelationshipStatus,
+  isBlocked = false,
+  isAdmin = false
+): boolean {
+  if (isAdmin) return true;
+  return !isBlocked && relationshipStatus === 'accepted';
+}
+
+export function isDmPeerAllowed(input: {
+  peerStatus?: PeerRelationshipStatus | null;
+  threadIsPeer?: boolean;
+  isBlocked?: boolean;
+  isAdmin?: boolean;
+}): boolean {
+  if (input.isAdmin) return true;
+  if (input.isBlocked) return false;
+  if (input.peerStatus !== undefined && input.peerStatus !== null) {
+    return input.peerStatus === 'accepted';
+  }
+  return input.threadIsPeer === true;
+}
+
+export function isSafeAttachmentUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl) return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function isImageAttachment(mimeType?: string | null, fileName?: string | null): boolean {
+  const mime = (mimeType ?? '').toLowerCase();
+  if (mime.startsWith('image/')) return true;
+  const ext = (fileName ?? '').split('.').pop()?.toLowerCase() ?? '';
+  return ['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext);
+}
+
+export function formatFileSize(bytes?: number | null): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function isPeerGateError(
+  err:
+    | {
+        code?: string | null;
+        status?: number | null;
+        message?: string | null;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!err) return false;
+  const code = String(err.code ?? '').trim().toUpperCase();
+  if (code === 'P0001' || code === 'NOT_PEERS') return true;
+  const message = String(err.message ?? '');
+  if (/P0001|are_peers|accepted peer|friend request before messaging/i.test(message)) {
+    return true;
+  }
+  return err.status === 403 && /peer|friend request|not_peers/i.test(message);
+}
+
+export function formatDmSendError(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const candidate = err as { code?: string | null; status?: number | null; message?: string | null };
+    if (isPeerGateError(candidate)) {
+      return FRIEND_REQUEST_DM_REQUIRED_MESSAGE;
+    }
+    if (typeof candidate.message === 'string' && candidate.message.trim()) {
+      return candidate.message;
+    }
+  }
+  return err instanceof Error && err.message ? err.message : 'Unable to send message.';
+}
 

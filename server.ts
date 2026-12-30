@@ -91,12 +91,14 @@ import {
 import { dispatchWhatsAppReminder } from './server/lib/whatsappReminders.ts';
 import {
   assertPaidAccess,
+  checkActiveEntitlementLedgerServer,
   getUserAccessState,
   grantUserEntitlement,
   isRevocationPaymentStatus,
   refreshUserSubscriptionStatus,
   requireFullAccessMiddleware,
   revokeEntitlementsForPayment,
+  syncEntitlementLedgerEntry,
 } from './server/lib/entitlements.ts';
 import {
   createScopedSupabaseClient,
@@ -122,7 +124,116 @@ import { createTuitionBookingsRouter } from './server/routes/tuition-bookings.ts
 import { compactLecturerAuthMetadata } from './server/lib/lecturerMetadata.ts';
 import notificationsRouter from './server/routes/notifications.ts';
 import telemetryRouter from './server/routes/telemetry.ts';
+import { createAdminEmailsRouter } from './server/routes/admin-emails.ts';
 import { dispatchTransactionalNotificationAndPush } from './server/lib/notificationsHelper.ts';
+import {
+  resolveReceiptItemKey,
+  resolveReceiptItemType,
+  type PaymentReceiptInput,
+  type PaymentReceiptItemType,
+} from './src/utils/paymentReceipt.ts';
+import {
+  isStrictUuid,
+  normalizeCheckoutItemType,
+  validateCheckoutPreInsertGuard,
+  type TypedCheckoutPayload,
+} from './src/utils/paymentCheckout.ts';
+import {
+  resolveCanonicalPaymentTarget,
+  type PaymentRoutingInput,
+} from './src/utils/paymentRouting.ts';
+import { triggerIdempotentPaymentReceipt } from './server/lib/paymentReceiptService.ts';
+import {
+  runExpiringSubscriptions3dReminders,
+  sendPaymentFailedEmail,
+  sendWelcomeOnboardingEmail,
+} from './server/lib/brevoEmailService.ts';
+
+async function persistAndDispatchSettledReceipt(params: {
+  payment: Record<string, unknown>;
+  profile?: Record<string, unknown> | null;
+  itemType: PaymentReceiptItemType;
+  itemKey: string;
+  entitlementExpiresAt?: string | null;
+  durationDays?: number | null;
+  stackedExpiry?: boolean;
+}): Promise<Record<string, unknown>> {
+  const paymentId = String(params.payment?.id ?? '').trim();
+  if (!paymentId) return params.payment;
+
+  const existingMeta =
+    params.payment.metadata && typeof params.payment.metadata === 'object'
+      ? (params.payment.metadata as Record<string, unknown>)
+      : {};
+
+  const enrichedMeta: Record<string, unknown> = {
+    ...existingMeta,
+    item_type: params.itemType,
+    item_key: params.itemKey,
+    ...(params.entitlementExpiresAt ? { entitlement_expires_at: params.entitlementExpiresAt } : {}),
+    ...(typeof params.durationDays === 'number' ? { duration_days: params.durationDays } : {}),
+    ...(params.stackedExpiry ? { stacked_expiry: true } : {}),
+  };
+
+  const patchColumns: Record<string, unknown> = {
+    item_type: params.itemType,
+    item_key: params.itemKey,
+    entitlement_expires_at: params.entitlementExpiresAt ?? null,
+    metadata: enrichedMeta,
+  };
+
+  let persisted = await supabaseAdmin
+    .from('payments')
+    .update(patchColumns)
+    .eq('id', paymentId)
+    .select()
+    .maybeSingle();
+
+  if (persisted.error && (persisted.error.code === '42703' || persisted.error.code === 'PGRST204')) {
+    persisted = await supabaseAdmin
+      .from('payments')
+      .update({ metadata: enrichedMeta })
+      .eq('id', paymentId)
+      .select()
+      .maybeSingle();
+  }
+
+  let updatedPayment: Record<string, unknown> = {
+    ...params.payment,
+    ...(persisted.data && typeof persisted.data === 'object'
+      ? (persisted.data as Record<string, unknown>)
+      : {}),
+    item_type: params.itemType,
+    item_key: params.itemKey,
+    entitlement_expires_at: params.entitlementExpiresAt ?? null,
+    metadata: enrichedMeta,
+  };
+
+  try {
+    const dispatchRes = await triggerIdempotentPaymentReceipt({
+      payment: updatedPayment,
+      profile: params.profile ?? null,
+      itemType: params.itemType,
+      itemKey: params.itemKey,
+      entitlementExpiresAt: params.entitlementExpiresAt ?? null,
+      durationDays: params.durationDays ?? null,
+      stackedExpiry: Boolean(params.stackedExpiry),
+    });
+    if (dispatchRes.receiptSentAt || dispatchRes.receiptProviderId) {
+      updatedPayment = {
+        ...updatedPayment,
+        ...(dispatchRes.receiptSentAt ? { receipt_sent_at: dispatchRes.receiptSentAt } : {}),
+        ...(dispatchRes.receiptProviderId
+          ? { receipt_provider_id: dispatchRes.receiptProviderId }
+          : {}),
+      };
+    }
+  } catch (err) {
+    logServerError('payments.receiptDispatch', err);
+  }
+
+  return updatedPayment;
+}
 
 const SERVER_FILE_HUB_CACHE_TTL_MS = 5 * 60 * 1000;
 const fileHubSearchServerCache = new Map<
@@ -1132,6 +1243,7 @@ async function startServer() {
   app.use(videoHubRouter);
   app.use(notificationsRouter);
   app.use(telemetryRouter);
+  app.use(createAdminEmailsRouter({ verifyAdmin: verifyAdminRequest }));
   app.get('/api/health', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true });
   });
@@ -1600,7 +1712,7 @@ async function startServer() {
         peerConnectionsRes,
       ] = await Promise.all([
         fetch(
-          `${SUPABASE_URL}/rest/v1/profiles?select=id,username,email,role,onboarding_completed,full_name,correspondence_email,phone_number,institution_id,institution_name,is_self_employed,program_id,year_of_study,subscription_tier,trial_ends_at,subscription_ends_at,qualifications,years_of_experience,qualification_doc_url,qualification_doc_name,lecturer_verified,verification_status,is_suspended,is_marketplace_player,session_duration_mins,session_rate_zmw,tour_dismissed,startup_tour_dismissed_at,created_at&order=created_at.desc`,
+          `${SUPABASE_URL}/rest/v1/profiles?select=id,username,email,role,onboarding_completed,full_name,correspondence_email,phone_number,institution_id,institution_name,is_self_employed,program_id,year_of_study,subscription_tier,trial_ends_at,subscription_ends_at,qualifications,years_of_experience,qualification_doc_url,qualification_doc_name,lecturer_verified,verification_status,is_suspended,is_marketplace_player,session_duration_mins,session_rate_zmw,created_at&order=created_at.desc`,
           { headers }
         ),
         fetch(
@@ -1647,7 +1759,7 @@ async function startServer() {
           { headers }
         ).catch(() => null),
         fetch(
-          `${SUPABASE_URL}/rest/v1/marketplace_profiles?select=user_id,is_active`,
+          `${SUPABASE_URL}/rest/v1/marketplace_profiles?select=id,is_marketplace_player`,
           { headers }
         ).catch(() => null),
         fetch(
@@ -1678,8 +1790,9 @@ async function startServer() {
       if (marketplaceProfilesRes && marketplaceProfilesRes.ok) {
         const mpRows = (await marketplaceProfilesRes.json()) as Array<Record<string, unknown>>;
         for (const row of mpRows) {
-          if (row.is_active !== false && row.user_id) {
-            marketplaceUserIds.add(String(row.user_id));
+          const mpId = row.id ?? row.user_id;
+          if (mpId && row.is_marketplace_player !== false && row.is_active !== false) {
+            marketplaceUserIds.add(String(mpId));
           }
         }
       }
@@ -1715,6 +1828,12 @@ async function startServer() {
           pending_peer_requests_count: pendingPeerCountByUserId.get(id) ?? 0,
         };
       });
+      const warnings: string[] = [];
+      if (!usingServiceRole) {
+        warnings.push(
+          'Server SUPABASE_SERVICE_ROLE_KEY is not set; restricted tables (payments, subscriptions, enrollments) may be blocked by RLS.'
+        );
+      }
       const logIfFailed = (
         table: string,
         resp: globalThis.Response | null,
@@ -1724,9 +1843,17 @@ async function startServer() {
           return;
         }
         if (!resp || !resp.ok) {
+          const status = resp?.status ?? 'network_error';
+          if (status === 401 || status === 403) {
+            warnings.push(
+              `Permission denied loading "${table}" (HTTP ${status}). Run the is_admin GRANT SQL or configure SUPABASE_SERVICE_ROLE_KEY.`
+            );
+          } else {
+            warnings.push(`Unable to load "${table}" (HTTP ${status}).`);
+          }
           console.error('[admin.overview] Supabase query failed', {
             table,
-            status: resp?.status ?? 'network_error',
+            status,
           });
         }
       };
@@ -2015,6 +2142,7 @@ async function startServer() {
 
       res.json({
         usingServiceRole,
+        warnings,
         counts,
         profiles,
         pendingLecturers,
@@ -2806,7 +2934,13 @@ async function startServer() {
                 return;
               }
             }
-            res.json({ payment: existingRows[0], updatedProfile: null });
+            const retrySettled = await persistAndDispatchSettledReceipt({
+              payment: existingRows[0],
+              itemType: 'short_course',
+              itemKey: existingCourseId,
+              entitlementExpiresAt: null,
+            });
+            res.json({ payment: retrySettled, updatedProfile: null });
             return;
           }
           res.status(409).json({
@@ -2822,7 +2956,7 @@ async function startServer() {
         return;
       }
 
-      const payment = patchedRows[0];
+      let payment = patchedRows[0];
       const userId = typeof payment.user_id === 'string' ? payment.user_id.trim() : '';
       const plan = typeof payment.plan === 'string' ? payment.plan.trim() : '';
       const planLower = plan.toLowerCase();
@@ -2835,9 +2969,23 @@ async function startServer() {
       const metaPaymentTypeLower = String(paymentMetaObj.payment_type ?? '').trim().toLowerCase();
       const amountZmw = Number(payment.amount_zmw) || 0;
       let updatedProfile: Record<string, unknown> | null = null;
+      let settledItemType: PaymentReceiptItemType = resolveReceiptItemType(payment as PaymentReceiptInput);
+      let settledItemKey: string = resolveReceiptItemKey(payment as PaymentReceiptInput, settledItemType);
+      let settledEntitlementExpiresAt: string | null = null;
+      let settledDurationDays: number | null = null;
+      let settledStackedExpiry = false;
 
       if (decision === 'approve' && userId) {
+        const paymentBillingMode =
+          String(payment.billing_mode ?? paymentMetaObj.billing_mode ?? 'standard').toLowerCase() === 'advance'
+            ? 'advance'
+            : 'standard';
+        const rawPayPeriods = Number(payment.periods ?? paymentMetaObj.periods ?? 1);
+        const paymentPeriods =
+          Number.isInteger(rawPayPeriods) && rawPayPeriods >= 1 && rawPayPeriods <= 24 ? rawPayPeriods : 1;
+
         const isSubscriptionPayment =
+          String(payment.item_type ?? '').trim().toLowerCase() === 'subscription' ||
           paymentCategory === 'subscription' ||
           paymentTypeLower === 'subscription' ||
           metaPaymentTypeLower === 'subscription' ||
@@ -2849,7 +2997,17 @@ async function startServer() {
           planLower.startsWith('subscription:');
         if (isSubscriptionPayment) {
           const existingProfile = await fetchContributorProfile(userId, headers);
-          const nextEndsAt = extendIsoDateByDays(existingProfile?.subscription_ends_at, 30);
+          const prevSubEndsMs = Date.parse(String(existingProfile?.subscription_ends_at ?? ''));
+          settledStackedExpiry =
+            (Number.isFinite(prevSubEndsMs) && prevSubEndsMs > Date.now()) ||
+            paymentBillingMode === 'advance' ||
+            paymentPeriods > 1;
+          const totalDays = 30 * paymentPeriods;
+          const nextEndsAt = extendIsoDateByDays(existingProfile?.subscription_ends_at, totalDays);
+          settledItemType = 'subscription';
+          settledItemKey = 'subscription:30d';
+          settledEntitlementExpiresAt = nextEndsAt;
+          settledDurationDays = totalDays;
 
           let profRes = await fetch(
             `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`,
@@ -2945,7 +3103,11 @@ async function startServer() {
             sourcePaymentId: paymentId,
             startsAt: nowIso,
             expiresAt: nextEndsAt,
-            metadata: { amount_zmw: amountZmw > 0 ? amountZmw : 30 },
+            metadata: {
+              amount_zmw: amountZmw > 0 ? amountZmw : 30,
+              billing_mode: paymentBillingMode,
+              periods: paymentPeriods,
+            },
           });
           if (entitlementGranted) {
             await refreshUserSubscriptionStatus(userId);
@@ -2957,8 +3119,42 @@ async function startServer() {
               ...(refreshedProf as unknown as Record<string, unknown>),
             };
           }
-        } else if (plan.startsWith('short_course:')) {
-          const courseId = plan.slice('short_course:'.length).trim();
+        } else if (
+          String(payment.item_type ?? '').trim().toLowerCase() === 'course' ||
+          paymentCategory === 'course' ||
+          plan.startsWith('course:')
+        ) {
+          const courseId =
+            (typeof payment.course_id === 'string' && payment.course_id.trim()) ||
+            (typeof paymentMetaObj.course_id === 'string' && paymentMetaObj.course_id.trim()) ||
+            (plan.startsWith('course:') ? plan.slice('course:'.length).trim() : '');
+          if (courseId) {
+            await syncEntitlementLedgerEntry({
+              userId,
+              itemType: 'course',
+              itemKey: `course:${courseId}`,
+              courseId,
+              billingMode: paymentBillingMode,
+              periods: paymentPeriods,
+              sourcePaymentId: paymentId,
+              startsAt: nowIso,
+              expiresAt: null,
+            });
+            settledItemType = 'course';
+            settledItemKey = `course:${courseId}`;
+            settledEntitlementExpiresAt = null;
+          }
+        } else if (
+          String(payment.item_type ?? '').trim().toLowerCase() === 'short_course' ||
+          paymentCategory === 'short_course' ||
+          plan.startsWith('short_course:')
+        ) {
+          const courseId =
+            (typeof payment.short_course_id === 'string' && payment.short_course_id.trim()) ||
+            (typeof payment.course_id === 'string' && payment.course_id.trim()) ||
+            (typeof paymentMetaObj.short_course_id === 'string' && paymentMetaObj.short_course_id.trim()) ||
+            (typeof paymentMetaObj.course_id === 'string' && paymentMetaObj.course_id.trim()) ||
+            (plan.startsWith('short_course:') ? plan.slice('short_course:'.length).trim() : '');
           if (courseId) {
             let course: Record<string, unknown> | undefined;
             const courseRes = await fetch(
@@ -3042,15 +3238,33 @@ async function startServer() {
               sourcePaymentId: paymentId,
               startsAt: nowIso,
               expiresAt: null,
+              metadata: { billing_mode: paymentBillingMode, periods: paymentPeriods },
             });
+            settledItemType = 'short_course';
+            settledItemKey = `short_course:${courseId}`;
+            settledEntitlementExpiresAt = null;
           }
         } else if (
+          String(payment.item_type ?? '').trim().toLowerCase() === 'paper' ||
+          paymentCategory === 'paper' ||
           paymentCategory === 'paid_material' ||
+          plan.startsWith('paper:') ||
           plan.startsWith('paid_material:')
         ) {
-          const resourceId = plan.startsWith('paid_material:')
-            ? plan.slice('paid_material:'.length).trim()
-            : '';
+          const resourceId =
+            (typeof payment.paper_id === 'string' && payment.paper_id.trim()) ||
+            (typeof payment.resource_id === 'string' && payment.resource_id.trim()) ||
+            (typeof paymentMetaObj.paper_id === 'string' && paymentMetaObj.paper_id.trim()) ||
+            (typeof paymentMetaObj.resource_id === 'string' && paymentMetaObj.resource_id.trim()) ||
+            (plan.startsWith('paper:')
+              ? plan.slice('paper:'.length).trim()
+              : plan.startsWith('paid_material:')
+                ? plan.slice('paid_material:'.length).trim()
+                : '');
+          const isPaperType =
+            String(payment.item_type ?? '').trim().toLowerCase() === 'paper' ||
+            paymentCategory === 'paper' ||
+            plan.startsWith('paper:');
           if (resourceId && /^[A-Za-z0-9-]+$/.test(resourceId)) {
             await supabaseAdmin.from('paid_material_unlocks').upsert(
               {
@@ -3071,7 +3285,11 @@ async function startServer() {
               sourcePaymentId: paymentId,
               startsAt: nowIso,
               expiresAt: null,
+              metadata: { billing_mode: paymentBillingMode, periods: paymentPeriods },
             });
+            settledItemType = isPaperType ? 'paper' : 'paid_material';
+            settledItemKey = isPaperType ? `paper:${resourceId}` : resourceId;
+            settledEntitlementExpiresAt = null;
           }
         } else if (paymentCategory === 'exam_unlock' || plan.startsWith('exam_unlock:')) {
           const examId = plan.startsWith('exam_unlock:')
@@ -3085,7 +3303,19 @@ async function startServer() {
             startsAt: nowIso,
             expiresAt: null,
           });
+          settledItemType = 'exam_unlock';
+          settledItemKey = examId;
+          settledEntitlementExpiresAt = null;
         }
+        payment = await persistAndDispatchSettledReceipt({
+          payment,
+          profile: updatedProfile,
+          itemType: settledItemType,
+          itemKey: settledItemKey,
+          entitlementExpiresAt: settledEntitlementExpiresAt,
+          durationDays: settledDurationDays,
+          stackedExpiry: settledStackedExpiry,
+        });
       } else if (isRevocationPaymentStatus(nextStatus)) {
         const payMeta =
           payment.metadata && typeof payment.metadata === 'object'
@@ -3102,6 +3332,24 @@ async function startServer() {
         if (userId) {
           const profAfter = await fetchContributorProfile(userId, headers);
           if (profAfter) updatedProfile = profAfter;
+          if (decision === 'reject') {
+            const refLabel = String(
+              payment.payment_reference || payment.reference_code || paymentId
+            ).trim();
+            void sendPaymentFailedEmail({
+              paymentId,
+              status: 'rejected',
+              userId,
+              paymentReference: refLabel,
+              itemKey: settledItemKey,
+              itemTitle:
+                (typeof paymentMetaObj.course_title === 'string' && paymentMetaObj.course_title.trim()) ||
+                (typeof paymentMetaObj.item_title === 'string' && paymentMetaObj.item_title.trim()) ||
+                settledItemKey,
+              amountZmw,
+              safeReason: cleanAuditNote || null,
+            });
+          }
         }
       }
 
@@ -3121,13 +3369,34 @@ async function startServer() {
           cancel: cleanAuditNote || `Payment (${refLabel}) was cancelled.`,
           chargeback: cleanAuditNote || `Payment (${refLabel}) was reversed due to a chargeback.`,
         };
+        const pRecord = (payment ?? {}) as Record<string, unknown>;
+        const shortCourseId = typeof pRecord.short_course_id === 'string' ? pRecord.short_course_id.trim() : '';
+        const itemKey = typeof pRecord.item_key === 'string' ? pRecord.item_key.trim().toLowerCase() : '';
+        const actionUrl =
+          decision === 'approve'
+            ? shortCourseId
+              ? `/courses?course=${encodeURIComponent(shortCourseId)}`
+              : itemKey.startsWith('subscription')
+                ? '/dashboard'
+                : '/payments'
+            : '/payments';
+
         void dispatchTransactionalNotificationAndPush({
           userId,
           title: titleMap[decision] ?? 'Payment Status Updated',
           body: bodyMap[decision] ?? `Payment (${refLabel}) status is now ${nextStatus}.`,
-          category: 'payment',
-          linkSection: 'payments',
-          metadata: { paymentId, status: nextStatus, decision, auditNote: cleanAuditNote || null },
+          category: decision === 'approve' ? 'course' : 'payment',
+          linkSection: shortCourseId && decision === 'approve' ? 'courses' : 'payments',
+          actionUrl,
+          metadata: {
+            event: decision === 'approve' ? 'payment_unlocked' : 'payment_status',
+            payment_id: paymentId,
+            item_key: itemKey || null,
+            short_course_id: shortCourseId || null,
+            status: nextStatus,
+            decision,
+            auditNote: cleanAuditNote || null,
+          },
         });
       }
 
@@ -7380,7 +7649,8 @@ async function startServer() {
                 eventType === 'payment.reversal' ||
                 eventType === 'payment.chargeback' ||
                 eventType === 'payment.cancelled' ||
-                eventType === 'payment.rejected';
+                eventType === 'payment.rejected' ||
+                eventType === 'payment.failed';
               if (isRevokeEvent) {
                 const revokeStatus =
                   eventType === 'payment.chargeback'
@@ -7389,7 +7659,9 @@ async function startServer() {
                       ? 'cancelled'
                       : eventType === 'payment.rejected'
                         ? 'rejected'
-                        : 'refunded';
+                        : eventType === 'payment.failed'
+                          ? 'failed'
+                          : 'refunded';
                 if (existing.is_refunded !== true || existing.status !== revokeStatus) {
                   await fetch(
                     `${SUPABASE_URL}/rest/v1/payments?id=eq.${encodeURIComponent(String(existing.id))}`,
@@ -7452,6 +7724,31 @@ async function startServer() {
                       }
                     }
                   }
+                  if (revokeStatus === 'failed' || revokeStatus === 'rejected') {
+                    const whUserId = typeof existing.user_id === 'string' ? existing.user_id.trim() : '';
+                    if (whUserId) {
+                      const whItemType = resolveReceiptItemType(existing as PaymentReceiptInput);
+                      const whItemKey = resolveReceiptItemKey(
+                        existing as PaymentReceiptInput,
+                        whItemType
+                      );
+                      const whReason =
+                        typeof (body as Record<string, unknown>).reason === 'string'
+                          ? String((body as Record<string, unknown>).reason).trim()
+                          : null;
+                      void sendPaymentFailedEmail({
+                        paymentId: String(existing.id),
+                        status: revokeStatus,
+                        userId: whUserId,
+                        paymentReference: String(
+                          existing.payment_reference || existing.reference_code || existing.id
+                        ).trim(),
+                        itemKey: whItemKey,
+                        amountZmw: Number(existing.amount_zmw) || null,
+                        safeReason: whReason,
+                      });
+                    }
+                  }
                 }
               }
               res.json({ ok: true, duplicate: true, payment: existing });
@@ -7466,7 +7763,8 @@ async function startServer() {
         eventType === 'payment.reversal' ||
         eventType === 'payment.chargeback' ||
         eventType === 'payment.cancelled' ||
-        eventType === 'payment.rejected'
+        eventType === 'payment.rejected' ||
+        eventType === 'payment.failed'
       ) {
         res.json({ ok: true, message: 'Revocation event received but no matching payment found.' });
         return;
@@ -7510,8 +7808,18 @@ async function startServer() {
       }
 
       const rows = (await insertRes.json()) as Array<Record<string, unknown>>;
-      const payment = rows[0];
-      const paymentId = payment?.id ? String(payment.id) : null;
+      const paymentRaw = rows[0];
+      const paymentId = paymentRaw?.id ? String(paymentRaw.id) : null;
+      let settledItemType: PaymentReceiptItemType = resolveReceiptItemType(
+        (paymentRaw ?? { plan }) as PaymentReceiptInput
+      );
+      let settledItemKey: string = resolveReceiptItemKey(
+        (paymentRaw ?? { id: paymentId, plan }) as PaymentReceiptInput,
+        settledItemType
+      );
+      let settledEntitlementExpiresAt: string | null = null;
+      let settledDurationDays: number | null = null;
+      let settledStackedExpiry = false;
 
       if (plan === 'tier_2' || plan === 'tier_1' || plan === 'monthly') {
         const profRes = await fetch(
@@ -7519,7 +7827,13 @@ async function startServer() {
           { headers }
         );
         const profRows = profRes.ok ? ((await profRes.json()) as Array<{ subscription_ends_at?: string }>) : [];
+        const prevEndsMs = Date.parse(String(profRows[0]?.subscription_ends_at ?? ''));
+        settledStackedExpiry = Number.isFinite(prevEndsMs) && prevEndsMs > Date.now();
         const nextEndsAt = extendIsoDateByDays(profRows[0]?.subscription_ends_at, 30);
+        settledItemType = 'subscription';
+        settledItemKey = plan;
+        settledEntitlementExpiresAt = nextEndsAt;
+        settledDurationDays = 30;
 
         await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
           method: 'PATCH',
@@ -7543,6 +7857,8 @@ async function startServer() {
       } else if (plan.startsWith('short_course:')) {
         const courseId = plan.slice('short_course:'.length).trim();
         if (courseId) {
+          settledItemType = 'short_course';
+          settledItemKey = courseId;
           await fetch(`${SUPABASE_URL}/rest/v1/short_course_enrollments`, {
             method: 'POST',
             headers,
@@ -7569,6 +7885,8 @@ async function startServer() {
       } else if (plan.startsWith('paid_material:')) {
         const resourceId = plan.slice('paid_material:'.length).trim();
         if (resourceId) {
+          settledItemType = 'paid_material';
+          settledItemKey = resourceId;
           await grantUserEntitlement({
             userId,
             entitlementType: 'paid_material',
@@ -7579,6 +7897,17 @@ async function startServer() {
           });
         }
       }
+
+      const payment = paymentRaw
+        ? await persistAndDispatchSettledReceipt({
+            payment: paymentRaw,
+            itemType: settledItemType,
+            itemKey: settledItemKey,
+            entitlementExpiresAt: settledEntitlementExpiresAt,
+            durationDays: settledDurationDays,
+            stackedExpiry: settledStackedExpiry,
+          })
+        : paymentRaw;
 
       res.json({ ok: true, payment });
     } catch (err) {
@@ -7609,7 +7938,9 @@ async function startServer() {
       const rawCategory = String(body.payment_type ?? body.payment_category ?? 'general').trim().toLowerCase();
       const paymentCategory = [
         'subscription',
+        'course',
         'short_course',
+        'paper',
         'paid_material',
         'tuition',
         'exam_unlock',
@@ -7641,6 +7972,14 @@ async function startServer() {
         typeof body.course_id === 'string' && body.course_id.trim()
           ? body.course_id.trim().slice(0, 120)
           : '';
+      const rawShortCourseId =
+        typeof body.short_course_id === 'string' && body.short_course_id.trim()
+          ? body.short_course_id.trim().slice(0, 120)
+          : '';
+      const rawPaperId =
+        typeof body.paper_id === 'string' && body.paper_id.trim()
+          ? body.paper_id.trim().slice(0, 120)
+          : '';
       const rawEnrollmentId =
         typeof body.enrollment_id === 'string' && body.enrollment_id.trim()
           ? body.enrollment_id.trim().slice(0, 120)
@@ -7654,29 +7993,19 @@ async function startServer() {
           ? body.target_title.trim().slice(0, 240)
           : paymentPurpose;
 
-      const optionalPlan = normalizePaymentPlan(
-        paymentCategory === 'short_course'
-          ? 'short_course'
-          : paymentCategory === 'paid_material'
-            ? 'paid_material'
-            : paymentCategory === 'subscription'
-              ? 'subscription'
-              : typeof body.plan === 'string' && body.plan.trim()
-                ? body.plan.trim().slice(0, 120)
-                : paymentCategory,
-        paymentCategory
-      );
-      const paymentMethod = normalizePaymentMethod(
-        typeof body.payment_method === 'string'
-          ? body.payment_method
-          : typeof body.provider === 'string'
-            ? body.provider
-            : 'airtel_money'
-      );
-      const optionalPhone =
-        typeof body.payer_phone === 'string' && body.payer_phone.trim()
-          ? body.payer_phone.trim().slice(0, 40)
-          : null;
+      const typedOption = normalizeCheckoutItemType(body.item_type ?? paymentCategory);
+      const requestedBillingMode =
+        String(body.billing_mode ?? 'standard').trim().toLowerCase() === 'advance'
+          ? 'advance'
+          : 'standard';
+      const requestedPeriodsNum = Number(body.periods ?? 1);
+      const requestedPeriods =
+        requestedBillingMode === 'advance' &&
+        Number.isInteger(requestedPeriodsNum) &&
+        requestedPeriodsNum >= 1 &&
+        requestedPeriodsNum <= 12
+          ? requestedPeriodsNum
+          : 1;
 
       if (!userId || !Number.isFinite(rawAmount) || rawAmount <= 0) {
         res.status(400).json({ error: 'Provide a valid user and positive ZMW amount.' });
@@ -7695,15 +8024,88 @@ async function startServer() {
         return;
       }
 
+      let typedPayload: TypedCheckoutPayload | null = null;
+      if (typedOption) {
+        const candidateUuid =
+          typedOption === 'course'
+            ? rawCourseId
+            : typedOption === 'short_course'
+              ? rawShortCourseId || rawCourseId
+              : typedOption === 'paper'
+                ? rawPaperId || rawResourceId
+                : null;
+        const ledgerItemKey =
+          typedOption === 'subscription'
+            ? 'subscription:30d'
+            : candidateUuid && isStrictUuid(candidateUuid)
+              ? `${typedOption}:${candidateUuid}`
+              : '';
+        const ledgerState = ledgerItemKey
+          ? await checkActiveEntitlementLedgerServer(userId, ledgerItemKey)
+          : { active: false, expiresAt: null };
+        const guardResult = validateCheckoutPreInsertGuard({
+          itemType: typedOption,
+          targetUuid: candidateUuid,
+          billingMode: requestedBillingMode,
+          advanceRenewalConfirmed: requestedBillingMode === 'advance',
+          periods: requestedPeriods,
+          hasActiveEntitlement: ledgerState.active,
+          activeExpiresAt: ledgerState.expiresAt,
+        });
+        if (!guardResult.ok) {
+          res.status(ledgerState.active ? 409 : 400).json({
+            error: guardResult.error,
+            code: ledgerState.active ? 'ACTIVE_ENTITLEMENT_EXISTS' : 'INVALID_CHECKOUT_TARGET',
+          });
+          return;
+        }
+        typedPayload = guardResult.payload;
+      }
+
+      const optionalPlan = normalizePaymentPlan(
+        typedPayload?.item_type === 'short_course' && typedPayload.short_course_id
+          ? `short_course:${typedPayload.short_course_id}`
+          : typedPayload?.item_type === 'paper' && typedPayload.paper_id
+            ? `paid_material:${typedPayload.paper_id}`
+            : typedPayload?.item_type === 'course' && typedPayload.course_id
+              ? `course:${typedPayload.course_id}`
+              : paymentCategory === 'short_course'
+                ? 'short_course'
+                : paymentCategory === 'paid_material' || paymentCategory === 'paper'
+                  ? 'paid_material'
+                  : paymentCategory === 'subscription'
+                    ? 'subscription'
+                    : typeof body.plan === 'string' && body.plan.trim()
+                      ? body.plan.trim().slice(0, 120)
+                      : paymentCategory,
+        paymentCategory
+      );
+      const paymentMethod = normalizePaymentMethod(
+        typeof body.payment_method === 'string'
+          ? body.payment_method
+          : typeof body.provider === 'string'
+            ? body.provider
+            : 'airtel_money'
+      );
+      const optionalPhone =
+        typeof body.payer_phone === 'string' && body.payer_phone.trim()
+          ? body.payer_phone.trim().slice(0, 40)
+          : null;
+
       // Ensure short_course_enrollments row exists before/with payment submission
+      const effectiveShortCourseUuid = typedPayload?.short_course_id ?? (rawShortCourseId || rawCourseId);
       let resolvedEnrollmentId = rawEnrollmentId;
-      if (paymentCategory === 'short_course' && rawCourseId && !resolvedEnrollmentId) {
+      if (
+        (paymentCategory === 'short_course' || typedPayload?.item_type === 'short_course') &&
+        effectiveShortCourseUuid &&
+        !resolvedEnrollmentId
+      ) {
         let { data: upsertedEnroll, error: enrollErr } = await supabaseAdmin
           .from('short_course_enrollments')
           .upsert(
             {
               user_id: userId,
-              course_id: rawCourseId,
+              course_id: effectiveShortCourseUuid,
               amount_paid_zmw: amountZmw,
               completed_modules: [],
               completed_at: null,
@@ -7721,7 +8123,7 @@ async function startServer() {
             .upsert(
               {
                 user_id: userId,
-                course_id: rawCourseId,
+                course_id: effectiveShortCourseUuid,
                 amount_paid_zmw: amountZmw,
                 completed_modules: [],
                 completed_at: null,
@@ -7746,13 +8148,106 @@ async function startServer() {
           resolvedEnrollmentId = String(upsertedEnroll.id);
         }
       }
+
+      const rawBookingId =
+        typeof body.booking_id === 'string' && body.booking_id.trim()
+          ? body.booking_id.trim().slice(0, 120)
+          : body.metadata &&
+              typeof body.metadata === 'object' &&
+              typeof (body.metadata as Record<string, unknown>).booking_id === 'string'
+            ? String((body.metadata as Record<string, unknown>).booking_id).trim().slice(0, 120)
+            : '';
+
+      if (paymentCategory === 'tuition' && !rawBookingId) {
+        res.status(400).json({
+          error: 'Missing booking_id on lecturer meeting / tuition payment request.',
+          code: 'INVALID_TUITION_TARGET',
+        });
+        return;
+      }
+
+      const finalCourseId = typedPayload ? typedPayload.course_id : rawCourseId || null;
+      const finalShortCourseId = typedPayload ? typedPayload.short_course_id : rawShortCourseId || null;
+      const finalPaperId = typedPayload ? typedPayload.paper_id : rawPaperId || null;
+      const finalResourceId = typedPayload
+        ? typedPayload.paper_id ?? null
+        : rawResourceId || null;
+
+      const canonicalTarget = resolveCanonicalPaymentTarget({
+        item_type: typedPayload?.item_type ?? (typeof body.item_type === 'string' ? body.item_type : null),
+        item_key: typedPayload?.item_key ?? (typeof body.item_key === 'string' ? body.item_key : null),
+        payment_category: paymentCategory,
+        payment_type: paymentCategory,
+        plan: optionalPlan,
+        course_id: finalCourseId,
+        short_course_id: finalShortCourseId,
+        paper_id: finalPaperId,
+        resource_id: finalResourceId,
+        booking_id: rawBookingId || null,
+        enrollment_id: resolvedEnrollmentId || null,
+        lecturer_id: rawLecturerId || null,
+        metadata: {
+          ...(finalCourseId ? { course_id: finalCourseId } : {}),
+          ...(finalShortCourseId ? { short_course_id: finalShortCourseId } : {}),
+          ...(finalPaperId ? { paper_id: finalPaperId } : {}),
+          ...(finalResourceId ? { resource_id: finalResourceId } : {}),
+          ...(rawBookingId ? { booking_id: rawBookingId } : {}),
+        },
+      });
+
+      if (
+        canonicalTarget.itemType !== 'general' &&
+        canonicalTarget.requiresTargetId &&
+        !canonicalTarget.isValid
+      ) {
+        res.status(400).json({
+          error: canonicalTarget.validationError || 'Missing required target ID for this payment.',
+          code: 'INVALID_PAYMENT_TARGET',
+        });
+        return;
+      }
+
+      const pendingReceiptShape = {
+        payment_category: paymentCategory,
+        payment_type: paymentCategory,
+        plan: optionalPlan,
+        item_type: typedPayload?.item_type ?? canonicalTarget.itemType,
+        item_key: typedPayload?.item_key ?? canonicalTarget.itemKey,
+        course_id: finalCourseId,
+        short_course_id: finalShortCourseId,
+        paper_id: finalPaperId,
+        resource_id: finalResourceId,
+        enrollment_id: resolvedEnrollmentId || null,
+        billing_mode: typedPayload?.billing_mode ?? requestedBillingMode,
+        periods: typedPayload?.periods ?? requestedPeriods,
+        metadata: {
+          ...(finalCourseId ? { course_id: finalCourseId } : {}),
+          ...(finalShortCourseId ? { short_course_id: finalShortCourseId } : {}),
+          ...(finalPaperId ? { paper_id: finalPaperId } : {}),
+          ...(finalResourceId ? { resource_id: finalResourceId } : {}),
+          ...(rawBookingId ? { booking_id: rawBookingId } : {}),
+        },
+      } as PaymentReceiptInput;
+      const pendingItemType = typedPayload?.item_type ?? canonicalTarget.itemType ?? resolveReceiptItemType(pendingReceiptShape);
+      const pendingItemKey = typedPayload?.item_key ?? canonicalTarget.itemKey ?? resolveReceiptItemKey(pendingReceiptShape, pendingItemType);
+      const pendingBillingMode = typedPayload?.billing_mode ?? requestedBillingMode;
+      const pendingPeriods = typedPayload?.periods ?? requestedPeriods;
+
       const linkMetadata: Record<string, unknown> = {
         payment_type: paymentCategory,
-        ...(rawCourseId ? { course_id: rawCourseId } : {}),
+        item_type: pendingItemType,
+        item_key: pendingItemKey,
+        handler_route: canonicalTarget.handlerRoute,
+        billing_mode: pendingBillingMode,
+        periods: pendingPeriods,
+        ...(finalCourseId ? { course_id: finalCourseId } : {}),
+        ...(finalShortCourseId ? { short_course_id: finalShortCourseId } : {}),
+        ...(finalPaperId ? { paper_id: finalPaperId } : {}),
+        ...(rawBookingId ? { booking_id: rawBookingId } : {}),
         ...(resolvedEnrollmentId ? { enrollment_id: resolvedEnrollmentId } : {}),
         ...(rawLecturerId ? { lecturer_id: rawLecturerId } : {}),
         ...(rawResourceType ? { resource_type: rawResourceType } : {}),
-        ...(rawResourceId ? { resource_id: rawResourceId } : {}),
+        ...(finalResourceId ? { resource_id: finalResourceId } : {}),
         ...(rawTargetTitle ? { target_title: rawTargetTitle } : {}),
       };
 
@@ -7771,19 +8266,29 @@ async function startServer() {
         verification_status: 'pending_verification',
       };
 
+      const typedSelectCols =
+        'id, user_id, amount_zmw, payment_purpose, payment_category, payment_type, reference_code, payment_reference, plan, item_type, item_key, course_id, short_course_id, paper_id, resource_id, enrollment_id, lecturer_id, billing_mode, periods, entitlement_expires_at, status, verification_status, created_at, metadata';
+
+      // Pending checkout only records item context — never dispatches email receipts before settlement.
       let { data, error } = await supabaseAdmin
         .from('payments')
         .insert({
           ...basePayload,
           payment_type: paymentCategory,
-          course_id: rawCourseId || null,
+          item_type: pendingItemType,
+          item_key: pendingItemKey,
+          course_id: finalCourseId,
+          short_course_id: finalShortCourseId,
+          paper_id: finalPaperId,
+          billing_mode: pendingBillingMode,
+          periods: pendingPeriods,
           enrollment_id: resolvedEnrollmentId || null,
           lecturer_id: rawLecturerId || null,
           resource_type: rawResourceType || null,
-          resource_id: rawResourceId || null,
+          resource_id: finalResourceId,
           metadata: linkMetadata,
         })
-        .select()
+        .select(typedSelectCols)
         .single();
 
       // Fallback if target columns migration hasn't been executed yet
@@ -7796,7 +8301,7 @@ async function startServer() {
           })
           .select()
           .single();
-        data = retry.data;
+        data = retry.data as typeof data;
         error = retry.error;
         if (error && (error.code === '42703' || error.code === 'PGRST204')) {
           const legacyRetry = await supabaseAdmin
@@ -7804,7 +8309,7 @@ async function startServer() {
             .insert(basePayload)
             .select()
             .single();
-          data = legacyRetry.data;
+          data = legacyRetry.data as typeof data;
           error = legacyRetry.error;
         }
       }
@@ -7842,7 +8347,29 @@ async function startServer() {
         });
       }
 
-      res.status(201).json({ request: data });
+      const verifiedResponseRecord = data
+        ? {
+            ...data,
+            item_type: (data as Record<string, unknown>).item_type ?? pendingItemType,
+            item_key: (data as Record<string, unknown>).item_key ?? pendingItemKey,
+            course_id:
+              (data as Record<string, unknown>).course_id !== undefined
+                ? (data as Record<string, unknown>).course_id
+                : finalCourseId,
+            short_course_id:
+              (data as Record<string, unknown>).short_course_id !== undefined
+                ? (data as Record<string, unknown>).short_course_id
+                : finalShortCourseId,
+            paper_id:
+              (data as Record<string, unknown>).paper_id !== undefined
+                ? (data as Record<string, unknown>).paper_id
+                : finalPaperId,
+            billing_mode: (data as Record<string, unknown>).billing_mode ?? pendingBillingMode,
+            periods: (data as Record<string, unknown>).periods ?? pendingPeriods,
+          }
+        : data;
+
+      res.status(201).json({ request: verifiedResponseRecord });
     } catch (err) {
       logServerError('payments.request', err);
       res.status(500).json({ error: 'Failed to create payment request.' });
@@ -7877,7 +8404,85 @@ async function startServer() {
         return;
       }
 
-      res.json({ requests: data ?? [] });
+      const rows = (data ?? []) as Array<Record<string, unknown>>;
+      const paymentIds = rows.map((r) => String(r.id || '')).filter(Boolean);
+      const entitlementByPaymentId = new Map<string, Record<string, unknown>>();
+      if (paymentIds.length > 0) {
+        const { data: entRows } = await supabaseAdmin
+          .from('user_entitlements')
+          .select('source_payment_id, entitlement_type, resource_id, expires_at')
+          .in('source_payment_id', paymentIds);
+        for (const ent of entRows ?? []) {
+          const spId = String(ent.source_payment_id ?? '').trim();
+          if (spId && !entitlementByPaymentId.has(spId)) {
+            entitlementByPaymentId.set(spId, ent as Record<string, unknown>);
+          }
+        }
+      }
+
+      let activeProfileSubscriptionEndsAt: string | null = null;
+      if (!identity.isAdmin) {
+        const { data: ownProf } = await supabaseAdmin
+          .from('profiles')
+          .select('subscription_ends_at')
+          .eq('id', identity.userId)
+          .maybeSingle();
+        activeProfileSubscriptionEndsAt =
+          typeof ownProf?.subscription_ends_at === 'string' ? ownProf.subscription_ends_at : null;
+      }
+
+      const enrichedRequests = rows.map((row) => {
+        const rowId = String(row.id || '');
+        const ent = entitlementByPaymentId.get(rowId);
+        const itemType = resolveReceiptItemType(row as PaymentReceiptInput);
+        const itemKey = resolveReceiptItemKey(
+          {
+            ...(row as PaymentReceiptInput),
+            item_key:
+              (typeof row.item_key === 'string' && row.item_key.trim()) ||
+              (typeof ent?.resource_id === 'string' ? ent.resource_id : null),
+          },
+          itemType
+        );
+        const meta =
+          row.metadata && typeof row.metadata === 'object'
+            ? (row.metadata as Record<string, unknown>)
+            : {};
+        let entitlementExpiresAt =
+          (typeof row.entitlement_expires_at === 'string' && row.entitlement_expires_at) ||
+          (typeof ent?.expires_at === 'string' && ent.expires_at) ||
+          (typeof meta.entitlement_expires_at === 'string' && meta.entitlement_expires_at) ||
+          null;
+        if (!entitlementExpiresAt && itemType === 'subscription') {
+          if (activeProfileSubscriptionEndsAt) {
+            entitlementExpiresAt = activeProfileSubscriptionEndsAt;
+          } else {
+            const settledAnchor =
+              (typeof row.verified_at === 'string' && row.verified_at) ||
+              (typeof row.reviewed_at === 'string' && row.reviewed_at) ||
+              null;
+            if (settledAnchor) {
+              entitlementExpiresAt = extendIsoDateByDays(settledAnchor, 30);
+            }
+          }
+        }
+        return {
+          ...row,
+          item_type: (typeof row.item_type === 'string' && row.item_type) || itemType,
+          item_key: (typeof row.item_key === 'string' && row.item_key) || itemKey,
+          entitlement_expires_at: entitlementExpiresAt,
+          receipt_sent_at:
+            (typeof row.receipt_sent_at === 'string' && row.receipt_sent_at) ||
+            (typeof meta.receipt_sent_at === 'string' && meta.receipt_sent_at) ||
+            null,
+          receipt_provider_id:
+            (typeof row.receipt_provider_id === 'string' && row.receipt_provider_id) ||
+            (typeof meta.receipt_provider_id === 'string' && meta.receipt_provider_id) ||
+            null,
+        };
+      });
+
+      res.json({ requests: enrichedRequests });
     } catch (err) {
       logServerError('payments.myRequests', err);
       res.status(500).json({ error: 'Unable to load payment requests.' });
@@ -8200,8 +8805,44 @@ async function startServer() {
       let updateError: { code?: string; message?: string } | null = null;
       let updatedProfile: Record<string, unknown> | null = null;
 
+      const preVerifyTarget = resolveCanonicalPaymentTarget({
+        ...(existing as PaymentRoutingInput),
+        ...(typeof body.course_id === 'string' && body.course_id.trim()
+          ? { course_id: String(existing.course_id ?? body.course_id.trim()) }
+          : {}),
+        ...(typeof body.resource_id === 'string' && body.resource_id.trim()
+          ? { resource_id: String(existing.resource_id ?? body.resource_id.trim()) }
+          : {}),
+      });
+      if (
+        normalizedAction === 'verify' &&
+        preVerifyTarget.requiresTargetId &&
+        !preVerifyTarget.isValid
+      ) {
+        res.status(400).json({
+          error:
+            preVerifyTarget.validationError ||
+            `Cannot verify ${preVerifyTarget.targetLabel} payment without a valid target ID.`,
+          code: 'INVALID_PAYMENT_TARGET',
+          item_type: preVerifyTarget.itemType,
+        });
+        return;
+      }
+
       // Prefer atomic Postgres RPC when running with service_role so payment + access update in one transaction.
       if (normalizedAction === 'verify' && usingServiceRole && /^[0-9a-f-]{36}$/i.test(paymentId)) {
+        const preRpcUserId = typeof existing.user_id === 'string' ? existing.user_id.trim() : '';
+        let preRpcSubEndsAt: string | null = null;
+        if (preRpcUserId) {
+          const { data: preProf } = await supabaseAdmin
+            .from('profiles')
+            .select('subscription_ends_at')
+            .eq('id', preRpcUserId)
+            .maybeSingle();
+          preRpcSubEndsAt =
+            typeof preProf?.subscription_ends_at === 'string' ? preProf.subscription_ends_at : null;
+        }
+
         const rpcRes = await supabaseAdmin.rpc('approve_payment_and_grant_access', {
           p_payment_id: paymentId,
           p_admin_id: verifiedBy,
@@ -8236,6 +8877,86 @@ async function startServer() {
               .eq('id', paymentId)
               .then(() => undefined, () => undefined);
           }
+
+          const baseRpcPayment =
+            updatedPayment ?? (existing as Record<string, unknown>);
+          const rpcPayload =
+            rpcRes.data && typeof rpcRes.data === 'object'
+              ? (rpcRes.data as Record<string, unknown>)
+              : {};
+          const rpcGrantType = String(rpcPayload.grant_type ?? '').trim().toLowerCase();
+          const rpcResolvedType: PaymentReceiptItemType =
+            rpcGrantType === 'subscription' ||
+            rpcGrantType === 'course' ||
+            rpcGrantType === 'short_course' ||
+            rpcGrantType === 'paper' ||
+            rpcGrantType === 'paid_material' ||
+            rpcGrantType === 'tuition' ||
+            rpcGrantType === 'exam_unlock'
+              ? (rpcGrantType as PaymentReceiptItemType)
+              : preVerifyTarget.itemType;
+          const rpcResolvedKey =
+            (typeof rpcPayload.item_key === 'string' && rpcPayload.item_key.trim()) ||
+            (rpcResolvedType === 'course' &&
+              typeof rpcPayload.course_id === 'string' &&
+              rpcPayload.course_id.trim()
+              ? `course:${rpcPayload.course_id.trim()}`
+              : '') ||
+            (rpcResolvedType === 'short_course' &&
+              typeof (rpcPayload.short_course_id ?? rpcPayload.course_id) === 'string' &&
+              String(rpcPayload.short_course_id ?? rpcPayload.course_id).trim()
+              ? `short_course:${String(rpcPayload.short_course_id ?? rpcPayload.course_id).trim()}`
+              : '') ||
+            (rpcResolvedType === 'paper' &&
+              typeof (rpcPayload.paper_id ?? rpcPayload.resource_id) === 'string' &&
+              String(rpcPayload.paper_id ?? rpcPayload.resource_id).trim()
+              ? `paper:${String(rpcPayload.paper_id ?? rpcPayload.resource_id).trim()}`
+              : '') ||
+            (rpcResolvedType === 'paid_material' &&
+              typeof rpcPayload.resource_id === 'string' &&
+              rpcPayload.resource_id.trim()
+              ? `paid_material:${rpcPayload.resource_id.trim()}`
+              : '') ||
+            (rpcResolvedType === 'tuition' &&
+              typeof rpcPayload.booking_id === 'string' &&
+              rpcPayload.booking_id.trim()
+              ? `tuition:${rpcPayload.booking_id.trim()}`
+              : '') ||
+            (rpcResolvedType === 'exam_unlock' &&
+              typeof rpcPayload.exam_id === 'string' &&
+              rpcPayload.exam_id.trim()
+              ? `exam_unlock:${rpcPayload.exam_id.trim()}`
+              : '') ||
+            preVerifyTarget.itemKey ||
+            resolveReceiptItemKey(baseRpcPayment as PaymentReceiptInput, rpcResolvedType);
+          const rpcExpiresAt =
+            (typeof rpcPayload.expires_at === 'string' && rpcPayload.expires_at.trim()) ||
+            (rpcResolvedType === 'subscription' &&
+            typeof updatedProfile?.subscription_ends_at === 'string'
+              ? String(updatedProfile.subscription_ends_at)
+              : null);
+          const rpcDays =
+            typeof rpcPayload.days === 'number' && Number.isFinite(rpcPayload.days)
+              ? rpcPayload.days
+              : rpcResolvedType === 'subscription'
+                ? getSubscriptionDurationDays(String(baseRpcPayment.plan ?? ''))
+                : null;
+          const prevEndMs = Date.parse(String(preRpcSubEndsAt ?? ''));
+          const rpcStacked =
+            rpcResolvedType === 'subscription' &&
+            Number.isFinite(prevEndMs) &&
+            prevEndMs > Date.now();
+
+          updatedPayment = await persistAndDispatchSettledReceipt({
+            payment: baseRpcPayment,
+            profile: updatedProfile,
+            itemType: rpcResolvedType,
+            itemKey: rpcResolvedKey,
+            entitlementExpiresAt: rpcExpiresAt,
+            durationDays: rpcDays,
+            stackedExpiry: rpcStacked,
+          });
+
           if (rpcUserId) {
             const refLabel = String(
               updatedPayment?.reference_code || updatedPayment?.payment_reference || paymentId
@@ -8326,19 +9047,59 @@ async function startServer() {
         plan: planStr,
       };
 
+      let settledItemType: PaymentReceiptItemType = resolveReceiptItemType(
+        updatedPayment as PaymentReceiptInput
+      );
+      let settledItemKey: string = resolveReceiptItemKey(
+        updatedPayment as PaymentReceiptInput,
+        settledItemType
+      );
+      let settledEntitlementExpiresAt: string | null = null;
+      let settledDurationDays: number | null = null;
+      let settledStackedExpiry = false;
+
+      const verifyBillingMode =
+        String(updatedPayment.billing_mode ?? payMetaObj.billing_mode ?? 'standard').toLowerCase() === 'advance'
+          ? 'advance'
+          : 'standard';
+      const rawVerifyPeriods = Number(updatedPayment.periods ?? payMetaObj.periods ?? 1);
+      const verifyPeriods =
+        Number.isInteger(rawVerifyPeriods) && rawVerifyPeriods >= 1 && rawVerifyPeriods <= 24
+          ? rawVerifyPeriods
+          : 1;
+
+      const fallbackTarget = resolveCanonicalPaymentTarget({
+        ...(updatedPayment as PaymentRoutingInput),
+        ...(typeof body.course_id === 'string' && body.course_id.trim() && !updatedPayment.course_id
+          ? { course_id: body.course_id.trim() }
+          : {}),
+        ...(typeof body.resource_id === 'string' && body.resource_id.trim() && !updatedPayment.resource_id
+          ? { resource_id: body.resource_id.trim() }
+          : {}),
+      });
+
       if (normalizedAction === 'verify' && userId) {
-        if (isSubscriptionPaymentRecord(classificationInput)) {
-          const durationDays = getSubscriptionDurationDays(planStr);
+        if (fallbackTarget.itemType === 'subscription') {
+          const durationDays = getSubscriptionDurationDays(planStr) * verifyPeriods;
           const { data: profData } = await supabaseAdmin
             .from('profiles')
             .select('id, subscription_ends_at')
             .eq('id', userId)
             .maybeSingle();
 
+          const prevSubEndsMs = Date.parse(String(profData?.subscription_ends_at ?? ''));
+          settledStackedExpiry =
+            (Number.isFinite(prevSubEndsMs) && prevSubEndsMs > Date.now()) ||
+            verifyBillingMode === 'advance' ||
+            verifyPeriods > 1;
           const nextEndsAt = extendIsoDateByDays(
             profData?.subscription_ends_at as string | null | undefined,
             durationDays
           );
+          settledItemType = 'subscription';
+          settledItemKey = 'subscription:30d';
+          settledEntitlementExpiresAt = nextEndsAt;
+          settledDurationDays = durationDays;
 
           let profAttempt = await supabaseAdmin
             .from('profiles')
@@ -8456,6 +9217,8 @@ async function startServer() {
               days: durationDays,
               amount_zmw: amountZmw > 0 ? amountZmw : 30,
               verified_by: verifiedBy,
+              billing_mode: verifyBillingMode,
+              periods: verifyPeriods,
             },
           });
           if (entitlementGranted) {
@@ -8471,21 +9234,42 @@ async function startServer() {
           if (refreshedProf) {
             updatedProfile = refreshedProf as Record<string, unknown>;
           }
-        } else if (isShortCoursePaymentRecord(classificationInput)) {
-          const courseId =
-            (typeof updatedPayment.course_id === 'string' && updatedPayment.course_id.trim()) ||
-            (typeof updatedPayment.short_course_id === 'string' && updatedPayment.short_course_id.trim()) ||
-            (typeof payMetaObj.course_id === 'string' && payMetaObj.course_id.trim()) ||
-            (planStr.startsWith('short_course:')
-              ? planStr.slice('short_course:'.length).trim()
-              : typeof body.course_id === 'string'
-                ? body.course_id.trim()
-                : '');
+        } else if (fallbackTarget.itemType === 'course') {
+          const courseId = fallbackTarget.targetId || '';
+          if (courseId) {
+            await grantUserEntitlement({
+              userId,
+              entitlementType: 'course',
+              resourceId: courseId,
+              sourcePaymentId: paymentId,
+              startsAt: nowIso,
+              expiresAt: null,
+              metadata: { billing_mode: verifyBillingMode, periods: verifyPeriods },
+            });
+            await syncEntitlementLedgerEntry({
+              userId,
+              itemType: 'course',
+              itemKey: `course:${courseId}`,
+              courseId: isStrictUuid(courseId) ? courseId : null,
+              billingMode: verifyBillingMode,
+              periods: verifyPeriods,
+              sourcePaymentId: paymentId,
+              startsAt: nowIso,
+              expiresAt: null,
+            });
+            settledItemType = 'course';
+            settledItemKey = `course:${courseId}`;
+            settledEntitlementExpiresAt = null;
+          } else {
+            warnings.push('Missing course_id on course payment.');
+          }
+        } else if (fallbackTarget.itemType === 'short_course') {
+          const courseId = fallbackTarget.targetId || '';
           const enrollmentId =
             (typeof updatedPayment.enrollment_id === 'string' && updatedPayment.enrollment_id.trim()) ||
             (typeof payMetaObj.enrollment_id === 'string' && payMetaObj.enrollment_id.trim()) ||
             '';
-          if (courseId && /^[A-Za-z0-9-]+$/.test(courseId)) {
+          if (courseId) {
             const rpcEnroll = await supabaseAdmin.rpc('activate_paid_short_course_enrollment', {
               p_user_id: userId,
               p_course_id: courseId,
@@ -8559,23 +9343,24 @@ async function startServer() {
               sourcePaymentId: paymentId,
               startsAt: nowIso,
               expiresAt: null,
+              metadata: { billing_mode: verifyBillingMode, periods: verifyPeriods },
             });
+            settledItemType = 'short_course';
+            settledItemKey = `short_course:${courseId}`;
+            settledEntitlementExpiresAt = null;
             if (!entOk) {
               warnings.push('Short-course entitlement row was not updated.');
             }
           } else {
             warnings.push('Missing course_id on short_course payment; enrollment was not unlocked.');
           }
-        } else if (isPaidMaterialPaymentRecord(classificationInput)) {
-          const resourceId =
-            (typeof updatedPayment.resource_id === 'string' && updatedPayment.resource_id.trim()) ||
-            (typeof payMetaObj.resource_id === 'string' && payMetaObj.resource_id.trim()) ||
-            (planStr.startsWith('paid_material:')
-              ? planStr.slice('paid_material:'.length).trim()
-              : typeof body.resource_id === 'string'
-                ? body.resource_id.trim()
-                : '');
-          if (resourceId && /^[A-Za-z0-9-]+$/.test(resourceId)) {
+        } else if (
+          fallbackTarget.itemType === 'paper' ||
+          fallbackTarget.itemType === 'paid_material'
+        ) {
+          const resourceId = fallbackTarget.targetId || '';
+          const isPaperType = fallbackTarget.itemType === 'paper';
+          if (resourceId) {
             const unlockRes = await supabaseAdmin.from('paid_material_unlocks').upsert(
               {
                 user_id: userId,
@@ -8597,17 +9382,19 @@ async function startServer() {
               sourcePaymentId: paymentId,
               startsAt: nowIso,
               expiresAt: null,
+              metadata: { billing_mode: verifyBillingMode, periods: verifyPeriods },
             });
+            settledItemType = isPaperType ? 'paper' : 'paid_material';
+            settledItemKey = fallbackTarget.itemKey;
+            settledEntitlementExpiresAt = null;
             if (!entOk) {
               warnings.push('Paid material entitlement row was not updated.');
             }
           } else {
             warnings.push('Missing resource_id on paid_material payment; material was not unlocked.');
           }
-        } else if (isExamUnlockPaymentRecord(classificationInput)) {
-          const examId = planStr.startsWith('exam_unlock:')
-            ? planStr.slice('exam_unlock:'.length).trim()
-            : paymentId;
+        } else if (fallbackTarget.itemType === 'exam_unlock') {
+          const examId = fallbackTarget.targetId || paymentId;
           const entOk = await grantUserEntitlement({
             userId,
             entitlementType: 'exam_unlock',
@@ -8616,16 +9403,15 @@ async function startServer() {
             startsAt: nowIso,
             expiresAt: null,
           });
+          settledItemType = 'exam_unlock';
+          settledItemKey = `exam_unlock:${examId}`;
+          settledEntitlementExpiresAt = null;
           if (!entOk) {
             warnings.push('Exam unlock entitlement row was not updated.');
           }
-        } else if (isTuitionPaymentRecord(classificationInput)) {
-          const bookingId =
-            (typeof payMetaObj.booking_id === 'string' && payMetaObj.booking_id.trim()) ||
-            (planStr.startsWith('tuition_booking:')
-              ? planStr.slice('tuition_booking:'.length).split(':')[0].trim()
-              : '');
-          if (bookingId && /^[A-Za-z0-9-]+$/.test(bookingId)) {
+        } else if (fallbackTarget.itemType === 'tuition') {
+          const bookingId = fallbackTarget.targetId || '';
+          if (bookingId) {
             const { error: flipErr } = await supabaseAdmin
               .from('tuition_bookings')
               .update({ status: 'paid_awaiting_lecturer', payment_status: 'paid', updated_at: nowIso })
@@ -8647,13 +9433,29 @@ async function startServer() {
               startsAt: nowIso,
               expiresAt: null,
             });
+            settledItemType = 'tuition';
+            settledItemKey = `tuition:${bookingId}`;
+            settledEntitlementExpiresAt = null;
             if (!entOk) {
               warnings.push('Tuition entitlement row was not updated.');
             }
           } else {
             warnings.push('Missing booking_id on tuition payment.');
           }
+        } else {
+          warnings.push(
+            'Payment had general/unspecified item type; marked verified for manual review without granting automatic access.'
+          );
         }
+        updatedPayment = await persistAndDispatchSettledReceipt({
+          payment: updatedPayment,
+          profile: updatedProfile,
+          itemType: settledItemType,
+          itemKey: settledItemKey,
+          entitlementExpiresAt: settledEntitlementExpiresAt,
+          durationDays: settledDurationDays,
+          stackedExpiry: settledStackedExpiry,
+        });
       } else if (isRevocationPaymentStatus(nextStatus)) {
         const bookingId =
           (typeof payMetaObj.booking_id === 'string' && payMetaObj.booking_id.trim()) ||
@@ -8675,6 +9477,24 @@ async function startServer() {
             .maybeSingle();
           if (refreshedProf) {
             updatedProfile = refreshedProf as Record<string, unknown>;
+          }
+          if (normalizedAction === 'reject') {
+            const refLabel = String(
+              updatedPayment.payment_reference || updatedPayment.reference_code || paymentId
+            ).trim();
+            void sendPaymentFailedEmail({
+              paymentId,
+              status: 'rejected',
+              userId,
+              paymentReference: refLabel,
+              itemKey: settledItemKey,
+              itemTitle:
+                (typeof payMetaObj.course_title === 'string' && payMetaObj.course_title.trim()) ||
+                (typeof payMetaObj.item_title === 'string' && payMetaObj.item_title.trim()) ||
+                settledItemKey,
+              amountZmw,
+              safeReason: cleanAuditNote || null,
+            });
           }
         }
       }
@@ -8711,13 +9531,34 @@ async function startServer() {
           cancel: cleanAuditNote || `Payment (${refLabel}) was cancelled.`,
           chargeback: cleanAuditNote || `Payment (${refLabel}) was reversed due to a chargeback.`,
         };
+        const upRecord = (updatedPayment ?? {}) as Record<string, unknown>;
+        const upShortCourseId = typeof upRecord.short_course_id === 'string' ? upRecord.short_course_id.trim() : '';
+        const upItemKey = typeof upRecord.item_key === 'string' ? upRecord.item_key.trim().toLowerCase() : '';
+        const upActionUrl =
+          normalizedAction === 'verify'
+            ? upShortCourseId
+              ? `/courses?course=${encodeURIComponent(upShortCourseId)}`
+              : upItemKey.startsWith('subscription')
+                ? '/dashboard'
+                : '/payments'
+            : '/payments';
+
         void dispatchTransactionalNotificationAndPush({
           userId,
           title: titleMap[normalizedAction] ?? 'Payment Updated',
           body: bodyMap[normalizedAction] ?? `Payment (${refLabel}) status is now ${nextStatus}.`,
-          category: 'payment',
-          linkSection: 'payments',
-          metadata: { paymentId, status: nextStatus, action: normalizedAction, auditNote: cleanAuditNote || null },
+          category: normalizedAction === 'verify' ? 'course' : 'payment',
+          linkSection: upShortCourseId && normalizedAction === 'verify' ? 'courses' : 'payments',
+          actionUrl: upActionUrl,
+          metadata: {
+            event: normalizedAction === 'verify' ? 'payment_unlocked' : 'payment_status',
+            payment_id: paymentId,
+            item_key: upItemKey || null,
+            short_course_id: upShortCourseId || null,
+            status: nextStatus,
+            action: normalizedAction,
+            auditNote: cleanAuditNote || null,
+          },
         });
       }
 
@@ -9078,6 +9919,91 @@ async function startServer() {
     }
   });
 
+  // Daily Brevo Subscription Expiry Reminder Cron Route (queries public.expiring_subscriptions_3d)
+  app.post('/api/cron/expiring-subscriptions', async (req: Request, res: Response) => {
+    const cronSecret = process.env.CRON_SECRET?.trim() || '';
+    const headerSecret =
+      String(req.headers['x-cron-secret'] ?? '').trim() ||
+      (typeof req.headers.authorization === 'string' &&
+      req.headers.authorization.startsWith('Bearer ')
+        ? req.headers.authorization.slice('Bearer '.length).trim()
+        : '');
+
+    const secretMatches = Boolean(cronSecret && headerSecret && cronSecret === headerSecret);
+    if (!secretMatches) {
+      const authAdmin = await verifyAdminRequest(req.headers.authorization);
+      if (!authAdmin.valid) {
+        res.status(401).json({ error: 'Valid CRON_SECRET or admin authorization required.' });
+        return;
+      }
+    }
+
+    try {
+      const summary = await runExpiringSubscriptions3dReminders();
+      res.json({ ok: true, ...summary });
+    } catch (err) {
+      logServerError('cron.expiringSubscriptions', err);
+      res.status(500).json({ error: 'Failed to run expiring subscription email reminders.' });
+    }
+  });
+
+  // Authoritative access-state endpoint (allowed even when expired via /api/auth/*)
+  app.get('/api/auth/access-state', async (req: Request, res: Response) => {
+    const authUser = await verifySupabaseUser(req.headers.authorization);
+    if (!authUser.valid || !authUser.userId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    try {
+      const state = await getUserAccessState(authUser.userId, req.headers.authorization);
+      res.json(state);
+    } catch (err) {
+      logServerError('auth.accessState', err);
+      res.status(500).json({ error: 'Unable to verify subscription access state.' });
+    }
+  });
+
+  // Idempotent Welcome / Onboarding Transactional Email Route
+  app.post('/api/auth/welcome-onboarding', async (req: Request, res: Response) => {
+    const authUser = await verifySupabaseUser(req.headers.authorization);
+    if (!authUser.valid || !authUser.userId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    try {
+      const { data: profileRow } = await supabaseAdmin
+        .from('profiles')
+        .select('id, email, correspondence_email, full_name, username, role')
+        .eq('id', authUser.userId)
+        .maybeSingle();
+
+      const recipientEmail =
+        (typeof profileRow?.correspondence_email === 'string' && profileRow.correspondence_email.trim()) ||
+        (typeof profileRow?.email === 'string' && profileRow.email.trim()) ||
+        authUser.email ||
+        '';
+      const recipientName =
+        (typeof profileRow?.full_name === 'string' && profileRow.full_name.trim()) ||
+        (typeof profileRow?.username === 'string' && profileRow.username.trim()) ||
+        'Scholar';
+      const role = typeof profileRow?.role === 'string' ? profileRow.role : 'student';
+
+      const result = await sendWelcomeOnboardingEmail({
+        userId: authUser.userId,
+        recipientEmail,
+        recipientName,
+        role,
+      });
+
+      res.json({ ok: true, result });
+    } catch (err) {
+      logServerError('auth.welcomeOnboarding', err);
+      res.status(500).json({ error: 'Failed to dispatch welcome email.' });
+    }
+  });
+
   // WhatsApp Webhook Stop / Unsubscribe Handler
   app.post('/api/webhooks/whatsapp-stop', async (req: Request, res: Response) => {
     // 1. Verify webhook signature before parsing JSON (if signature header provided)
@@ -9267,7 +10193,7 @@ async function startServer() {
       relation: ['delegate_permission/common.handle_all_urls'],
       target: {
         namespace: 'android_app',
-        package_name: 'dev.fly.my_scholar.twa',
+        package_name: 'com.myscholar.app',
         sha256_cert_fingerprints: [
           '33:34:11:67:26:8B:A1:FF:46:7F:1F:4E:0A:36:6C:F3:A7:B3:3E:A0:47:18:A3:C6:0C:41:5B:37:00:20:53:7D',
         ],
@@ -9301,7 +10227,7 @@ async function startServer() {
 
     if (extraFingerprints.length > 0) {
       const targetPackage =
-        extraPackage || statements[0]?.target?.package_name || 'dev.fly.my_scholar.twa';
+        extraPackage || statements[0]?.target?.package_name || 'com.myscholar.app';
       const existing = statements.find((s) => s.target?.package_name === targetPackage);
       if (existing) {
         const merged = new Set([

@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
+import { AlertCircle, Loader2 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import {
   SOCIAL_BUCKET,
@@ -31,10 +32,12 @@ export function SocialFeed({
   const [title, setTitle] = useState('');
   const [mediaPath, setMediaPath] = useState('');
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const loadFeed = useCallback(async () => {
+    setLoading(true);
     try {
       setError(null);
       const { data, error: qErr } = await supabase
@@ -65,6 +68,8 @@ export function SocialFeed({
       setResolvedUrls(nextMap);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load feed');
+    } finally {
+      setLoading(false);
     }
   }, [hubType, isPrivateBucket]);
 
@@ -163,7 +168,24 @@ export function SocialFeed({
     <div className="space-y-6">
       <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
         <h2 className="text-base font-semibold text-slate-900">Share to Social Hub</h2>
-        {error && <p className="text-sm text-red-600">{error}</p>}
+        {error && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800"
+          >
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+              <span>{error}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadFeed()}
+              className="font-semibold underline hover:no-underline shrink-0"
+            >
+              Retry
+            </button>
+          </div>
+        )}
         <input
           value={title}
           onChange={(e) => setTitle(e.target.value)}
@@ -192,30 +214,41 @@ export function SocialFeed({
       </div>
 
       <div className="space-y-3">
-        {items.map((item) => {
-          const src = resolvedUrls[item.id];
-          return (
-            <article
-              key={item.id}
-              className="rounded-xl border border-slate-200 bg-white p-4 space-y-2"
-            >
-              <h3 className="font-medium text-slate-900">{item.title ?? 'Untitled'}</h3>
-              {src && (
-                <img
-                  src={src}
-                  alt={item.title ?? 'Post media'}
-                  className="max-h-72 rounded-lg object-cover"
-                  onError={(e) => {
-                    e.currentTarget.style.display = 'none';
-                  }}
-                />
-              )}
-              <p className="text-xs text-slate-500">
-                {new Date(item.created_at).toLocaleString()}
-              </p>
-            </article>
-          );
-        })}
+        {loading && items.length === 0 ? (
+          <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white p-8 text-sm text-slate-500">
+            <Loader2 className="h-4 w-4 animate-spin text-[#1E3A5F]" aria-hidden="true" />
+            <span>Loading feed…</span>
+          </div>
+        ) : !error && items.length === 0 ? (
+          <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+            No posts yet in this feed. Share a study note or resource above.
+          </div>
+        ) : (
+          items.map((item) => {
+            const src = resolvedUrls[item.id];
+            return (
+              <article
+                key={item.id}
+                className="rounded-xl border border-slate-200 bg-white p-4 space-y-2"
+              >
+                <h3 className="font-medium text-slate-900">{item.title ?? 'Untitled'}</h3>
+                {src && (
+                  <img
+                    src={src}
+                    alt={item.title ?? 'Post media'}
+                    className="max-h-72 rounded-lg object-cover"
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
+                  />
+                )}
+                <p className="text-xs text-slate-500">
+                  {new Date(item.created_at).toLocaleString()}
+                </p>
+              </article>
+            );
+          })
+        )}
       </div>
     </div>
   );

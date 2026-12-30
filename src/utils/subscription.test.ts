@@ -251,7 +251,9 @@ test('general payment requests accept flexible positive ZMW amounts without tier
     'Reference / SMS Code is mandatory.'
   );
 
+  assert.equal(normalizePaymentCategory('course'), 'course');
   assert.equal(normalizePaymentCategory('short_course'), 'short_course');
+  assert.equal(normalizePaymentCategory('paper'), 'paper');
   assert.equal(normalizePaymentCategory('paid_material'), 'paid_material');
   assert.equal(normalizePaymentCategory('unknown_cat'), 'general');
 

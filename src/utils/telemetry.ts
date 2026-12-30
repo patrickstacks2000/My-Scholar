@@ -125,6 +125,37 @@ export function reportClientError(
   );
 }
 
+export function reportPaymentCorrelationError(
+  error: unknown,
+  options: {
+    paymentId?: string | null;
+    itemKey?: string | null;
+    route?: string;
+    stage?: string;
+  }
+): string {
+  const errMsg = error instanceof Error ? error.message : typeof error === 'string' ? error : 'Payment error';
+  const paymentId = options.paymentId?.trim() || null;
+  const itemKey = options.itemKey?.trim() || null;
+  const correlationParts = [
+    paymentId ? `payment_id=${paymentId}` : null,
+    itemKey ? `item_key=${itemKey}` : null,
+  ].filter(Boolean);
+
+  reportClientError(errMsg, {
+    eventType: 'error',
+    route: options.route ?? '/payments',
+    metadata: {
+      stage: options.stage ?? 'checkout',
+      ...(paymentId ? { payment_id: paymentId } : {}),
+      ...(itemKey ? { item_key: itemKey } : {}),
+    },
+  });
+
+  if (correlationParts.length === 0) return errMsg;
+  return `${errMsg} (${correlationParts.join(', ')})`;
+}
+
 export function trackApiLatency(
   route: string,
   latencyMs: number,

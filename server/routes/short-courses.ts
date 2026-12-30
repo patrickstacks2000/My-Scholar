@@ -15,6 +15,7 @@ import {
   getCatalogAssessmentById,
   getCatalogCourseById,
   gradeCatalogAssessment,
+  mergeCatalogShortCourses,
   stripAssessmentAnswerKeys,
 } from '../../src/utils/shortCourseCatalog25.ts';
 import {
@@ -146,7 +147,7 @@ function sendLecturerCoursesError(
 
 async function authenticate(req: Request): Promise<UserIdentity | null> {
   const token = extractSessionToken(req);
-  if (!token) return null;
+  if (!token || token.split('.').length !== 3) return null;
   const db = createScopedSupabaseClient(token);
   const { data: { user }, error } = await db.auth.getUser(token);
   if (error || !user) return null;
@@ -334,7 +335,6 @@ router.get('/api/short-courses', async (req, res) => {
       .select(fullSelect)
       .order('created_at', { ascending: false });
     if (slug) query = query.eq('slug', slug);
-    else query = query.eq('is_published', true);
     const primaryRes = await query;
     courses = primaryRes.data as Array<Record<string, unknown>> | null;
     error = primaryRes.error;
@@ -551,7 +551,7 @@ router.get('/api/short-courses', async (req, res) => {
     })
   );
 
-  res.json({ courses: results, course: slug ? results[0] : undefined });
+  res.json({ courses: mergeCatalogShortCourses(results as unknown as ShortCourse[]), course: slug ? results[0] : undefined });
 });
 
 router.get('/api/lecturer/courses', async (req, res) => {
@@ -1139,11 +1139,23 @@ router.post('/api/course-assessments/:assessmentId/attempts/:attemptId/submit', 
   });
 });
 
+async function findLiveCatalogCourse(courseIdOrSlug: string) {
+  const clean = String(courseIdOrSlug ?? '').trim();
+  if (!clean) return null;
+  const isUuid = /^[0-9a-f-]{36}$/i.test(clean);
+  const query = supabaseAdmin.from('short_courses').select('id, slug');
+  const { data: liveRow, error } = isUuid
+    ? await query.eq('id', clean).maybeSingle()
+    : await query.eq('slug', clean.toLowerCase()).maybeSingle();
+  if (error || !liveRow) return null;
+  return getCatalogCourseById(String(liveRow.id)) ?? getCatalogCourseById(clean) ?? null;
+}
+
 // Catalog Short Course Assessments & Strict 1-Attempt Final Exam Engine
 router.get('/api/short-courses/:courseId/assessments', async (req, res) => {
   const user = await authenticate(req);
   if (!user) return fail(res, 401, 'Sign in to access course assessments.');
-  const course = getCatalogCourseById(req.params.courseId);
+  const course = await findLiveCatalogCourse(req.params.courseId);
   if (!course) return fail(res, 404, 'Catalog course assessments not found.');
 
   const enrolled = await isEnrolledInCourse(course.id, user);
@@ -1199,7 +1211,7 @@ router.get('/api/short-courses/:courseId/assessments', async (req, res) => {
 router.post('/api/short-courses/:courseId/assessments/:assessmentId/start', async (req, res) => {
   const user = await authenticate(req);
   if (!user) return fail(res, 401, 'Sign in to start this assessment.');
-  const course = getCatalogCourseById(req.params.courseId);
+  const course = await findLiveCatalogCourse(req.params.courseId);
   if (!course) return fail(res, 404, 'Course not found.');
   const assessment = getCatalogAssessmentById(course.id, req.params.assessmentId);
   if (!assessment) return fail(res, 404, 'Assessment not found.');
@@ -1274,7 +1286,7 @@ router.post('/api/short-courses/:courseId/assessments/:assessmentId/start', asyn
 router.post('/api/short-courses/:courseId/assessments/:assessmentId/submit', async (req, res) => {
   const user = await authenticate(req);
   if (!user) return fail(res, 401, 'Sign in to submit this assessment.');
-  const course = getCatalogCourseById(req.params.courseId);
+  const course = await findLiveCatalogCourse(req.params.courseId);
   if (!course) return fail(res, 404, 'Course not found.');
   const assessment = getCatalogAssessmentById(course.id, req.params.assessmentId);
   if (!assessment) return fail(res, 404, 'Assessment not found.');

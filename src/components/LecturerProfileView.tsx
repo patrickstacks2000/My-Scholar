@@ -167,20 +167,28 @@ export function LecturerProfileView({
     setAdditionalProofDocs(Array.isArray(rec.additional_proof_docs) ? rec.additional_proof_docs : []);
   };
 
+  const loadVerificationProfile = async (isActiveCheck?: () => boolean) => {
+    setLoading(true);
+    setErrorMessage(null);
+    try {
+      const res = await fetchMyLecturerVerification();
+      if (isActiveCheck && !isActiveCheck()) return;
+      hydrateFromRecord(res.lecturerProfile);
+    } catch (err) {
+      if (isActiveCheck && !isActiveCheck()) return;
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to load your Lecturer verification profile.'
+      );
+    } finally {
+      if (!isActiveCheck || isActiveCheck()) {
+        setLoading(false);
+      }
+    }
+  };
+
   useEffect(() => {
     let active = true;
-    setLoading(true);
-    fetchMyLecturerVerification()
-      .then((res) => {
-        if (!active) return;
-        hydrateFromRecord(res.lecturerProfile);
-      })
-      .catch(() => {
-        // Use initial profile props if offline or not loaded yet
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    void loadVerificationProfile(() => active);
     return () => {
       active = false;
     };
@@ -632,10 +640,19 @@ export function LecturerProfileView({
       {errorMessage && (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+          className="flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
         >
-          <AlertCircle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
-          <span>{errorMessage}</span>
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>{errorMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadVerificationProfile()}
+            className="text-xs font-semibold underline hover:no-underline shrink-0"
+          >
+            Retry
+          </button>
         </div>
       )}
 

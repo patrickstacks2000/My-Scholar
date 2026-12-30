@@ -18,7 +18,11 @@ import {
   type UserAccessState,
   type UserEntitlement,
 } from '../../src/utils/entitlements.ts';
-import { isSubscriptionPaymentRecord } from '../../src/utils/paymentConstraints.ts';
+import {
+  getSubscriptionDurationDays,
+  isSubscriptionPaymentRecord,
+} from '../../src/utils/paymentConstraints.ts';
+import { isStrictUuid } from '../../src/utils/paymentCheckout.ts';
 import {
   evaluatePaidAccessRecord,
   type PaidAccessDecision,
@@ -360,7 +364,161 @@ export async function grantUserEntitlement(params: {
   }
 
   entitlementsTableAvailable = true;
+
+  const derivedItemType =
+    params.entitlementType === 'paid_material'
+      ? 'paper'
+      : params.entitlementType;
+  const derivedItemKey =
+    params.entitlementType === 'subscription'
+      ? 'subscription:30d'
+      : `${derivedItemType}:${resourceId}`;
+  const billingModeMeta =
+    params.metadata && String(params.metadata.billing_mode ?? '').toLowerCase() === 'advance'
+      ? 'advance'
+      : 'standard';
+  const periodsMeta = Number(params.metadata?.periods ?? 1);
+  await syncEntitlementLedgerEntry({
+    userId: cleanUserId,
+    itemType: derivedItemType,
+    itemKey: derivedItemKey,
+    courseId: derivedItemType === 'course' && isStrictUuid(resourceId) ? resourceId : null,
+    shortCourseId: derivedItemType === 'short_course' && isStrictUuid(resourceId) ? resourceId : null,
+    paperId: derivedItemType === 'paper' && isStrictUuid(resourceId) ? resourceId : null,
+    billingMode: billingModeMeta,
+    periods: Number.isInteger(periodsMeta) && periodsMeta >= 1 ? periodsMeta : 1,
+    sourcePaymentId: params.sourcePaymentId ?? null,
+    startsAt: params.startsAt ?? nowIso,
+    expiresAt: params.expiresAt ?? null,
+  });
+
   return true;
+}
+
+export async function checkActiveEntitlementLedgerServer(
+  userId: string,
+  itemKey: string
+): Promise<{ active: boolean; expiresAt: string | null }> {
+  const cleanUserId = String(userId ?? '').trim();
+  const cleanKey = String(itemKey ?? '').trim();
+  if (!cleanUserId || !cleanKey) return { active: false, expiresAt: null };
+
+  const nowMs = Date.now();
+  const { data: ledgerRows, error: ledgerErr } = await supabaseAdmin
+    .from('entitlement_ledger')
+    .select('id, status, expires_at')
+    .eq('user_id', cleanUserId)
+    .eq('item_key', cleanKey)
+    .eq('status', 'active')
+    .limit(5);
+
+  if (!ledgerErr && Array.isArray(ledgerRows)) {
+    for (const row of ledgerRows as Array<{ expires_at?: string | null }>) {
+      if (!row.expires_at) {
+        return { active: true, expiresAt: null };
+      }
+      const expMs = Date.parse(String(row.expires_at));
+      if (Number.isFinite(expMs) && expMs > nowMs) {
+        return { active: true, expiresAt: String(row.expires_at) };
+      }
+    }
+    return { active: false, expiresAt: null };
+  }
+
+  // Fallback when entitlement_ledger table is not yet created
+  const colonIdx = cleanKey.indexOf(':');
+  const keyType = colonIdx > 0 ? cleanKey.slice(0, colonIdx) : cleanKey;
+  const keyTarget = colonIdx > 0 ? cleanKey.slice(colonIdx + 1) : '';
+  const entType = (keyType === 'paper' ? 'paid_material' : keyType) as EntitlementType;
+  const entResource = keyType === 'subscription' ? 'monthly' : keyTarget;
+
+  if (keyType === 'subscription') {
+    const activeSub = await checkActiveSubscriptionAccess(cleanUserId);
+    if (activeSub) {
+      const { data: prof } = await supabaseAdmin
+        .from('profiles')
+        .select('subscription_ends_at')
+        .eq('id', cleanUserId)
+        .maybeSingle();
+      return {
+        active: true,
+        expiresAt: prof?.subscription_ends_at ? String(prof.subscription_ends_at) : null,
+      };
+    }
+    return { active: false, expiresAt: null };
+  }
+
+  const single = await fetchSingleEntitlement(cleanUserId, entType, entResource);
+  if (single.row && isEntitlementActive(single.row, nowMs)) {
+    return {
+      active: true,
+      expiresAt: single.row.expires_at ? String(single.row.expires_at) : null,
+    };
+  }
+  return { active: false, expiresAt: null };
+}
+
+export async function syncEntitlementLedgerEntry(params: {
+  userId: string;
+  itemType: string;
+  itemKey: string;
+  courseId?: string | null;
+  shortCourseId?: string | null;
+  paperId?: string | null;
+  billingMode?: 'standard' | 'advance';
+  periods?: number;
+  sourcePaymentId?: string | null;
+  startsAt?: string;
+  expiresAt?: string | null;
+}): Promise<void> {
+  if (!SUPABASE_SERVICE_ROLE_KEY) return;
+  const cleanUserId = String(params.userId ?? '').trim();
+  const cleanItemKey = String(params.itemKey ?? '').trim();
+  if (!cleanUserId || !cleanItemKey) return;
+
+  const nowIso = new Date().toISOString();
+  const rowPayload = {
+    user_id: cleanUserId,
+    item_type: params.itemType,
+    item_key: cleanItemKey,
+    course_id: params.courseId && isStrictUuid(params.courseId) ? params.courseId : null,
+    short_course_id:
+      params.shortCourseId && isStrictUuid(params.shortCourseId) ? params.shortCourseId : null,
+    paper_id: params.paperId && isStrictUuid(params.paperId) ? params.paperId : null,
+    billing_mode: params.billingMode === 'advance' ? 'advance' : 'standard',
+    periods: Number.isInteger(params.periods) && (params.periods as number) >= 1 ? params.periods : 1,
+    source_payment_id: params.sourcePaymentId ?? null,
+    status: 'active',
+    starts_at: params.startsAt ?? nowIso,
+    expires_at: params.expiresAt ?? null,
+    updated_at: nowIso,
+  };
+
+  const { data: existing, error: lookupErr } = await supabaseAdmin
+    .from('entitlement_ledger')
+    .select('id')
+    .eq('user_id', cleanUserId)
+    .eq('item_key', cleanItemKey)
+    .eq('status', 'active')
+    .maybeSingle();
+
+  if (lookupErr && (lookupErr.code === '42P01' || lookupErr.code === 'PGRST205')) {
+    return;
+  }
+
+  if (existing?.id) {
+    await supabaseAdmin
+      .from('entitlement_ledger')
+      .update(rowPayload)
+      .eq('id', existing.id);
+  } else {
+    const ins = await supabaseAdmin.from('entitlement_ledger').insert(rowPayload);
+    if (ins.error && ins.error.code === '23503') {
+      await supabaseAdmin
+        .from('entitlement_ledger')
+        .insert({ ...rowPayload, source_payment_id: null });
+    }
+  }
 }
 
 /**
@@ -590,6 +748,13 @@ export async function revokeEntitlementsForPayment(
         paidMaterialUnlocksTableAvailable = true;
       }
     }
+
+    await supabaseAdmin
+      .from('entitlement_ledger')
+      .update({ status: 'revoked', updated_at: nowIso })
+      .eq('source_payment_id', cleanPaymentId)
+      .neq('status', 'revoked')
+      .then(() => undefined, () => undefined);
   }
 
   const userId = String(fallback?.userId ?? '').trim();
@@ -1057,20 +1222,231 @@ export async function getUserAccessState(
     });
   }
 
-  if (
-    baseState.access_mode === 'payments_only' &&
-    baseState.subscription_status !== 'revoked' &&
-    String(prof?.subscription_status ?? '').trim().toLowerCase() !== 'revoked'
-  ) {
+  if (baseState.access_mode === 'payments_only') {
+    const nowMs = Date.now();
     const { data: subRows, error: subRowsErr } = await dbClient
       .from('user_entitlements')
-      .select('id, status')
+      .select('*')
       .eq('user_id', cleanUserId)
       .in('entitlement_type', ['subscription', 'trial']);
 
-    const hasManagedEnts = !subRowsErr && Array.isArray(subRows) && subRows.length > 0;
-    if (!hasManagedEnts) {
-      const nowMs = Date.now();
+    let hasSubEntitlementRow = false;
+    let hasTrialEntitlementRow = false;
+    let latestRevokedMs = -Infinity;
+    const revokedPaymentIds = new Set<string>();
+
+    if (!subRowsErr && Array.isArray(subRows)) {
+      let bestActiveSubIso: string | null = null;
+      let bestActiveSubMs = -Infinity;
+      for (const r of subRows as Array<Record<string, unknown>>) {
+        const type = String(r.entitlement_type ?? '').trim().toLowerCase();
+        const status = String(r.status ?? '').trim().toLowerCase();
+        const expRaw = typeof r.expires_at === 'string' ? r.expires_at : null;
+        const expMs = expRaw ? Date.parse(expRaw) : NaN;
+        if (type === 'subscription') {
+          hasSubEntitlementRow = true;
+          if (status === 'active' && Number.isFinite(expMs) && expMs > nowMs && expMs > bestActiveSubMs) {
+            bestActiveSubMs = expMs;
+            bestActiveSubIso = expRaw;
+          } else if (status === 'revoked') {
+            const revTs =
+              (typeof r.revoked_at === 'string' && r.revoked_at) ||
+              (typeof r.updated_at === 'string' && r.updated_at) ||
+              null;
+            const revMs = revTs ? Date.parse(revTs) : NaN;
+            if (Number.isFinite(revMs) && revMs > latestRevokedMs) {
+              latestRevokedMs = revMs;
+            } else if (latestRevokedMs === -Infinity) {
+              latestRevokedMs = 0;
+            }
+            if (r.source_payment_id) {
+              revokedPaymentIds.add(String(r.source_payment_id));
+            }
+          }
+        } else if (type === 'trial') {
+          hasTrialEntitlementRow = true;
+        }
+      }
+      if (bestActiveSubIso) {
+        return {
+          ...baseState,
+          access_mode: 'full',
+          subscription_status: 'active',
+          subscription_expires_at: bestActiveSubIso,
+        };
+      }
+    }
+
+    const isAfterLatestRevoke = (ts: string | null | undefined): boolean => {
+      if (latestRevokedMs === -Infinity) return true;
+      const ms = ts ? Date.parse(String(ts)) : NaN;
+      return Number.isFinite(ms) && ms > latestRevokedMs;
+    };
+
+    // Check entitlement_ledger for active future subscription grant
+    const { data: ledgerRows, error: ledgerErr } = await dbClient
+      .from('entitlement_ledger')
+      .select('*')
+      .eq('user_id', cleanUserId)
+      .eq('item_type', 'subscription')
+      .eq('status', 'active')
+      .order('expires_at', { ascending: false })
+      .limit(10);
+    if (!ledgerErr && Array.isArray(ledgerRows)) {
+      for (const row of ledgerRows as Array<Record<string, unknown>>) {
+        if (row.source_payment_id && revokedPaymentIds.has(String(row.source_payment_id))) continue;
+        const expRaw = typeof row.expires_at === 'string' ? row.expires_at : null;
+        const expMs = expRaw ? Date.parse(expRaw) : NaN;
+        const anchor =
+          (typeof row.updated_at === 'string' && row.updated_at) ||
+          (typeof row.starts_at === 'string' && row.starts_at) ||
+          (typeof row.created_at === 'string' && row.created_at) ||
+          null;
+        if (Number.isFinite(expMs) && expMs > nowMs && isAfterLatestRevoke(anchor)) {
+          return {
+            ...baseState,
+            access_mode: 'full',
+            subscription_status: 'active',
+            subscription_expires_at: expRaw,
+          };
+        }
+      }
+    }
+
+    // Check verified non-refunded subscription payments (schema-tolerant; also handles NULL entitlement_expires_at)
+    const { data: payRows, error: payErr } = await dbClient
+      .from('payments')
+      .select('*')
+      .eq('user_id', cleanUserId)
+      .order('created_at', { ascending: false })
+      .limit(30);
+    if (!payErr && Array.isArray(payRows)) {
+      const profSubEndsAt =
+        typeof prof?.subscription_ends_at === 'string' ? prof.subscription_ends_at : null;
+      const profSubEndsMs = profSubEndsAt ? Date.parse(profSubEndsAt) : NaN;
+      let bestPayExpIso: string | null = null;
+      let bestPayExpMs = -Infinity;
+
+      for (const pay of payRows as Array<Record<string, unknown>>) {
+        if (pay.id && revokedPaymentIds.has(String(pay.id))) continue;
+        if (pay.is_refunded === true) continue;
+        const st = String(pay.status ?? '').trim().toLowerCase();
+        const vst = String(pay.verification_status ?? '').trim().toLowerCase();
+        const isRevokedPay =
+          st === 'refunded' || st === 'rejected' || st === 'cancelled' || st === 'chargeback' ||
+          vst === 'refunded' || vst === 'rejected' || vst === 'cancelled' || vst === 'chargeback';
+        const isSettled =
+          st === 'verified' || st === 'approved' || st === 'completed' || vst === 'verified';
+        if (isRevokedPay || !isSettled) continue;
+
+        const meta =
+          pay.metadata && typeof pay.metadata === 'object'
+            ? (pay.metadata as Record<string, unknown>)
+            : {};
+        const iType = String(pay.item_type ?? meta.item_type ?? '').trim().toLowerCase();
+        const iKey = String(pay.item_key ?? meta.item_key ?? '').trim().toLowerCase();
+        const cat = String(pay.payment_category ?? meta.payment_category ?? '').trim().toLowerCase();
+        const payType = String(pay.payment_type ?? '').trim().toLowerCase();
+        const plan = String(pay.plan ?? meta.plan ?? '').trim().toLowerCase();
+        const isSubPayment =
+          iType === 'subscription' ||
+          iKey.startsWith('subscription:') ||
+          cat === 'subscription' ||
+          isSubscriptionPaymentRecord({
+            category: cat,
+            paymentType: payType,
+            metaPaymentType: typeof meta.payment_type === 'string' ? meta.payment_type : null,
+            paymentKind: typeof meta.payment_kind === 'string' ? meta.payment_kind : null,
+            plan,
+          });
+        if (!isSubPayment) continue;
+
+        const settledAnchor =
+          (typeof pay.verified_at === 'string' && pay.verified_at) ||
+          (typeof pay.reviewed_at === 'string' && pay.reviewed_at) ||
+          (typeof pay.created_at === 'string' && pay.created_at) ||
+          null;
+        if (!isAfterLatestRevoke(settledAnchor)) continue;
+
+        const rawPeriods = Number(pay.periods ?? meta.periods ?? 1);
+        const periods = Number.isFinite(rawPeriods) && rawPeriods >= 1 ? Math.floor(rawPeriods) : 1;
+        const durationDays = getSubscriptionDurationDays(plan || iKey || 'monthly') * periods;
+
+        let effectiveExpIso =
+          (typeof pay.entitlement_expires_at === 'string' && pay.entitlement_expires_at) ||
+          (typeof pay.expires_at === 'string' && pay.expires_at) ||
+          (typeof meta.entitlement_expires_at === 'string' && meta.entitlement_expires_at) ||
+          null;
+
+        const isProfRevoked =
+          String(prof?.subscription_status ?? '').trim().toLowerCase() === 'revoked';
+        if (
+          !effectiveExpIso &&
+          !isProfRevoked &&
+          Number.isFinite(profSubEndsMs) &&
+          profSubEndsMs > nowMs
+        ) {
+          effectiveExpIso = profSubEndsAt;
+        }
+        if (!effectiveExpIso && settledAnchor) {
+          const anchorMs = Date.parse(settledAnchor);
+          if (Number.isFinite(anchorMs)) {
+            effectiveExpIso = new Date(anchorMs + durationDays * 24 * 60 * 60 * 1000).toISOString();
+          }
+        }
+
+        const expMs = effectiveExpIso ? Date.parse(effectiveExpIso) : NaN;
+        if (Number.isFinite(expMs) && expMs > nowMs && expMs > bestPayExpMs) {
+          bestPayExpMs = expMs;
+          bestPayExpIso = effectiveExpIso;
+        }
+      }
+
+      if (bestPayExpIso) {
+        return {
+          ...baseState,
+          access_mode: 'full',
+          subscription_status: 'active',
+          subscription_expires_at: bestPayExpIso,
+        };
+      }
+    }
+
+    // Check active row in public.subscriptions
+    const { data: subRow } = await dbClient
+      .from('subscriptions')
+      .select('*')
+      .eq('user_id', cleanUserId)
+      .eq('status', 'active')
+      .order('expires_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const subRowRecord = (subRow ?? null) as Record<string, unknown> | null;
+    const subRowExpiresAt =
+      typeof subRowRecord?.expires_at === 'string' ? subRowRecord.expires_at : null;
+    const subRowUpdatedAt =
+      (typeof subRowRecord?.updated_at === 'string' && subRowRecord.updated_at) ||
+      (typeof subRowRecord?.created_at === 'string' && subRowRecord.created_at) ||
+      null;
+    if (
+      subRowExpiresAt &&
+      Date.parse(subRowExpiresAt) > nowMs &&
+      isAfterLatestRevoke(subRowUpdatedAt)
+    ) {
+      return {
+        ...baseState,
+        access_mode: 'full',
+        subscription_status: 'active',
+        subscription_expires_at: subRowExpiresAt,
+      };
+    }
+
+    if (
+      latestRevokedMs === -Infinity &&
+      baseState.subscription_status !== 'revoked' &&
+      String(prof?.subscription_status ?? '').trim().toLowerCase() !== 'revoked' &&
+      !hasSubEntitlementRow
+    ) {
       const rawTier = String(prof?.subscription_tier ?? '').trim().toLowerCase();
       const isPaidTier = isPaidSubscriptionTier(rawTier);
       const subMs = prof?.subscription_ends_at ? Date.parse(String(prof.subscription_ends_at)) : NaN;
@@ -1082,30 +1458,16 @@ export async function getUserAccessState(
           subscription_expires_at: prof?.subscription_ends_at ?? null,
         };
       }
-      const trialMs = prof?.trial_ends_at ? Date.parse(String(prof.trial_ends_at)) : NaN;
-      if (rawTier === 'trial' && Number.isFinite(trialMs) && trialMs > nowMs) {
-        return {
-          ...baseState,
-          access_mode: 'full',
-          subscription_status: 'trial',
-          subscription_expires_at: prof?.trial_ends_at ?? null,
-        };
-      }
-      const { data: subRow } = await dbClient
-        .from('subscriptions')
-        .select('status, expires_at')
-        .eq('user_id', cleanUserId)
-        .eq('status', 'active')
-        .order('expires_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (subRow?.expires_at && Date.parse(String(subRow.expires_at)) > nowMs) {
-        return {
-          ...baseState,
-          access_mode: 'full',
-          subscription_status: 'active',
-          subscription_expires_at: String(subRow.expires_at),
-        };
+      if (!hasTrialEntitlementRow) {
+        const trialMs = prof?.trial_ends_at ? Date.parse(String(prof.trial_ends_at)) : NaN;
+        if (rawTier === 'trial' && Number.isFinite(trialMs) && trialMs > nowMs) {
+          return {
+            ...baseState,
+            access_mode: 'full',
+            subscription_status: 'trial',
+            subscription_expires_at: prof?.trial_ends_at ?? null,
+          };
+        }
       }
     }
   }

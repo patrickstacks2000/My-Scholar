@@ -132,6 +132,8 @@ export function TeachingLedgerView({
         approved ? fetchLecturerCourseCredits() : Promise.resolve(0),
       ]);
 
+      const loadFailures: string[] = [];
+
       if (workspaceRes.status === 'fulfilled') {
         setCourses(workspaceRes.value.courses);
         setLedger(workspaceRes.value.ledger);
@@ -141,16 +143,32 @@ export function TeachingLedgerView({
 
       if (apiBookingsRes.status === 'fulfilled' && apiBookingsRes.value !== null) {
         setBookings(apiBookingsRes.value);
-      } else if (workspaceRes.status === 'fulfilled') {
+      } else {
+        if (apiBookingsRes.status === 'rejected') {
+          loadFailures.push('tuition bookings');
+        }
         setBookings(workspaceRes.value.bookings);
       }
 
       if (catalogRes.status === 'fulfilled') {
         setInstitutions(catalogRes.value.institutions);
         setPrograms(catalogRes.value.programs);
+      } else {
+        setInstitutions([]);
+        setPrograms([]);
+        loadFailures.push('institutions');
       }
 
-      setShortCourseCredits(courseCreditsRes.status === 'fulfilled' ? courseCreditsRes.value : 0);
+      if (courseCreditsRes.status === 'fulfilled') {
+        setShortCourseCredits(courseCreditsRes.value);
+      } else {
+        setShortCourseCredits(0);
+        loadFailures.push('course credits');
+      }
+
+      if (loadFailures.length > 0) {
+        setErrorMessage(`Some workspace data could not be loaded (${loadFailures.join(', ')}).`);
+      }
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load Teaching & Ledger workspace.'
@@ -447,10 +465,19 @@ export function TeachingLedgerView({
       {errorMessage && (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+          className="flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
         >
-          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
-          <span>{errorMessage}</span>
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
+            <span>{errorMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadWorkspace(true)}
+            className="text-xs font-semibold underline hover:no-underline shrink-0"
+          >
+            Retry
+          </button>
         </div>
       )}
 

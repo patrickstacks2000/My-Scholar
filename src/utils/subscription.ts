@@ -3,6 +3,7 @@ import {
   getLatestActiveSubscriptionEntitlement,
   getLatestActiveTrialEntitlement,
   isPaidSubscriptionTier,
+  type UserAccessState,
   type UserEntitlement,
 } from './entitlements';
 
@@ -149,7 +150,11 @@ export function computeSubscriptionState(
     subscription_status?: Profile['subscription_status'];
   },
   nowMs: number = Date.now(),
-  entitlements?: ReadonlyArray<UserEntitlement> | null
+  entitlements?: ReadonlyArray<UserEntitlement> | null,
+  accessState?: Pick<
+    UserAccessState,
+    'access_mode' | 'subscription_status' | 'subscription_expires_at'
+  > | null
 ): SubscriptionState {
   if (profile.role === 'admin') {
     return {
@@ -174,8 +179,7 @@ export function computeSubscriptionState(
   const rawStatus = (profile.subscription_status ?? '').trim().toLowerCase();
   const isPaidTier = isPaidSubscriptionTier(rawTier);
 
-  // When user_entitlements has been loaded from Supabase, use it as the SINGLE source of truth
-  // (never trust profiles.subscription_status === 'active' or subscription_tier shortcuts).
+  // When user_entitlements has been loaded from Supabase, check active rows first.
   const hasEntitlementSource = Array.isArray(entitlements);
 
   let hasActivePaidPlan = false;
@@ -185,14 +189,19 @@ export function computeSubscriptionState(
   let trialEndIso: string | null = null;
   let isRevoked = rawStatus === 'revoked';
 
-  let hasSubOrTrialRecord = false;
+  let hasSubRecord = false;
+  let hasRevokedSub = false;
   if (hasEntitlementSource) {
     const activeSub = getLatestActiveSubscriptionEntitlement(entitlements, nowMs);
     const activeTrial = getLatestActiveTrialEntitlement(entitlements, nowMs);
-    hasSubOrTrialRecord = entitlements.some((e) => {
-      const t = String(e.entitlement_type ?? '').trim().toLowerCase();
-      return t === 'subscription' || t === 'trial';
-    });
+    hasSubRecord = entitlements.some(
+      (e) => String(e.entitlement_type ?? '').trim().toLowerCase() === 'subscription'
+    );
+    hasRevokedSub = entitlements.some(
+      (e) =>
+        String(e.entitlement_type ?? '').trim().toLowerCase() === 'subscription' &&
+        String(e.status ?? '').trim().toLowerCase() === 'revoked'
+    );
     if (activeSub && activeSub.expires_at) {
       hasActivePaidPlan = true;
       activePaidExpiresAt = String(activeSub.expires_at);
@@ -202,20 +211,46 @@ export function computeSubscriptionState(
       trialEndIso = String(activeTrial.expires_at);
       trialEndMs = Date.parse(trialEndIso);
       isRevoked = false;
-    } else if (
-      entitlements.some(
-        (e) =>
-          String(e.entitlement_type ?? '').toLowerCase() === 'subscription' &&
-          String(e.status ?? '').toLowerCase() === 'revoked'
-      )
-    ) {
+    } else if (hasRevokedSub) {
       isRevoked = true;
     }
   }
 
-  if (!hasEntitlementSource || (!hasSubOrTrialRecord && !isRevoked)) {
-    // Fallback when user_entitlements hasn't been backfilled for this user yet:
-    // ALWAYS require a concrete future expires_at (never trust subscription_status === 'active' alone).
+  // Trust authoritative unified accessState (from RPC / ledger / subscriptions / verified payments)
+  // when it carries a concrete future expiry and entitlements didn't explicitly revoke it.
+  if (
+    !hasActivePaidPlan &&
+    !hasRevokedSub &&
+    accessState &&
+    accessState.access_mode === 'full' &&
+    accessState.subscription_expires_at
+  ) {
+    const stateExpMs = Date.parse(accessState.subscription_expires_at);
+    if (Number.isFinite(stateExpMs) && stateExpMs > nowMs) {
+      if (accessState.subscription_status === 'trial') {
+        if (!isTrialActive) {
+          isTrialActive = true;
+          trialEndIso = accessState.subscription_expires_at;
+          trialEndMs = stateExpMs;
+          isRevoked = false;
+        }
+      } else {
+        hasActivePaidPlan = true;
+        activePaidExpiresAt = accessState.subscription_expires_at;
+        isTrialActive = false;
+        isRevoked = false;
+      }
+    }
+  }
+
+  if (
+    !hasActivePaidPlan &&
+    !isTrialActive &&
+    !isRevoked &&
+    (!hasEntitlementSource || !hasSubRecord)
+  ) {
+    // Fallback when user_entitlements hasn't been backfilled for subscription rows yet
+    // (including when an old expired trial row exists): ALWAYS require a concrete future expires_at.
     const subEndMs = profile.subscription_ends_at
       ? Date.parse(profile.subscription_ends_at)
       : NaN;
@@ -229,8 +264,14 @@ export function computeSubscriptionState(
     }
 
     const parsedTrialMs = profile.trial_ends_at ? Date.parse(profile.trial_ends_at) : NaN;
+    const hasTrialRow = hasEntitlementSource
+      ? entitlements.some(
+          (e) => String(e.entitlement_type ?? '').trim().toLowerCase() === 'trial'
+        )
+      : false;
     isTrialActive =
       !hasActivePaidPlan &&
+      !hasTrialRow &&
       rawTier === 'trial' &&
       rawStatus !== 'revoked' &&
       Number.isFinite(parsedTrialMs) &&
@@ -242,6 +283,14 @@ export function computeSubscriptionState(
   }
 
   if (hasActivePaidPlan) {
+    const formattedExpiry = activePaidExpiresAt
+      ? new Date(activePaidExpiresAt).toLocaleDateString('en-ZM', {
+          year: 'numeric',
+          month: 'short',
+          day: 'numeric',
+          timeZone: 'UTC',
+        })
+      : null;
     return {
       normalizedTier: 'tier_2',
       isTrialActive: false,
@@ -254,7 +303,9 @@ export function computeSubscriptionState(
       trialDaysLeft: 0,
       trialRemainingShort: '',
       topBarBadgeLabel: 'Subscribed · ZMW 30/mo',
-      detailLabel: 'MyScholar Monthly · ZMW 30/mo',
+      detailLabel: formattedExpiry
+        ? `MyScholar Monthly · Active until ${formattedExpiry}`
+        : 'MyScholar Monthly · ZMW 30/mo',
       scopeDescription:
         'Monthly access to standard File Hub, Video Hub, Quizlets, Practice Exams, and Kuzipa AI (paid Short Courses & paid study materials require separate payment).',
     };
@@ -378,7 +429,9 @@ export function validateUpgradePaymentInput(params: {
 
 export type PaymentCategory =
   | 'subscription'
+  | 'course'
   | 'short_course'
+  | 'paper'
   | 'paid_material'
   | 'tuition'
   | 'exam_unlock'
@@ -388,6 +441,8 @@ export interface CheckoutContext {
   payment_type: PaymentCategory;
   plan?: string | null;
   course_id?: string | null;
+  short_course_id?: string | null;
+  paper_id?: string | null;
   enrollment_id?: string | null;
   lecturer_id?: string | null;
   resource_type?: string | null;
@@ -407,9 +462,19 @@ export const PAYMENT_CATEGORIES: Array<{
     description: 'Monthly platform access (activates 30 days on verification)',
   },
   {
+    id: 'course',
+    label: 'Course',
+    description: 'Full academic course unlock bound to course_id',
+  },
+  {
     id: 'short_course',
     label: 'Short Course',
     description: '2–6 week certificate course enrollment (separate from ZMW 30 monthly)',
+  },
+  {
+    id: 'paper',
+    label: 'Past Paper / Material',
+    description: 'One-time unlock for paid File Hub or Past Paper materials',
   },
   {
     id: 'paid_material',
@@ -450,10 +515,14 @@ export interface GeneralPaymentRequest {
   reference_code: string | null;
   plan?: string | null;
   course_id?: string | null;
+  short_course_id?: string | null;
+  paper_id?: string | null;
   enrollment_id?: string | null;
   lecturer_id?: string | null;
   resource_type?: string | null;
   resource_id?: string | null;
+  billing_mode?: 'standard' | 'advance' | string | null;
+  periods?: number | null;
   target_title?: string | null;
   target_label?: string | null;
   payer_phone?: string | null;
@@ -471,6 +540,11 @@ export interface GeneralPaymentRequest {
   reviewed_by?: string | null;
   reviewed_at?: string | null;
   expires_at?: string | null;
+  entitlement_expires_at?: string | null;
+  item_type?: string | null;
+  item_key?: string | null;
+  receipt_sent_at?: string | null;
+  receipt_provider_id?: string | null;
   admin_notes?: string | null;
   rejection_reason?: string | null;
   metadata?: Record<string, unknown> | null;
@@ -487,6 +561,7 @@ export function classifyPaymentReceiptState(
       | 'payment_type'
       | 'plan'
       | 'expires_at'
+      | 'entitlement_expires_at'
       | 'verified_at'
       | 'created_at'
       | 'admin_notes'
@@ -555,7 +630,8 @@ export function classifyPaymentReceiptState(
     payStatus === 'completed';
 
   if (isMarkedVerified) {
-    const expiresMs = reqItem.expires_at ? Date.parse(reqItem.expires_at) : NaN;
+    const rawExpiry = reqItem.entitlement_expires_at || reqItem.expires_at;
+    const expiresMs = rawExpiry ? Date.parse(rawExpiry) : NaN;
     if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
       return { state: 'expired', verStatus, payStatus, auditNote };
     }
@@ -567,7 +643,7 @@ export function classifyPaymentReceiptState(
       planLower === 'tier_2' ||
       planLower === 'tier_1' ||
       planLower === 'monthly';
-    if (isSubReceipt && !reqItem.expires_at) {
+    if (isSubReceipt && !rawExpiry) {
       const anchor = reqItem.verified_at || reqItem.created_at;
       const anchorMs = anchor ? Date.parse(anchor) : NaN;
       if (Number.isFinite(anchorMs) && anchorMs + 30 * 86_400_000 <= nowMs) {
@@ -584,7 +660,9 @@ export function normalizePaymentCategory(raw: unknown): PaymentCategory {
   const val = String(raw ?? '').trim().toLowerCase();
   if (
     val === 'subscription' ||
+    val === 'course' ||
     val === 'short_course' ||
+    val === 'paper' ||
     val === 'paid_material' ||
     val === 'tuition' ||
     val === 'exam_unlock' ||

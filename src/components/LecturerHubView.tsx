@@ -112,38 +112,87 @@ export function LecturerHubView({ profile }: LecturerHubViewProps) {
     setLoading(true);
     setErrorMessage(null);
     try {
-      const [apiLecturers, directory, catalog, apiBookings, accessibleResources] =
-        await Promise.all([
-          fetchMarketplaceApprovedLecturers().catch(() => null),
-          fetchLecturerDirectoryData().catch(() => ({ lecturers: [], courses: [] })),
-          fetchInstitutionsAndPrograms(),
-          fetchMyStudentTuitionBookings().catch(() => null),
-          fetchAllAccessibleResources().catch(() => []),
-        ]);
+      const [
+        apiLecturersRes,
+        directoryRes,
+        catalogRes,
+        apiBookingsRes,
+        accessibleRes,
+      ] = await Promise.allSettled([
+        fetchMarketplaceApprovedLecturers(),
+        fetchLecturerDirectoryData(),
+        fetchInstitutionsAndPrograms(),
+        fetchMyStudentTuitionBookings(),
+        fetchAllAccessibleResources(),
+      ]);
 
-      setLecturers(
-        apiLecturers && apiLecturers.length > 0 ? apiLecturers : directory.lecturers
-      );
-      setCourses(directory.courses);
-      setInstitutions(catalog.institutions);
-      setPrograms(catalog.programs);
+      const loadFailures: string[] = [];
 
-      if (apiBookings !== null) {
-        setMyBookings(apiBookings);
-      } else {
-        const fallbackBookings = await fetchStudentBookings(profile.id).catch(() => []);
-        setMyBookings(fallbackBookings);
+      const directory =
+        directoryRes.status === 'fulfilled'
+          ? directoryRes.value
+          : { lecturers: [], courses: [] };
+      if (directoryRes.status === 'rejected') {
+        loadFailures.push('lecturer courses');
       }
 
-      setPreferredCourseCodes(
-        Array.from(
-          new Set(
-            accessibleResources
-              .map((r) => (r.course_code ?? '').trim().toUpperCase())
-              .filter(Boolean)
+      if (apiLecturersRes.status === 'fulfilled') {
+        setLecturers(
+          apiLecturersRes.value.length > 0 ? apiLecturersRes.value : directory.lecturers
+        );
+      } else {
+        setLecturers(directory.lecturers);
+        loadFailures.push(
+          apiLecturersRes.reason instanceof Error
+            ? apiLecturersRes.reason.message
+            : 'approved lecturers'
+        );
+      }
+
+      if (apiLecturersRes.status === 'rejected' && directoryRes.status === 'rejected') {
+        throw apiLecturersRes.reason;
+      }
+
+      setCourses(directory.courses);
+
+      if (catalogRes.status === 'fulfilled') {
+        setInstitutions(catalogRes.value.institutions);
+        setPrograms(catalogRes.value.programs);
+      } else {
+        throw catalogRes.reason;
+      }
+
+      if (apiBookingsRes.status === 'fulfilled') {
+        setMyBookings(apiBookingsRes.value);
+      } else {
+        try {
+          const studentBookings = await fetchStudentBookings(profile.id);
+          setMyBookings(studentBookings);
+        } catch (bookingErr) {
+          setMyBookings([]);
+          loadFailures.push(
+            bookingErr instanceof Error ? bookingErr.message : 'your tuition bookings'
+          );
+        }
+      }
+
+      if (accessibleRes.status === 'fulfilled') {
+        setPreferredCourseCodes(
+          Array.from(
+            new Set(
+              accessibleRes.value
+                .map((r) => (r.course_code ?? '').trim().toUpperCase())
+                .filter(Boolean)
+            )
           )
-        )
-      );
+        );
+      } else {
+        setPreferredCourseCodes([]);
+      }
+
+      if (loadFailures.length > 0) {
+        setErrorMessage(`Some Lecturer Hub data failed to load (${loadFailures.join(', ')}).`);
+      }
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load Lecturer Hub.'

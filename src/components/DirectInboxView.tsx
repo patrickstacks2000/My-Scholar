@@ -303,14 +303,23 @@ export function DirectInboxView({
         </div>
       )}
       {errorMessage && (
-        <div className="bg-rose-50 border-b border-rose-200 px-4 py-2.5 text-xs font-medium text-rose-800 flex items-center justify-between">
+        <div role="alert" className="bg-rose-50 border-b border-rose-200 px-4 py-2.5 text-xs font-medium text-rose-800 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" />
             <span>{errorMessage}</span>
           </div>
-          <button type="button" onClick={() => setErrorMessage(null)} className="text-rose-600 hover:text-rose-900">
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadThreads()}
+              className="font-semibold underline hover:no-underline"
+            >
+              Retry
+            </button>
+            <button type="button" onClick={() => setErrorMessage(null)} aria-label="Dismiss error" className="text-rose-600 hover:text-rose-900">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       )}
 

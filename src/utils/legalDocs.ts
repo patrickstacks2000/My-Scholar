@@ -5,7 +5,8 @@ export const OPERATOR_DETAILS = {
   platformName: 'My Scholar',
   representative: 'Patrick Mukomena',
   location: 'Lusaka, Zambia',
-  email: 'axiomyouthfoundation@gmail.com',
+  email: 'myscholarsupport@axiomtech.run.place',
+  supportEmail: 'myscholarsupport@axiomtech.run.place',
   phone: '+260975431580',
   effectiveDate: 'December 18, 2026',
 } as const;
@@ -190,7 +191,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         heading: '8. Changes to This Policy & Contact',
         paragraphs: [
           'We may update this Privacy Policy as My Scholar grows or as legal requirements evolve. Any updates will be posted on this page with a revised Effective Date.',
-          `For data access, correction, deletion requests, or privacy questions, contact ${OPERATOR_DETAILS.representative} at ${OPERATOR_DETAILS.email} or ${OPERATOR_DETAILS.phone} (${OPERATOR_DETAILS.location}).`,
+          `For data access, correction, deletion requests, or privacy questions, contact ${OPERATOR_DETAILS.representative} at ${OPERATOR_DETAILS.supportEmail} or ${OPERATOR_DETAILS.phone} (${OPERATOR_DETAILS.location}).`,
         ],
       },
     ],
@@ -644,4 +645,13 @@ export function buildAccountDeletionMailtoUrl(params: {
 export function dispatchOpenLegalDocument(docId: LegalDocId): void {
   if (typeof window === 'undefined') return;
   window.dispatchEvent(new CustomEvent<LegalDocId>('myscholar:open-legal', { detail: docId }));
+}
+
+export function buildSupportAccountDeletionMailtoUrl(): string {
+  const subject = 'My Scholar Account & Personal Data Deletion Request';
+  const body =
+    'Hello My Scholar Support,\n\nPlease permanently delete my My Scholar account and associated personal data.\n\nRegistered Email / Username: \n\nThank you.';
+  return `mailto:${OPERATOR_DETAILS.supportEmail}?subject=${encodeURIComponent(
+    subject
+  )}&body=${encodeURIComponent(body)}`;
 }

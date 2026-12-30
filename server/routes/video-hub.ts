@@ -1,15 +1,16 @@
 import { Router, type Request, type Response } from 'express';
 import { createClient } from '@supabase/supabase-js';
-import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from '../lib/supabaseAdmin.ts';
+import {
+  extractSupabaseJwtFromAuthHeader,
+  SUPABASE_PUBLISHABLE_KEY,
+  SUPABASE_URL,
+} from '../lib/supabaseAdmin.ts';
 
 const router = Router();
 
 router.get('/api/video-hub', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
-  const authHeader = req.headers.authorization?.trim() || '';
-  const bearerToken = /^Bearer\s+/i.test(authHeader)
-    ? authHeader.replace(/^Bearer\s+/i, '').trim()
-    : '';
+  const bearerToken = extractSupabaseJwtFromAuthHeader(req.headers.authorization);
 
   const client = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
     auth: {

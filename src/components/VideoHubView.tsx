@@ -269,25 +269,59 @@ export function VideoHubView({ profile, adminToken }: VideoHubViewProps) {
     setLoading(true);
     setErrorMessage(null);
     try {
-      const token = await getSupabaseAccessToken().catch(() => null);
-      const [data, catalog, myRows, hubApiRes] = await Promise.all([
+      const rawToken = await getSupabaseAccessToken().catch(() => null);
+      const token = rawToken && rawToken.split('.').length === 3 ? rawToken : null;
+      const [dataRes, catalogRes, myRowsRes, hubApiRes] = await Promise.allSettled([
         fetchHubResources('video'),
-        fetchInstitutionsAndPrograms().catch(() => ({ institutions: [], programs: [] })),
+        fetchInstitutionsAndPrograms(),
         profile.role === 'student'
-          ? fetchMyContributedResources(profile.id, 'video').catch(() => [])
-          : Promise.resolve([]),
+          ? fetchMyContributedResources(profile.id, 'video')
+          : Promise.resolve([] as Resource[]),
         fetch('/api/video-hub', {
           cache: 'no-store',
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-        })
-          .then(async (res) => {
-            if (!res.ok) return [] as VideoHubApiItem[];
-            const payload = await res.json();
-            return (Array.isArray(payload) ? payload : payload?.items ?? []) as VideoHubApiItem[];
-          })
-          .catch(() => [] as VideoHubApiItem[]),
+        }).then(async (res) => {
+          if (!res.ok) {
+            const body = (await res.json().catch(() => ({}))) as { error?: string };
+            throw new Error(body.error || `Video directory failed (HTTP ${res.status}).`);
+          }
+          const payload = await res.json();
+          return (Array.isArray(payload) ? payload : payload?.items ?? []) as VideoHubApiItem[];
+        }),
       ]);
-      const hubMapped = hubApiRes
+
+      const loadFailures: string[] = [];
+      const data = dataRes.status === 'fulfilled' ? dataRes.value : [];
+      if (dataRes.status === 'rejected') {
+        loadFailures.push(
+          dataRes.reason instanceof Error ? dataRes.reason.message : 'video resources'
+        );
+      }
+
+      if (catalogRes.status === 'fulfilled') {
+        setInstitutions(catalogRes.value.institutions);
+      } else {
+        setInstitutions([]);
+        loadFailures.push('institutions');
+      }
+
+      const myRows = myRowsRes.status === 'fulfilled' ? myRowsRes.value : [];
+      if (myRowsRes.status === 'rejected') {
+        loadFailures.push('your video uploads');
+      }
+
+      const hubApiItems = hubApiRes.status === 'fulfilled' ? hubApiRes.value : [];
+      if (hubApiRes.status === 'rejected') {
+        loadFailures.push(
+          hubApiRes.reason instanceof Error ? hubApiRes.reason.message : 'video feed'
+        );
+      }
+
+      if (dataRes.status === 'rejected' && hubApiRes.status === 'rejected') {
+        throw dataRes.reason;
+      }
+
+      const hubMapped = hubApiItems
         .map((row) => hubApiItemToResource(row))
         .filter((r): r is Resource => r !== null);
       const mergedVideos =
@@ -310,8 +344,11 @@ export function VideoHubView({ profile, adminToken }: VideoHubViewProps) {
       }
 
       setVideos(deduped);
-      setInstitutions(catalog.institutions);
       setMyContributions(myRows);
+
+      if (loadFailures.length > 0) {
+        setErrorMessage(`Some Video Hub data could not be loaded (${loadFailures.join(', ')}).`);
+      }
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load Video Hub entries.'

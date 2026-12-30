@@ -38,6 +38,7 @@ import {
 } from '../utils/academic';
 import { CourseProfileSelector } from './CourseProfileSelector';
 import { AppInstallGuideCard } from './AppInstallGuideCard';
+import { NotificationSettingsCard } from './NotificationSettingsCard';
 import {
   OPERATOR_DETAILS,
   getStoredMarketingOptIn,
@@ -876,9 +877,13 @@ export function ProfileView({
 
       {/* Mobile App & Android APK Install / Troubleshooting Guide */}
       <AppInstallGuideCard />
+      <NotificationSettingsCard />
 
       {/* Delete Account & Personal Data Section */}
-      <section className="bg-white border border-red-200 rounded-xl p-6 sm:p-8 space-y-4">
+      <section
+        id="account-deletion"
+        className="bg-white border border-red-200 rounded-xl p-6 sm:p-8 space-y-4"
+      >
         <div className="space-y-1.5">
           <h2 className="font-display text-lg font-semibold text-slate-900">
             Delete Account &amp; Personal Data
@@ -894,10 +899,10 @@ export function ProfileView({
           <p className="text-xs text-slate-500">
             Support contact:{' '}
             <a
-              href={`mailto:${OPERATOR_DETAILS.email}`}
+              href={`mailto:${OPERATOR_DETAILS.supportEmail}`}
               className="font-medium text-[#1E3A5F] hover:underline"
             >
-              {OPERATOR_DETAILS.email}
+              {OPERATOR_DETAILS.supportEmail}
             </a>
           </p>
           <button

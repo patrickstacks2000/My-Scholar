@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -10,13 +10,26 @@ import {
   Smartphone,
 } from 'lucide-react';
 import {
+  checkActiveEntitlementLedger,
   ensurePendingShortCourseEnrollment,
+  fetchTypedCheckoutTargets,
   submitGeneralPaymentRequest,
   supabase,
+  type TypedCheckoutCatalog,
+  type TypedCheckoutTargetItem,
 } from '../lib/supabase';
 import {
+  isStrictUuid,
+  normalizeCheckoutItemType,
+  resolveTypedCheckoutPayload,
+  TYPED_CHECKOUT_OPTIONS,
+  validateCheckoutPreInsertGuard,
+  type CheckoutBillingMode,
+  type TypedCheckoutItemType,
+} from '../utils/paymentCheckout';
+import {
   formatPendingVerificationReceipt,
-  PAYMENT_CATEGORIES,
+  MONTHLY_SUBSCRIPTION_PRICE_ZMW,
   PAYMENT_METHODS,
   validateGeneralPaymentRequest,
   WHATSAPP_PAYMENT_SUPPORT_NUMBER,
@@ -24,6 +37,7 @@ import {
   type GeneralPaymentRequest,
   type PaymentCategory,
 } from '../utils/subscription';
+import { reportPaymentCorrelationError } from '../utils/telemetry';
 
 interface GeneralPaymentRequestFormProps {
   checkoutContext?: CheckoutContext;
@@ -44,10 +58,25 @@ interface GeneralPaymentRequestFormProps {
   onCancel?: () => void;
 }
 
+function mapCategoryToTypedOption(category?: PaymentCategory | string | null): TypedCheckoutItemType {
+  const normalized = normalizeCheckoutItemType(category);
+  if (normalized) return normalized;
+  if (category === 'paid_material') return 'paper';
+  if (category === 'short_course') return 'short_course';
+  return 'subscription';
+}
+
+function mapTypedOptionToCategory(itemType: TypedCheckoutItemType): PaymentCategory {
+  if (itemType === 'paper') return 'paper';
+  if (itemType === 'course') return 'course';
+  if (itemType === 'short_course') return 'short_course';
+  return 'subscription';
+}
+
 export function GeneralPaymentRequestForm({
   checkoutContext,
-  defaultAmountZmw = 30,
-  defaultCategory = 'general',
+  defaultAmountZmw = MONTHLY_SUBSCRIPTION_PRICE_ZMW,
+  defaultCategory = 'subscription',
   defaultPurpose = '',
   planHint,
   resourceIdHint,
@@ -68,12 +97,34 @@ export function GeneralPaymentRequestForm({
   const resolvedDefaultCategory: PaymentCategory = checkoutContext
     ? checkoutContext.payment_type
     : defaultCategory;
-  const resolvedDefaultPurpose = checkoutContext ? checkoutContext.title : defaultPurpose;
+  const resolvedDefaultPurpose = checkoutContext
+    ? checkoutContext.title
+    : defaultPurpose || 'MyScholar Monthly Subscription';
+
+  const initialTypedOption = mapCategoryToTypedOption(resolvedDefaultCategory);
+  const initialLockedUuid =
+    checkoutContext?.course_id ??
+    courseIdHint ??
+    checkoutContext?.resource_id ??
+    resourceIdHint ??
+    '';
+
+  const [selectedItemType, setSelectedItemType] = useState<TypedCheckoutItemType>(initialTypedOption);
+  const [selectedTargetUuid, setSelectedTargetUuid] = useState<string>(initialLockedUuid);
+  const [manualUuidInput, setManualUuidInput] = useState<string>('');
+  const [useManualUuid, setUseManualUuid] = useState<boolean>(false);
+  const [catalog, setCatalog] = useState<TypedCheckoutCatalog>({
+    courses: [],
+    shortCourses: [],
+    papers: [],
+  });
+  const [loadingCatalog, setLoadingCatalog] = useState<boolean>(false);
+  const [advanceRenewalConfirmed, setAdvanceRenewalConfirmed] = useState<boolean>(false);
+  const [periods, setPeriods] = useState<number>(1);
 
   const [amountInput, setAmountInput] = useState<string>(
-    resolvedDefaultAmount > 0 ? String(resolvedDefaultAmount) : '30'
+    resolvedDefaultAmount > 0 ? String(resolvedDefaultAmount) : String(MONTHLY_SUBSCRIPTION_PRICE_ZMW)
   );
-  const [paymentCategory, setPaymentCategory] = useState<PaymentCategory>(resolvedDefaultCategory);
   const [paymentPurpose, setPaymentPurpose] = useState<string>(resolvedDefaultPurpose);
   const [referenceCode, setReferenceCode] = useState<string>('');
   const [payerPhone, setPayerPhone] = useState<string>(defaultPhone ?? '');
@@ -83,16 +134,142 @@ export function GeneralPaymentRequestForm({
   const [submittedRequest, setSubmittedRequest] = useState<GeneralPaymentRequest | null>(null);
 
   useEffect(() => {
-    setAmountInput(resolvedDefaultAmount > 0 ? String(resolvedDefaultAmount) : '30');
+    setAmountInput(
+      resolvedDefaultAmount > 0 ? String(resolvedDefaultAmount) : String(MONTHLY_SUBSCRIPTION_PRICE_ZMW)
+    );
   }, [resolvedDefaultAmount]);
 
   useEffect(() => {
-    setPaymentCategory(resolvedDefaultCategory);
+    setSelectedItemType(mapCategoryToTypedOption(resolvedDefaultCategory));
   }, [resolvedDefaultCategory]);
 
   useEffect(() => {
     setPaymentPurpose(resolvedDefaultPurpose);
   }, [resolvedDefaultPurpose]);
+
+  useEffect(() => {
+    if (isContextLocked) return;
+    let active = true;
+    setLoadingCatalog(true);
+    fetchTypedCheckoutTargets()
+      .then((res) => {
+        if (!active) return;
+        setCatalog(res);
+      })
+      .catch(() => {
+        // Catalog stays empty and manual UUID fallback remains available
+      })
+      .finally(() => {
+        if (active) setLoadingCatalog(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isContextLocked]);
+
+  const currentTargetOptions = useMemo<TypedCheckoutTargetItem[]>(() => {
+    if (selectedItemType === 'course') return catalog.courses;
+    if (selectedItemType === 'short_course') return catalog.shortCourses;
+    if (selectedItemType === 'paper') return catalog.papers;
+    return [];
+  }, [catalog, selectedItemType]);
+
+  const effectiveTargetUuid = useMemo(() => {
+    if (isContextLocked) {
+      return (
+        checkoutContext?.course_id ??
+        courseIdHint ??
+        checkoutContext?.resource_id ??
+        resourceIdHint ??
+        ''
+      ).trim();
+    }
+    if (selectedItemType === 'subscription') return '';
+    return (useManualUuid ? manualUuidInput : selectedTargetUuid).trim();
+  }, [
+    isContextLocked,
+    checkoutContext,
+    courseIdHint,
+    resourceIdHint,
+    selectedItemType,
+    useManualUuid,
+    manualUuidInput,
+    selectedTargetUuid,
+  ]);
+
+  const effectiveBillingMode: CheckoutBillingMode = advanceRenewalConfirmed ? 'advance' : 'standard';
+  const effectivePeriods = advanceRenewalConfirmed ? periods : 1;
+
+  const handleItemTypeChange = (nextType: TypedCheckoutItemType) => {
+    setSelectedItemType(nextType);
+    setErrorMessage(null);
+    setUseManualUuid(false);
+    setManualUuidInput('');
+
+    if (nextType === 'subscription') {
+      setSelectedTargetUuid('');
+      setPaymentPurpose('MyScholar Monthly Subscription');
+      setAmountInput(String(MONTHLY_SUBSCRIPTION_PRICE_ZMW * (advanceRenewalConfirmed ? periods : 1)));
+      return;
+    }
+
+    const list =
+      nextType === 'course'
+        ? catalog.courses
+        : nextType === 'short_course'
+          ? catalog.shortCourses
+          : catalog.papers;
+    const first = list[0];
+    if (first) {
+      setSelectedTargetUuid(first.id);
+      setPaymentPurpose(first.title);
+      setAmountInput(String(first.priceZmw));
+    } else {
+      setSelectedTargetUuid('');
+      setUseManualUuid(true);
+      const label =
+        nextType === 'course'
+          ? 'Course Enrollment'
+          : nextType === 'short_course'
+            ? 'Short Course Purchase'
+            : 'Past Paper / Study Material Unlock';
+      setPaymentPurpose(label);
+    }
+  };
+
+  const handleTargetSelectionChange = (nextUuid: string) => {
+    if (nextUuid === '__manual__') {
+      setUseManualUuid(true);
+      setSelectedTargetUuid('');
+      return;
+    }
+    setUseManualUuid(false);
+    setSelectedTargetUuid(nextUuid);
+    const chosen = currentTargetOptions.find((item) => item.id === nextUuid);
+    if (chosen) {
+      setPaymentPurpose(chosen.title);
+      setAmountInput(String(chosen.priceZmw));
+    }
+  };
+
+  const handleToggleAdvanceRenewal = (checked: boolean) => {
+    setAdvanceRenewalConfirmed(checked);
+    const nextPeriods = checked ? periods : 1;
+    if (!checked) {
+      setPeriods(1);
+    }
+    if (!isContextLocked && selectedItemType === 'subscription') {
+      setAmountInput(String(MONTHLY_SUBSCRIPTION_PRICE_ZMW * nextPeriods));
+    }
+  };
+
+  const handlePeriodsChange = (nextPeriods: number) => {
+    const safe = Number.isInteger(nextPeriods) && nextPeriods >= 1 && nextPeriods <= 12 ? nextPeriods : 1;
+    setPeriods(safe);
+    if (!isContextLocked && selectedItemType === 'subscription' && advanceRenewalConfirmed) {
+      setAmountInput(String(MONTHLY_SUBSCRIPTION_PRICE_ZMW * safe));
+    }
+  };
 
   const handleCopyNumber = async () => {
     try {
@@ -108,9 +285,13 @@ export function GeneralPaymentRequestForm({
     event.preventDefault();
     const trimmedRef = referenceCode.trim();
     const effectiveAmount = checkoutContext ? checkoutContext.amount_zmw : Number(amountInput);
+    const activeItemType: TypedCheckoutItemType = isContextLocked
+      ? mapCategoryToTypedOption(checkoutContext?.payment_type ?? resolvedDefaultCategory)
+      : selectedItemType;
+
     const effectiveCategory: PaymentCategory = checkoutContext
       ? checkoutContext.payment_type
-      : paymentCategory;
+      : mapTypedOptionToCategory(activeItemType);
     const effectivePurpose = checkoutContext ? checkoutContext.title : paymentPurpose;
 
     const validationErr = validateGeneralPaymentRequest({
@@ -124,47 +305,102 @@ export function GeneralPaymentRequestForm({
       return;
     }
 
-    const effectivePlan =
-      effectiveCategory === 'short_course'
-        ? 'short_course'
-        : effectiveCategory === 'paid_material'
-          ? 'paid_material'
-          : checkoutContext?.plan ??
-            planHint ??
-            (effectiveCategory === 'subscription' ? 'subscription' : effectiveCategory);
+    const useTypedGuard =
+      !isContextLocked ||
+      activeItemType === 'subscription' ||
+      activeItemType === 'course' ||
+      activeItemType === 'short_course' ||
+      activeItemType === 'paper';
+
+    const resolvedCheckout = resolveTypedCheckoutPayload({
+      itemType: activeItemType,
+      targetUuid: effectiveTargetUuid,
+      billingMode: effectiveBillingMode,
+      advanceRenewalConfirmed,
+      periods: effectivePeriods,
+    });
+
+    if (useTypedGuard && !resolvedCheckout.ok) {
+      setErrorMessage(resolvedCheckout.error);
+      return;
+    }
 
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const targetCourseId = checkoutContext?.course_id ?? courseIdHint;
-      let resolvedEnrollmentId = checkoutContext?.enrollment_id ?? enrollmentIdHint ?? undefined;
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
 
-      if (effectiveCategory === 'short_course' && targetCourseId && !resolvedEnrollmentId) {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-        if (user?.id) {
-          const pending = await ensurePendingShortCourseEnrollment({
-            userId: user.id,
-            courseId: targetCourseId,
-            amountZmw: effectiveAmount,
-          });
-          if (pending?.id) {
-            resolvedEnrollmentId = pending.id;
-          }
+      if (useTypedGuard && resolvedCheckout.ok && user?.id) {
+        const ledgerCheck = await checkActiveEntitlementLedger(
+          user.id,
+          resolvedCheckout.payload.item_key
+        );
+        const guard = validateCheckoutPreInsertGuard({
+          itemType: activeItemType,
+          targetUuid: effectiveTargetUuid,
+          billingMode: effectiveBillingMode,
+          advanceRenewalConfirmed,
+          periods: effectivePeriods,
+          hasActiveEntitlement: ledgerCheck.active,
+          activeExpiresAt: ledgerCheck.expiresAt,
+        });
+        if (!guard.ok) {
+          setErrorMessage(guard.error);
+          setSubmitting(false);
+          return;
         }
       }
+
+      const targetShortCourseId =
+        activeItemType === 'short_course' && isStrictUuid(effectiveTargetUuid)
+          ? effectiveTargetUuid
+          : checkoutContext?.course_id ?? courseIdHint ?? null;
+
+      let resolvedEnrollmentId = checkoutContext?.enrollment_id ?? enrollmentIdHint ?? undefined;
+      if (activeItemType === 'short_course' && targetShortCourseId && !resolvedEnrollmentId && user?.id) {
+        const pending = await ensurePendingShortCourseEnrollment({
+          userId: user.id,
+          courseId: targetShortCourseId,
+          amountZmw: effectiveAmount,
+        });
+        if (pending?.id) {
+          resolvedEnrollmentId = pending.id;
+        }
+      }
+
+      const payload = resolvedCheckout.ok ? resolvedCheckout.payload : null;
+      const effectivePlan =
+        payload?.item_type === 'short_course' && payload.short_course_id
+          ? `short_course:${payload.short_course_id}`
+          : payload?.item_type === 'paper' && payload.paper_id
+            ? `paid_material:${payload.paper_id}`
+            : payload?.item_type === 'course' && payload.course_id
+              ? `course:${payload.course_id}`
+              : checkoutContext?.plan ??
+                planHint ??
+                (effectiveCategory === 'subscription' ? 'subscription' : effectiveCategory);
 
       const request = await submitGeneralPaymentRequest({
         amountZmw: effectiveAmount,
         paymentPurpose: effectivePurpose,
         paymentCategory: effectiveCategory,
         paymentType: effectiveCategory,
+        itemType: payload?.item_type,
+        itemKey: payload?.item_key,
+        billingMode: payload?.billing_mode ?? 'standard',
+        periods: payload?.periods ?? 1,
         referenceCode: trimmedRef,
         plan: effectivePlan,
-        resourceType: checkoutContext?.resource_type ?? resourceTypeHint,
-        resourceId: checkoutContext?.resource_id ?? resourceIdHint,
-        courseId: targetCourseId,
+        resourceType:
+          payload?.item_type === 'paper'
+            ? checkoutContext?.resource_type ?? resourceTypeHint ?? 'paper'
+            : checkoutContext?.resource_type ?? resourceTypeHint,
+        resourceId: payload?.paper_id ?? checkoutContext?.resource_id ?? resourceIdHint ?? undefined,
+        courseId: payload ? payload.course_id : targetShortCourseId,
+        shortCourseId: payload ? payload.short_course_id : null,
+        paperId: payload ? payload.paper_id : null,
         enrollmentId: resolvedEnrollmentId,
         lecturerId: checkoutContext?.lecturer_id ?? lecturerIdHint,
         targetTitle: checkoutContext?.title ?? effectivePurpose,
@@ -173,8 +409,21 @@ export function GeneralPaymentRequestForm({
       setSubmittedRequest(request);
       onSubmitted?.(request);
     } catch (err) {
+      const fallbackItemKey =
+        resolvedCheckout.ok
+          ? resolvedCheckout.payload.item_key
+          : effectiveTargetUuid
+            ? `${activeItemType}:${effectiveTargetUuid}`
+            : activeItemType === 'subscription'
+              ? 'subscription:30d'
+              : activeItemType;
+      const correlatedMsg = reportPaymentCorrelationError(err, {
+        itemKey: fallbackItemKey,
+        route: '/payments/checkout',
+        stage: 'submit_payment',
+      });
       setErrorMessage(
-        err instanceof Error ? err.message : 'Unable to submit payment request right now.'
+        correlatedMsg || 'Unable to submit payment request right now.'
       );
     } finally {
       setSubmitting(false);
@@ -184,15 +433,23 @@ export function GeneralPaymentRequestForm({
   if (submittedRequest) {
     const confirmedRef =
       submittedRequest.reference_code ?? submittedRequest.payment_reference ?? referenceCode.trim();
+    const receiptItemKey = submittedRequest.item_key || '—';
+    const receiptItemType = submittedRequest.item_type || submittedRequest.payment_category || '—';
+    const receiptCourseId = submittedRequest.course_id ?? null;
+    const receiptShortCourseId = submittedRequest.short_course_id ?? null;
+    const receiptPaperId = submittedRequest.paper_id ?? null;
+    const receiptBillingMode = submittedRequest.billing_mode || 'standard';
+    const receiptPeriods = submittedRequest.periods ?? 1;
+
     return (
       <div className="space-y-4" data-testid={`${idPrefix}-pending-receipt`}>
         <div
           role="status"
-          className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 space-y-2"
+          className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 space-y-2.5"
         >
           <div className="flex items-start gap-2.5">
             <Clock className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
-            <div className="space-y-1.5">
+            <div className="space-y-2 w-full">
               <p className="font-semibold">Pending Admin Verification</p>
               <p className="text-xs sm:text-sm leading-relaxed">
                 {formatPendingVerificationReceipt(
@@ -201,6 +458,52 @@ export function GeneralPaymentRequestForm({
                   confirmedRef
                 )}
               </p>
+              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 rounded-lg border border-amber-200 bg-white/80 p-2.5 text-xs">
+                <div>
+                  <dt className="text-amber-800/80">Receipt ID</dt>
+                  <dd className="font-mono font-medium text-amber-950 break-all">
+                    {submittedRequest.id}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-amber-800/80">Status</dt>
+                  <dd className="font-mono font-semibold uppercase text-amber-950">
+                    {submittedRequest.status}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-amber-800/80">Item Type / Key</dt>
+                  <dd className="font-mono font-medium text-amber-950 break-all">
+                    {receiptItemType} · {receiptItemKey}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-amber-800/80">Billing Mode</dt>
+                  <dd className="font-mono font-medium text-amber-950">
+                    {receiptBillingMode} ({receiptPeriods} {receiptPeriods === 1 ? 'period' : 'periods'})
+                  </dd>
+                </div>
+                {receiptCourseId && (
+                  <div className="sm:col-span-2">
+                    <dt className="text-amber-800/80">course_id</dt>
+                    <dd className="font-mono font-medium text-amber-950 break-all">{receiptCourseId}</dd>
+                  </div>
+                )}
+                {receiptShortCourseId && (
+                  <div className="sm:col-span-2">
+                    <dt className="text-amber-800/80">short_course_id</dt>
+                    <dd className="font-mono font-medium text-amber-950 break-all">
+                      {receiptShortCourseId}
+                    </dd>
+                  </div>
+                )}
+                {receiptPaperId && (
+                  <div className="sm:col-span-2">
+                    <dt className="text-amber-800/80">paper_id</dt>
+                    <dd className="font-mono font-medium text-amber-950 break-all">{receiptPaperId}</dd>
+                  </div>
+                )}
+              </dl>
               {confirmedRef && (
                 <p className="text-xs font-mono font-semibold text-amber-950">
                   Reference / SMS Code: {confirmedRef}
@@ -308,14 +611,21 @@ export function GeneralPaymentRequestForm({
       {isContextLocked && checkoutContext && (
         <div
           data-testid={`${idPrefix}-locked-context`}
-          className="rounded-lg border border-[#1E3A5F]/20 bg-[#1E3A5F]/5 px-3.5 py-2.5 text-xs text-[#1E3A5F]"
+          className="rounded-lg border border-[#1E3A5F]/20 bg-[#1E3A5F]/5 px-3.5 py-2.5 text-xs text-[#1E3A5F] space-y-0.5"
         >
-          <span className="font-semibold">Locked checkout target:</span>{' '}
-          <span>{checkoutContext.title}</span>
+          <div>
+            <span className="font-semibold">Locked checkout target:</span>{' '}
+            <span>{checkoutContext.title}</span>
+          </div>
+          {effectiveTargetUuid && (
+            <div className="font-mono text-[11px] text-[#1E3A5F]/80">
+              item_key: {selectedItemType}:{effectiveTargetUuid}
+            </div>
+          )}
         </div>
       )}
 
-      {/* General Payment Request Fields */}
+      {/* Typed Checkout Option & Amount */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
           <label
@@ -344,22 +654,148 @@ export function GeneralPaymentRequestForm({
             htmlFor={`${idPrefix}-category`}
             className="block text-xs font-medium text-slate-700 mb-1.5"
           >
-            Payment Category
+            Checkout Target Type
           </label>
           <select
             id={`${idPrefix}-category`}
             disabled={submitting || lockCategory || isContextLocked}
-            value={paymentCategory}
-            onChange={(e) => setPaymentCategory(e.target.value as PaymentCategory)}
+            value={selectedItemType}
+            onChange={(e) => handleItemTypeChange(e.target.value as TypedCheckoutItemType)}
             className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20 disabled:bg-slate-50"
           >
-            {PAYMENT_CATEGORIES.map((cat) => (
-              <option key={cat.id} value={cat.id}>
-                {cat.label}
+            {TYPED_CHECKOUT_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
               </option>
             ))}
           </select>
         </div>
+      </div>
+
+      {/* Typed UUID Target Selector when not context-locked and non-subscription */}
+      {!isContextLocked && selectedItemType !== 'subscription' && (
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor={`${idPrefix}-target-select`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              Select{' '}
+              {selectedItemType === 'course'
+                ? 'Course'
+                : selectedItemType === 'short_course'
+                  ? 'Short Course'
+                  : 'Past Paper / Material'}{' '}
+              Target <span className="text-red-600">*</span>
+            </label>
+            {loadingCatalog && (
+              <span className="text-[11px] text-slate-500 inline-flex items-center gap-1">
+                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                Loading catalog…
+              </span>
+            )}
+          </div>
+
+          <select
+            id={`${idPrefix}-target-select`}
+            disabled={submitting}
+            value={useManualUuid ? '__manual__' : selectedTargetUuid}
+            onChange={(e) => handleTargetSelectionChange(e.target.value)}
+            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+          >
+            <option value="">
+              {currentTargetOptions.length > 0
+                ? '— Choose an item (binds target UUID) —'
+                : '— No catalog rows loaded; enter UUID below —'}
+            </option>
+            {currentTargetOptions.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.title}
+                {item.subtitle ? ` (${item.subtitle})` : ''} — ZMW {item.priceZmw}
+              </option>
+            ))}
+            <option value="__manual__">Enter Target UUID Manually…</option>
+          </select>
+
+          {useManualUuid && (
+            <div>
+              <label
+                htmlFor={`${idPrefix}-manual-uuid`}
+                className="block text-[11px] font-medium text-slate-600 mb-1"
+              >
+                Target UUID ({selectedItemType === 'course'
+                  ? 'course_id'
+                  : selectedItemType === 'short_course'
+                    ? 'short_course_id'
+                    : 'paper_id'})
+              </label>
+              <input
+                id={`${idPrefix}-manual-uuid`}
+                type="text"
+                disabled={submitting}
+                value={manualUuidInput}
+                onChange={(e) => setManualUuidInput(e.target.value)}
+                placeholder="e.g. 550e8400-e29b-41d4-a716-446655440000"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+              />
+            </div>
+          )}
+
+          {isStrictUuid(effectiveTargetUuid) && (
+            <p className="text-[11px] font-mono text-slate-600 break-all">
+              Bound target: item_key={selectedItemType}:{effectiveTargetUuid}
+            </p>
+          )}
+        </div>
+      )}
+
+      {!isContextLocked && selectedItemType === 'subscription' && (
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-[11px] font-mono text-slate-700">
+          item_key: subscription:30d · course_id: null · short_course_id: null · paper_id: null
+        </div>
+      )}
+
+      {/* Explicit Advance Renewal Option */}
+      <div className="rounded-lg border border-slate-200 bg-white px-3.5 py-3 space-y-2">
+        <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={advanceRenewalConfirmed}
+            disabled={submitting}
+            onChange={(e) => handleToggleAdvanceRenewal(e.target.checked)}
+            className="mt-0.5 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F]"
+          />
+          <span>
+            <span className="font-semibold">Advance Renewal (billing_mode: advance)</span>
+            <span className="block text-[11px] text-slate-500 mt-0.5">
+              Leave unchecked for standard checkout (blocks duplicate payment if you already have an active entitlement for this item). Check only to explicitly stack extra periods onto an active plan.
+            </span>
+          </span>
+        </label>
+
+        {advanceRenewalConfirmed && (
+          <div className="pl-6 flex items-center gap-3">
+            <label
+              htmlFor={`${idPrefix}-periods`}
+              className="text-xs font-medium text-slate-700"
+            >
+              Periods (30 days each):
+            </label>
+            <select
+              id={`${idPrefix}-periods`}
+              disabled={submitting}
+              value={periods}
+              onChange={(e) => handlePeriodsChange(Number(e.target.value))}
+              className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-mono text-slate-900"
+            >
+              {[1, 2, 3, 4, 6, 12].map((p) => (
+                <option key={p} value={p}>
+                  {p} {p === 1 ? 'period (30d)' : `periods (${p * 30}d)`}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
       </div>
 
       <div>
@@ -377,7 +813,7 @@ export function GeneralPaymentRequestForm({
           readOnly={isContextLocked}
           value={paymentPurpose}
           onChange={(e) => setPaymentPurpose(e.target.value)}
-          placeholder="e.g. MyScholar Monthly Subscription, FIN-101 Short Course, or Custom Support"
+          placeholder="e.g. MyScholar Monthly Subscription, FIN-101 Short Course"
           className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20 disabled:bg-slate-50"
         />
       </div>

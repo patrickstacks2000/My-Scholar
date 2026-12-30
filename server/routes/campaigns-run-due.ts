@@ -1,6 +1,7 @@
 import express, { type Request, type Response } from 'express';
 import { supabaseAdmin } from '../lib/supabaseAdmin.ts';
 import { dispatchWhatsAppReminder } from '../lib/whatsappReminders.ts';
+import { runExpiringSubscriptions3dReminders } from '../lib/brevoEmailService.ts';
 
 export async function handleRunDueCampaigns(req: Request, res: Response): Promise<void> {
   const cronSecret = req.headers['x-cron-secret'];
@@ -177,9 +178,21 @@ export async function handleRunDueCampaigns(req: Request, res: Response): Promis
       }
     }
 
+    // 4. Brevo 3-day expiring subscription email reminders (expiring_subscriptions_3d)
+    const expirySummary = await runExpiringSubscriptions3dReminders();
+    for (const r of expirySummary.results) {
+      results.push({
+        campaign: 'subscription_expiry_reminder',
+        userId: r.userId,
+        status: r.status,
+        ...(r.error ? { error: r.error } : {}),
+      });
+    }
+
     res.json({
       success: true,
       processed: results.length,
+      expiryReminders: expirySummary,
       details: results,
     });
   } catch (err) {

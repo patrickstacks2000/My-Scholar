@@ -307,7 +307,23 @@ export function CoursePlayerView({
   };
 
   if (loading) return <main className="mx-auto max-w-5xl p-8 text-slate-600">Loading course…</main>;
-  if (error && !course) return <main className="mx-auto max-w-5xl p-8"><p role="alert" className="rounded-lg bg-red-50 p-4 text-red-800">{error}</p><a href="/courses" className="mt-4 inline-block text-sm text-[#1E3A5F]">Back to short courses</a></main>;
+  if (error && !course) {
+    return (
+      <main className="mx-auto max-w-5xl p-8 space-y-4">
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => void loadCourse()}
+            className="font-semibold underline hover:no-underline shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+        <a href="/courses" className="inline-block text-sm text-[#1E3A5F]">Back to short courses</a>
+      </main>
+    );
+  }
   if (!course) return null;
 
   return (
@@ -322,7 +338,18 @@ export function CoursePlayerView({
         </span>
         {!course.enrolled && <p className="mt-3 text-sm font-medium text-slate-700">Preview available · Full course enrollment {`ZMW ${course.price_zmw}`} (excluded from ZMW 30 monthly subscription)</p>}
       </header>
-      {error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
+      {error && (
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => void loadCourse()}
+            className="font-semibold underline hover:no-underline shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
       {notice && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{notice}</p>}
       {result && <div role="status" className={`rounded-lg border p-4 text-sm ${result.passed ? 'border-emerald-200 bg-emerald-50 text-emerald-950' : 'border-amber-200 bg-amber-50 text-amber-950'}`}>Score: {result.score}/{result.max_score} ({result.score_pct}%). {result.needs_review ? 'Short answers are awaiting lecturer review; this score is preliminary.' : result.passed ? (result.certificate_eligible ? 'Passed (≥ 75%). Certificate unlocked!' : 'Pass score achieved.') : (result.locked ? 'Final Exam locked after 1 attempt. Pass mark (75%) not achieved; contact an administrator for a reset.' : 'Pass score not achieved.')}</div>}
 

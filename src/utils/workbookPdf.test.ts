@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { getCatalogCourseById } from './shortCourseCatalog25';
-import { normalizeShortCourseModules } from './shortCourses';
-import { STARTER_SHORT_COURSES } from './starterSeed';
+import { normalizeShortCourseModules, type ShortCourse } from './shortCourses';
 import {
   generateCourseWorkbookPdf,
   generateUnitWorkbookPdf,
@@ -31,16 +30,33 @@ test('workbookPdf exports valid binary PDF bytes for unit and complete catalog w
   assert.ok(fullBuffer.length > unitBuffer.length, 'Full workbook PDF should be larger than single unit PDF');
 });
 
-test('workbookPdf exports valid PDF for starter short courses and rejects empty units', () => {
-  const starter = STARTER_SHORT_COURSES[0];
-  const units = normalizeShortCourseModules(starter.modules_json);
-  const fullDoc = generateCourseWorkbookPdf(starter, units);
+test('workbookPdf exports valid PDF for structured course units and rejects empty units', () => {
+  const sampleCourse: ShortCourse = {
+    id: 'test-course-workbook',
+    title: 'Workbook Export Verification Course',
+    summary: 'Structured test fixture for verifying PDF workbook rendering.',
+    category: 'General',
+    instructor_type: 'kuzipa',
+    instructor_display_name: 'Kuzipa AI',
+    lecturer_id: null,
+    price_zmw: 45,
+    modules_json: Array.from({ length: 6 }, (_, idx) => ({
+      id: `unit-${idx + 1}`,
+      title: `Unit ${idx + 1}: Core Module`,
+      content: 'Detailed structured lecture notes explaining analytical methods, formula derivations, and worked verification exercises for student study.',
+      keyTakeaways: 'Key takeaway summary covering core definitions, common pitfalls, and applied check steps.',
+      quizPrompt: 'Explain the primary calculation rule covered in this unit.',
+      quizRubric: 'State the formula, identify each variable, and provide one worked numerical step.',
+    })),
+  };
+  const units = normalizeShortCourseModules(sampleCourse.modules_json);
+  const fullDoc = generateCourseWorkbookPdf(sampleCourse, units);
   const buf = Buffer.from(fullDoc.output('arraybuffer'));
   assert.equal(buf.subarray(0, 5).toString('ascii'), '%PDF-');
   assert.ok(fullDoc.getNumberOfPages() >= 7);
 
   assert.equal(hasRealWorkbookContent({ id: 'empty', title: 'Empty', content: '' }), false);
   assert.throws(() =>
-    generateUnitWorkbookPdf(starter, { id: 'empty', title: 'Empty', content: '' }, 0, 1)
+    generateUnitWorkbookPdf(sampleCourse, { id: 'empty', title: 'Empty', content: '' }, 0, 1)
   );
 });

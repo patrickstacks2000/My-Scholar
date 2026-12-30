@@ -1,6 +1,23 @@
 import { supabaseAdmin, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_URL } from './supabaseAdmin.ts';
 
-export type NotificationCategory = 'general' | 'payment' | 'lecturer' | 'dm' | 'study' | 'system';
+export type NotificationCategory =
+  | 'peer_request'
+  | 'message'
+  | 'course'
+  | 'admin'
+  | 'system'
+  | 'general'
+  | 'payment'
+  | 'lecturer'
+  | 'dm'
+  | 'study';
+
+export type CanonicalNotificationCategory =
+  | 'peer_request'
+  | 'message'
+  | 'course'
+  | 'admin'
+  | 'system';
 
 export interface TransactionalNotificationInput {
   userId: string;
@@ -8,7 +25,44 @@ export interface TransactionalNotificationInput {
   body: string;
   category?: NotificationCategory;
   linkSection?: string | null;
+  actionUrl?: string | null;
   metadata?: Record<string, unknown>;
+}
+
+export function mapToCanonicalCategory(category?: string | null): CanonicalNotificationCategory {
+  const clean = String(category ?? '').trim().toLowerCase();
+  if (clean === 'peer_request' || clean === 'request' || clean === 'friend_request') {
+    return 'peer_request';
+  }
+  if (clean === 'message' || clean === 'dm' || clean === 'inbox') {
+    return 'message';
+  }
+  if (
+    clean === 'course' ||
+    clean === 'study' ||
+    clean === 'enrollment' ||
+    clean === 'short_course' ||
+    clean === 'payment'
+  ) {
+    return 'course';
+  }
+  if (clean === 'admin' || clean === 'admin_scheduled' || clean === 'lecturer' || clean === 'announcement') {
+    return 'admin';
+  }
+  return 'system';
+}
+
+export function resolveActionUrl(
+  actionUrl?: string | null,
+  linkSection?: string | null
+): string | null {
+  const cleanUrl = typeof actionUrl === 'string' ? actionUrl.trim() : '';
+  if (cleanUrl && (cleanUrl.startsWith('/') || /^https?:\/\//i.test(cleanUrl))) {
+    return cleanUrl.slice(0, 320);
+  }
+  const cleanSec = typeof linkSection === 'string' ? linkSection.trim().replace(/^\/+/, '') : '';
+  if (!cleanSec) return null;
+  return `/${cleanSec}`.slice(0, 120);
 }
 
 export interface SanitizedPushSubscription {
@@ -16,6 +70,7 @@ export interface SanitizedPushSubscription {
   p256dh: string | null;
   auth: string | null;
   fcmToken: string | null;
+  deviceKey: string | null;
   platform: 'web' | 'twa' | 'android' | 'ios';
   userAgent: string | null;
 }
@@ -34,12 +89,16 @@ export interface SanitizedTelemetryEvent {
 }
 
 const VALID_CATEGORIES = new Set<NotificationCategory>([
+  'peer_request',
+  'message',
+  'course',
+  'admin',
+  'system',
   'general',
   'payment',
   'lecturer',
   'dm',
   'study',
-  'system',
 ]);
 
 const VALID_TELEMETRY_TYPES = new Set<TelemetryEventType>(['crash', 'error', 'latency']);
@@ -96,7 +155,15 @@ export function sanitizeTelemetryPayload(raw: unknown): SanitizedTelemetryEvent 
     const entries = Object.entries(obj.metadata as Record<string, unknown>).slice(0, 12);
     for (const [k, v] of entries) {
       const cleanKey = k.trim().slice(0, 48);
-      if (!cleanKey || /token|secret|password|authorization|key/i.test(cleanKey)) continue;
+      if (
+        !cleanKey ||
+        (cleanKey !== 'item_key' &&
+          /(?:token|secret|password|authorization|api_?key|private_?key|access_?key|service_role)/i.test(
+            cleanKey
+          ))
+      ) {
+        continue;
+      }
       if (typeof v === 'string') {
         safeMeta[cleanKey] = redactTelemetrySecrets(v).slice(0, 240);
       } else if (typeof v === 'number' || typeof v === 'boolean' || v === null) {
@@ -132,14 +199,25 @@ export function sanitizePushSubscriptionInput(raw: unknown): SanitizedPushSubscr
       ? obj.fcmToken.trim().slice(0, 512)
       : null;
 
+  const deviceKey =
+    typeof obj.deviceKey === 'string' && obj.deviceKey.trim()
+      ? obj.deviceKey.trim().slice(0, 128)
+      : typeof obj.device_key === 'string' && obj.device_key.trim()
+        ? obj.device_key.trim().slice(0, 128)
+        : null;
+
+  const rawPlatform = String(obj.platform ?? 'web').trim().toLowerCase();
+  const platform: SanitizedPushSubscription['platform'] =
+    rawPlatform === 'twa' || rawPlatform === 'android' || rawPlatform === 'ios' ? rawPlatform : 'web';
+
   let endpoint = rawEndpoint;
   if (!endpoint && fcmToken) {
-    endpoint = `fcm://${fcmToken}`;
+    endpoint = platform === 'ios' ? `apns://${fcmToken}` : `fcm://${fcmToken}`;
   }
 
   if (!endpoint || endpoint.length > 1024) return null;
 
-  if (!endpoint.startsWith('fcm://')) {
+  if (!endpoint.startsWith('fcm://') && !endpoint.startsWith('apns://')) {
     try {
       const parsed = new URL(endpoint);
       if (parsed.protocol !== 'https:') return null;
@@ -155,10 +233,6 @@ export function sanitizePushSubscriptionInput(raw: unknown): SanitizedPushSubscr
   const p256dh = typeof keys.p256dh === 'string' && keys.p256dh.trim() ? keys.p256dh.trim().slice(0, 512) : null;
   const auth = typeof keys.auth === 'string' && keys.auth.trim() ? keys.auth.trim().slice(0, 512) : null;
 
-  const rawPlatform = String(obj.platform ?? 'web').trim().toLowerCase();
-  const platform: SanitizedPushSubscription['platform'] =
-    rawPlatform === 'twa' || rawPlatform === 'android' || rawPlatform === 'ios' ? rawPlatform : 'web';
-
   const userAgent =
     typeof obj.userAgent === 'string' && obj.userAgent.trim()
       ? obj.userAgent.trim().slice(0, 280)
@@ -169,6 +243,7 @@ export function sanitizePushSubscriptionInput(raw: unknown): SanitizedPushSubscr
     p256dh,
     auth,
     fcmToken,
+    deviceKey,
     platform,
     userAgent,
   };
@@ -211,28 +286,57 @@ export async function dispatchTransactionalNotificationAndPush(
       ? input.linkSection.trim().slice(0, 64)
       : null;
 
+  const canonicalCategory = mapToCanonicalCategory(category);
+  const actionUrl = resolveActionUrl(input.actionUrl, linkSection);
+
   let stored = false;
+  let usedModernTable = false;
   try {
-    const { error } = await supabaseAdmin.from('in_app_notifications').insert({
+    const { error } = await supabaseAdmin.from('notifications').insert({
       user_id: userId,
       title,
       body,
-      category,
-      link_section: linkSection,
+      category: canonicalCategory,
+      action_url: actionUrl,
       metadata: input.metadata ?? {},
     });
     if (!error) {
       stored = true;
+      usedModernTable = true;
     } else if (!isMissingNotificationsSchemaError(error)) {
-      console.warn('[notifications.insert]', error.code, error.message);
+      console.warn('[notifications.insert.modern]', error.code, error.message);
     }
   } catch (err) {
-    console.warn('[notifications.insert.exception]', err instanceof Error ? err.message : String(err));
+    console.warn('[notifications.insert.modern.exception]', err instanceof Error ? err.message : String(err));
+  }
+
+  if (!stored) {
+    try {
+      const { error } = await supabaseAdmin.from('in_app_notifications').insert({
+        user_id: userId,
+        title,
+        body,
+        category,
+        link_section: linkSection,
+        metadata: {
+          ...(input.metadata ?? {}),
+          ...(actionUrl ? { action_url: actionUrl } : {}),
+        },
+      });
+      if (!error) {
+        stored = true;
+      } else if (!isMissingNotificationsSchemaError(error)) {
+        console.warn('[notifications.insert.legacy]', error.code, error.message);
+      }
+    } catch (err) {
+      console.warn('[notifications.insert.legacy.exception]', err instanceof Error ? err.message : String(err));
+    }
   }
 
   let edgeInvoked = false;
-  const webhookSecret = process.env.PUSH_WEBHOOK_SECRET?.trim() || '';
-  if (SUPABASE_URL && (SUPABASE_SERVICE_ROLE_KEY || webhookSecret)) {
+  const webhookSecret =
+    process.env.PUSH_DISPATCH_SECRET?.trim() || process.env.PUSH_WEBHOOK_SECRET?.trim() || '';
+  if (!usedModernTable && SUPABASE_URL && (SUPABASE_SERVICE_ROLE_KEY || webhookSecret)) {
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -244,18 +348,16 @@ export async function dispatchTransactionalNotificationAndPush(
         headers['x-webhook-secret'] = webhookSecret;
       }
 
-      // Edge Function handles push fan-out; skip re-inserting if we already persisted it here.
-      const res = await fetch(`${SUPABASE_URL}/functions/v1/send-transactional-push`, {
+      const res = await fetch(`${SUPABASE_URL}/functions/v1/send-push-notification`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          userId,
+          user_id: userId,
           title,
           body,
-          category,
-          linkSection,
-          skipInAppInsert: stored,
-          data: input.metadata ?? {},
+          category: canonicalCategory,
+          action_url: actionUrl,
+          metadata: input.metadata ?? {},
         }),
         signal: AbortSignal.timeout(5000),
       });

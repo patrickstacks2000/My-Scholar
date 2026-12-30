@@ -81,6 +81,7 @@ import { formatZmw } from '../utils/tuition';
 import { AdminFinanceTab } from './AdminFinanceTab';
 import { AdminLecturersTab } from './AdminLecturersTab';
 import { AdminReadinessPanel } from './AdminReadinessPanel';
+import { AdminEmailSchedulerTab } from './AdminEmailSchedulerTab';
 
 interface AdminPortalViewProps {
   profile: Profile;
@@ -89,7 +90,7 @@ interface AdminPortalViewProps {
   onProfileMutated?: (updated: Profile) => void;
 }
 
-type AdminTab = 'members' | 'verification' | 'content' | 'finance' | 'readiness';
+type AdminTab = 'members' | 'verification' | 'content' | 'finance' | 'emails' | 'readiness';
 type ContentFilter = 'all' | 'files' | 'videos' | 'courses' | 'social';
 
 function getMemberEffectiveTierKey(profile: Profile): 'trial' | 'tier_2' | 'expired' {
@@ -181,16 +182,24 @@ export function AdminPortalView({
         return;
       }
       setResolvedToken(tok);
-      const [data, pendingRes] = await Promise.all([
+      const [overviewRes, pendingRes] = await Promise.allSettled([
         fetchAdminOverview(tok),
-        fetchAdminPendingLecturers(tok).catch(() => null),
+        fetchAdminPendingLecturers(tok),
       ]);
-      setOverview(data);
-      if (pendingRes) {
-        setPendingLecturersQueue(pendingRes.pendingLecturers);
+      if (overviewRes.status === 'fulfilled') {
+        setOverview(overviewRes.value);
       } else {
-        // Graceful fallback if pending endpoint fails transiently
+        throw overviewRes.reason;
+      }
+      if (pendingRes.status === 'fulfilled') {
+        setPendingLecturersQueue(pendingRes.value.pendingLecturers);
+      } else {
         setPendingLecturersQueue([]);
+        setErrorMessage(
+          pendingRes.reason instanceof Error
+            ? pendingRes.reason.message
+            : 'Unable to load pending lecturer applications.'
+        );
       }
       setFlaggedVideos(getFlaggedVideoReports());
       setFlaggedPosts(getFlaggedSocialPosts());
@@ -892,9 +901,35 @@ export function AdminPortalView({
             <AlertCircle className="h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
             <span>{errorMessage}</span>
           </div>
-          <button type="button" onClick={() => setErrorMessage(null)} className="text-red-700">
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadOverview()}
+              className="font-semibold underline hover:no-underline"
+            >
+              Retry
+            </button>
+            <button type="button" onClick={() => setErrorMessage(null)} aria-label="Dismiss error" className="text-red-700">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {overview?.warnings && overview.warnings.length > 0 && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950 space-y-1"
+        >
+          <div className="flex items-center gap-2 font-semibold">
+            <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+            <span>Admin data warnings ({overview.warnings.length})</span>
+          </div>
+          <ul className="list-disc pl-6 space-y-0.5 text-amber-900">
+            {overview.warnings.map((w, idx) => (
+              <li key={idx}>{w}</li>
+            ))}
+          </ul>
         </div>
       )}
 
@@ -1011,31 +1046,31 @@ export function AdminPortalView({
             </div>
           </section>
 
-          {/* 4 Main Admin Management Tabs */}
+          {/* Admin Management Tabs (horizontally scrollable on phone) */}
           <div
             role="tablist"
             aria-label="Admin management tabs"
-            className="flex flex-wrap gap-1.5 p-1 bg-slate-200/75 rounded-xl w-fit"
+            className="flex flex-nowrap sm:flex-wrap gap-1.5 p-1 bg-slate-200/75 rounded-xl max-w-full overflow-x-auto"
           >
             <button
               type="button"
               role="tab"
               aria-selected={tab === 'members'}
               onClick={() => setTab('members')}
-              className={`px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+              className={`shrink-0 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
                 tab === 'members'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-700 hover:text-slate-900'
               }`}
             >
-              Members &amp; Access Control ({overview?.profiles.length ?? 0})
+              Members ({overview?.profiles.length ?? 0})
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={tab === 'verification'}
               onClick={() => setTab('verification')}
-              className={`px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+              className={`shrink-0 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
                 tab === 'verification'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-700 hover:text-slate-900'
@@ -1053,14 +1088,14 @@ export function AdminPortalView({
               role="tab"
               aria-selected={tab === 'content'}
               onClick={() => setTab('content')}
-              className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+              className={`shrink-0 inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
                 tab === 'content'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-700 hover:text-slate-900'
               }`}
             >
               <span>
-                Content &amp; Hub Management ({allResources.length + allShortCourses.length + allSocialPosts.length})
+                Content ({allResources.length + allShortCourses.length + allSocialPosts.length})
               </span>
               {pendingContributions.length > 0 && (
                 <span className="inline-flex items-center rounded-md bg-amber-100 border border-amber-300 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900 tabular-nums">
@@ -1073,13 +1108,13 @@ export function AdminPortalView({
               role="tab"
               aria-selected={tab === 'finance'}
               onClick={() => setTab('finance')}
-              className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+              className={`shrink-0 inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
                 tab === 'finance'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-700 hover:text-slate-900'
               }`}
             >
-              <span>Finance &amp; Revenue Ledger</span>
+              <span>Finance</span>
               {pendingPaymentsCount > 0 && (
                 <span className="inline-flex items-center rounded-md bg-amber-100 border border-amber-300 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900 tabular-nums">
                   {pendingPaymentsCount} pending
@@ -1089,9 +1124,22 @@ export function AdminPortalView({
             <button
               type="button"
               role="tab"
+              aria-selected={tab === 'emails'}
+              onClick={() => setTab('emails')}
+              className={`shrink-0 inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                tab === 'emails'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900'
+              }`}
+            >
+              <span>Email Scheduler</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={tab === 'readiness'}
               onClick={() => setTab('readiness')}
-              className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+              className={`shrink-0 inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
                 tab === 'readiness'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-700 hover:text-slate-900'
@@ -2412,7 +2460,15 @@ export function AdminPortalView({
                 />
               )}
 
-              {/* TAB 5: SYSTEM READINESS CHECKLIST */}
+              {/* TAB 5: EMAIL SCHEDULER */}
+              {tab === 'emails' && (
+                <AdminEmailSchedulerTab
+                  adminToken={resolvedToken || adminToken}
+                  members={overview?.profiles ?? []}
+                />
+              )}
+
+              {/* TAB 6: SYSTEM READINESS CHECKLIST */}
               {tab === 'readiness' && (
                 <AdminReadinessPanel adminToken={resolvedToken || adminToken} />
               )}

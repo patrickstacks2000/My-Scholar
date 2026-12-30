@@ -7,6 +7,11 @@ import {
   orderDmParticipants,
   validateDmMessageBody,
   sanitizePeerDisplayName,
+  FRIEND_REQUEST_DM_REQUIRED_MESSAGE,
+  canMessageDirectoryPeer,
+  isDmPeerAllowed,
+  isPeerGateError,
+  formatDmSendError,
 } from './social';
 
 test('validateSocialPostForm enforces valid body, URL security, and lecturer promo permissions', () => {
@@ -100,5 +105,49 @@ test('orderDmParticipants, validateDmMessageBody, and sanitizePeerDisplayName wo
   assert.equal(sanitizePeerDisplayName({ full_name: 'John Banda', username: 'jbanda' }), 'John Banda');
   assert.equal(sanitizePeerDisplayName({ full_name: null, username: 'mwila' }), 'mwila');
   assert.equal(sanitizePeerDisplayName(undefined), 'Scholar');
+});
+
+test('DM gating requires accepted peer status without lecturer bypass and translates P0001 cleanly', () => {
+  assert.equal(canMessageDirectoryPeer('accepted', false), true);
+  assert.equal(canMessageDirectoryPeer('accepted', true), false);
+  assert.equal(canMessageDirectoryPeer('none', false), false);
+  assert.equal(canMessageDirectoryPeer('pending_sent', false), false);
+  assert.equal(canMessageDirectoryPeer('pending_received', false), false);
+
+  assert.equal(
+    isDmPeerAllowed({ peerStatus: 'accepted', threadIsPeer: false, isBlocked: false }),
+    true
+  );
+  assert.equal(
+    isDmPeerAllowed({ peerStatus: 'pending_sent', threadIsPeer: true, isBlocked: false }),
+    false
+  );
+  assert.equal(
+    isDmPeerAllowed({ peerStatus: 'none', threadIsPeer: undefined, isBlocked: false }),
+    false
+  );
+  assert.equal(
+    isDmPeerAllowed({ peerStatus: undefined, threadIsPeer: true, isBlocked: false }),
+    true
+  );
+  assert.equal(
+    isDmPeerAllowed({ peerStatus: undefined, threadIsPeer: false, isBlocked: false }),
+    false
+  );
+  assert.equal(
+    isDmPeerAllowed({ peerStatus: 'accepted', threadIsPeer: true, isBlocked: true }),
+    false
+  );
+
+  assert.equal(isPeerGateError({ code: 'P0001', message: 'raw db exception' }), true);
+  assert.equal(isPeerGateError({ code: 'NOT_PEERS', status: 403 }), true);
+  assert.equal(isPeerGateError({ message: 'are_peers check failed' }), true);
+  assert.equal(isPeerGateError({ code: '500', message: 'Network timeout' }), false);
+
+  assert.equal(
+    formatDmSendError({ code: 'P0001', message: 'Cannot send DM unless accepted peers' }),
+    FRIEND_REQUEST_DM_REQUIRED_MESSAGE
+  );
+  assert.equal(formatDmSendError(new Error('Rate limit hit')), 'Rate limit hit');
 });
 

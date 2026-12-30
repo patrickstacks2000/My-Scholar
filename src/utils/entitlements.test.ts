@@ -292,10 +292,89 @@ test('normalizeUserAccessState unwraps array payloads from get_user_access_state
 });
 
 test('isPaidSubscriptionTier recognizes live and legacy paid tier names only', () => {
-  for (const tier of ['tier_1', 'tier_2', 'tier_2_pro', 'monthly', 'student', 'lecturer', 'subscription', 'subscription_30', 'quarterly', 'semester', 'annual']) {
+  for (const tier of ['tier_1', 'tier_2', 'tier_2_pro', 'monthly', 'student', 'lecturer', 'subscription', 'subscription_30', 'subscription:30d', 'quarterly', 'semester', 'annual', 'yearly']) {
     assert.equal(isPaidSubscriptionTier(tier), true, `expected ${tier} to be paid`);
   }
   for (const tier of ['trial', 'expired', 'none', '', null, undefined]) {
     assert.equal(isPaidSubscriptionTier(tier), false, `expected ${String(tier)} not to be paid`);
   }
 });
+
+test('expired trial entitlement row does not shadow a valid future subscription on profile or accessState', () => {
+  const JAN_29_2027 = '2027-01-29T11:44:29.000Z';
+  const DEC_30_2026 = Date.parse('2026-12-30T09:00:00.000Z');
+  const expiredTrialEnts: UserEntitlement[] = [
+    {
+      user_id: 'u-stacked',
+      entitlement_type: 'trial',
+      resource_id: 'trial',
+      status: 'expired',
+      expires_at: '2026-12-20T00:00:00.000Z',
+    },
+  ];
+
+  const derived = deriveUserAccessState({
+    role: 'student',
+    subscription_tier: 'subscription:30d',
+    subscription_status: 'active',
+    subscription_ends_at: JAN_29_2027,
+    trial_ends_at: '2026-12-20T00:00:00.000Z',
+    entitlements: expiredTrialEnts,
+    nowMs: DEC_30_2026,
+  });
+  assert.equal(derived.access_mode, 'full');
+  assert.equal(derived.subscription_status, 'active');
+  assert.equal(derived.subscription_expires_at, JAN_29_2027);
+
+  const uiState = computeSubscriptionState(
+    {
+      role: 'student',
+      subscription_tier: 'trial',
+      subscription_status: 'expired',
+      trial_ends_at: '2026-12-20T00:00:00.000Z',
+      subscription_ends_at: null,
+    },
+    DEC_30_2026,
+    [],
+    {
+      access_mode: 'full',
+      subscription_status: 'active',
+      subscription_expires_at: JAN_29_2027,
+    }
+  );
+  assert.equal(uiState.hasActivePaidPlan, true);
+  assert.equal(uiState.isAccessExpired, false);
+  assert.equal(uiState.topBarBadgeLabel, 'Subscribed · ZMW 30/mo');
+  assert.ok(uiState.detailLabel.includes('29 Jan 2027'));
+
+  // A genuine revoked subscription row still blocks access even if accessState is stale
+  const revokedSubEnts: UserEntitlement[] = [
+    {
+      user_id: 'u-revoked',
+      entitlement_type: 'subscription',
+      resource_id: 'monthly',
+      status: 'revoked',
+      expires_at: JAN_29_2027,
+    },
+  ];
+  const revokedUiState = computeSubscriptionState(
+    {
+      role: 'student',
+      subscription_tier: 'tier_2',
+      subscription_status: 'active',
+      trial_ends_at: null,
+      subscription_ends_at: JAN_29_2027,
+    },
+    DEC_30_2026,
+    revokedSubEnts,
+    {
+      access_mode: 'full',
+      subscription_status: 'active',
+      subscription_expires_at: JAN_29_2027,
+    }
+  );
+  assert.equal(revokedUiState.hasActivePaidPlan, false);
+  assert.equal(revokedUiState.isRevoked, true);
+  assert.equal(revokedUiState.isAccessExpired, true);
+});
+

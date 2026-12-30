@@ -283,12 +283,12 @@ export function PeerStudyRoomsView({
         <div className="rounded-xl border border-slate-200 bg-white p-12 text-center">
           <Swords className="h-8 w-8 text-slate-300 mx-auto mb-2" aria-hidden="true" />
           <h3 className="text-sm font-semibold text-slate-900">
-            {tableReady ? 'No live study rooms yet' : 'Study rooms are ready to be enabled'}
+            {tableReady ? 'No active battles yet' : 'Study rooms & battles are ready to be enabled'}
           </h3>
           <p className="mt-1 text-xs text-slate-600 max-w-md mx-auto">
             {tableReady
               ? 'Be the first to host a live study session or scheduled revision battle for your course.'
-              : 'Once the latest database migration is applied, live peer study rooms created by members will appear here.'}
+              : 'Once the latest database migration is applied, live peer study rooms and battles created by members will appear here.'}
           </p>
           <button
             type="button"

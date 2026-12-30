@@ -1,16 +1,16 @@
 import { create } from 'zustand';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import {
+  fetchPeerConnections,
   isQueryableUserUuid,
+  respondToPeerRequest,
   sanitizeFilterIds,
+  sendPeerRequest,
   supabase,
   type PeerConnection,
 } from '../lib/supabase';
 import { resolveMediaUrl } from '../lib/scholarMedia';
-import {
-  filterDiscoverablePeerRows,
-  normalizePeerDiscoveryQuery,
-} from '../utils/fileTypes';
+import { normalizePeerDiscoveryQuery } from '../utils/fileTypes';
 
 export interface PeerProfile {
   id: string;
@@ -74,6 +74,7 @@ interface PeerActions {
   sendRequestById: (peerId: string) => Promise<PeerConnection | null>;
   acceptRequest: (requestId: string) => Promise<void>;
   declineRequest: (requestId: string) => Promise<void>;
+  cancelRequest: (peerId: string) => Promise<void>;
   removePeer: (peerId: string) => Promise<void>;
   isAcceptedPeer: (targetUserId: string) => boolean;
   startRealtime: () => Promise<void>;
@@ -81,8 +82,7 @@ interface PeerActions {
 }
 
 const MAX_RETRIES = 3;
-export const DISCOVERABLE_LIMIT = 24;
-const PEER_CONNECTION_SELECT = 'id, requester_id, addressee_id, status, created_at, updated_at';
+export const DISCOVERABLE_LIMIT = 50;
 const PROFILE_EXTENDED_SELECT =
   'id, username, full_name, avatar_url, role, is_admin, institution_name, program_name, qualifications, lecturer_verified, is_marketplace_player';
 const PROFILE_BASE_SELECT =
@@ -104,13 +104,25 @@ function isMissingColumnError(
   );
 }
 
-function isMissingPeerTableError(
-  err: { code?: string | null; message?: string | null } | null | undefined
-): boolean {
-  if (!err) return false;
-  if (err.code === '42P01' || err.code === 'PGRST205') return true;
-  const msg = String(err.message ?? '').toLowerCase();
-  return msg.includes('does not exist') || msg.includes('could not find the table');
+function filterAllDirectoryRows(
+  rows: ReadonlyArray<RawProfileRow>,
+  currentUserId: string,
+  cleanQuery: string
+): RawProfileRow[] {
+  return rows.filter((row) => {
+    if (!row?.id || row.id === currentUserId) return false;
+    if (!cleanQuery) return true;
+    const haystack = [
+      row.full_name ?? '',
+      row.username ?? '',
+      row.institution_name ?? '',
+      row.program_name ?? '',
+      row.role ?? '',
+    ]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(cleanQuery);
+  });
 }
 
 async function mapProfileRowsToPeerProfiles(
@@ -167,8 +179,7 @@ async function fetchDiscoverableRows(
       .from('profiles')
       .select(selectCols)
       .neq('id', userId)
-      .or('role.is.null,role.neq.admin')
-      .order('username', { ascending: true, nullsFirst: false })
+      .order('full_name', { ascending: true, nullsFirst: false })
       .range(safeOffset, safeOffset + DISCOVERABLE_LIMIT);
 
     if (cleanQuery) {
@@ -262,32 +273,9 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
 
     set({ loading: true });
     try {
-      const { data: connRows, error: connErr } = await supabase
-        .from('peer_connections')
-        .select(PEER_CONNECTION_SELECT)
-        .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`)
-        .order('updated_at', { ascending: false });
-
-      if (connErr) {
-        if (isMissingPeerTableError(connErr)) {
-          if (get().currentUserId === userId) {
-            set({
-              connections: [],
-              peers: [],
-              incomingRequests: [],
-              sentRequestIds: [],
-              lastError: null,
-            });
-            await get().refreshDiscoverable();
-          }
-          return;
-        }
-        throw connErr;
-      }
-
+      const allConnections = await fetchPeerConnections(userId);
       if (get().currentUserId !== userId) return;
 
-      const allConnections = (connRows ?? []) as PeerConnection[];
       const acceptedRows = allConnections.filter((r) => r.status === 'accepted');
       const incomingRows = allConnections.filter(
         (r) => r.status === 'pending' && r.addressee_id === userId
@@ -310,25 +298,15 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
       if (profileIds.length > 0) {
         const { data: profiles, error: profErr } = await supabase
           .from('profiles')
-          .select('id, username, avatar_url')
+          .select('id, username, full_name, avatar_url, role, institution_name, program_name, qualifications, lecturer_verified')
           .in('id', profileIds);
 
         if (profErr) throw profErr;
 
-        await Promise.all(
-          ((profiles ?? []) as Array<{
-            id: string;
-            username?: string | null;
-            avatar_url?: string | null;
-          }>).map(async (p) => {
-            const avatarUrl = await resolveMediaUrl(p.avatar_url);
-            profileMap.set(p.id, {
-              id: p.id,
-              username: (p.username ?? '').trim() || 'scholar',
-              avatarUrl,
-            });
-          })
-        );
+        const mapped = await mapProfileRowsToPeerProfiles((profiles ?? []) as RawProfileRow[]);
+        for (const p of mapped) {
+          profileMap.set(p.id, p);
+        }
       }
 
       if (get().currentUserId !== userId) return;
@@ -352,7 +330,7 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
         lastError: null,
       });
 
-      await get().refreshDiscoverable();
+      await get().refreshDiscoverable(get().discoverableQuery);
     } catch (err) {
       if (get().currentUserId === userId) {
         set({
@@ -384,26 +362,20 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
         fetchDiscoverableRows(userId, clean, 0),
         supabase
           .from('marketplace_profiles')
-          .select('user_id, is_active')
-          .eq('is_active', true),
+          .select('id, is_marketplace_player')
+          .eq('is_marketplace_player', true),
       ]);
 
       if (reqId !== discoverableRequestId || get().currentUserId !== userId) return;
 
       const marketplaceUserIds = new Set<string>();
       if (!marketplaceRes.error && marketplaceRes.data) {
-        for (const row of marketplaceRes.data as Array<{ user_id?: string | null }>) {
-          if (row.user_id) marketplaceUserIds.add(String(row.user_id));
+        for (const row of marketplaceRes.data as Array<{ id?: string | null }>) {
+          if (row.id) marketplaceUserIds.add(String(row.id));
         }
       }
 
-      const excluded = new Set<string>([
-        ...get().peers.map((p) => p.id),
-        ...get().incomingRequests.map((r) => r.from.id),
-        ...get().sentRequestIds,
-      ]);
-
-      const filtered = filterDiscoverablePeerRows(page.rows, userId, excluded, clean);
+      const filtered = filterAllDirectoryRows(page.rows, userId, clean);
       const results = await mapProfileRowsToPeerProfiles(filtered, marketplaceUserIds);
 
       if (reqId !== discoverableRequestId || get().currentUserId !== userId) return;
@@ -415,7 +387,7 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
     } catch (err) {
       if (reqId === discoverableRequestId && get().currentUserId === userId) {
         set({
-          lastError: err instanceof Error ? err.message : 'Unable to load discoverable users',
+          lastError: err instanceof Error ? err.message : 'Unable to load directory members',
         });
       }
     } finally {
@@ -442,27 +414,21 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
         fetchDiscoverableRows(userId, clean, nextOffset),
         supabase
           .from('marketplace_profiles')
-          .select('user_id, is_active')
-          .eq('is_active', true),
+          .select('id, is_marketplace_player')
+          .eq('is_marketplace_player', true),
       ]);
 
       if (reqId !== discoverableRequestId || get().currentUserId !== userId) return;
 
       const marketplaceUserIds = new Set<string>();
       if (!marketplaceRes.error && marketplaceRes.data) {
-        for (const row of marketplaceRes.data as Array<{ user_id?: string | null }>) {
-          if (row.user_id) marketplaceUserIds.add(String(row.user_id));
+        for (const row of marketplaceRes.data as Array<{ id?: string | null }>) {
+          if (row.id) marketplaceUserIds.add(String(row.id));
         }
       }
 
       const existingIds = new Set(get().discoverableUsers.map((u) => u.id));
-      const excluded = new Set<string>([
-        ...get().peers.map((p) => p.id),
-        ...get().incomingRequests.map((r) => r.from.id),
-        ...get().sentRequestIds,
-      ]);
-
-      const filtered = filterDiscoverablePeerRows(page.rows, userId, excluded, clean);
+      const filtered = filterAllDirectoryRows(page.rows, userId, clean);
       const nextResults = (await mapProfileRowsToPeerProfiles(filtered, marketplaceUserIds)).filter(
         (u) => !existingIds.has(u.id)
       );
@@ -476,7 +442,7 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
     } catch (err) {
       if (reqId === discoverableRequestId && get().currentUserId === userId) {
         set({
-          lastError: err instanceof Error ? err.message : 'Unable to load more discoverable users',
+          lastError: err instanceof Error ? err.message : 'Unable to load more members',
         });
       }
     } finally {
@@ -502,7 +468,6 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
     }
     if (targetId === userId) return null;
 
-    const nowIso = new Date().toISOString();
     const existing = get().connections.find(
       (c) =>
         (c.requester_id === userId && c.addressee_id === targetId) ||
@@ -510,46 +475,31 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
     );
 
     if (existing?.status === 'accepted' || existing?.status === 'pending') {
-      set((s) => ({
-        discoverableUsers: s.discoverableUsers.filter((u) => u.id !== targetId),
-      }));
       return existing;
     }
 
     let saved: PeerConnection | null = null;
     if (existing?.status === 'declined') {
       if (existing.requester_id === userId) {
-        const { data, error } = await supabase
+        saved = await respondToPeerRequest(existing.id, 'accepted').catch(() => null);
+        // Reset back to pending explicitly when re-requesting
+        const nowIso = new Date().toISOString();
+        const upd = await supabase
           .from('peer_connections')
           .update({ status: 'pending', updated_at: nowIso })
           .eq('id', existing.id)
-          .eq('requester_id', userId)
-          .select(PEER_CONNECTION_SELECT)
-          .single();
-        if (error) throw error;
-        saved = data as PeerConnection;
+          .select('id, requester_id, addressee_id, status, created_at, updated_at')
+          .maybeSingle();
+        if (!upd.error && upd.data) {
+          saved = upd.data as PeerConnection;
+        }
       } else {
-        const { error: delErr } = await supabase
-          .from('peer_connections')
-          .delete()
-          .eq('id', existing.id);
-        if (delErr) throw delErr;
+        await supabase.from('peer_connections').delete().eq('id', existing.id);
       }
     }
 
     if (!saved) {
-      const { data, error } = await supabase
-        .from('peer_connections')
-        .insert({
-          requester_id: userId,
-          addressee_id: targetId,
-          status: 'pending',
-        })
-        .select(PEER_CONNECTION_SELECT)
-        .single();
-
-      if (error) throw error;
-      saved = data as PeerConnection;
+      saved = await sendPeerRequest(userId, targetId);
     }
 
     if (get().currentUserId === userId && saved) {
@@ -559,7 +509,6 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
         sentRequestIds: s.sentRequestIds.includes(targetId)
           ? s.sentRequestIds
           : [...s.sentRequestIds, targetId],
-        discoverableUsers: s.discoverableUsers.filter((u) => u.id !== targetId),
         lastError: null,
       }));
     }
@@ -576,7 +525,6 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
       .from('profiles')
       .select('id')
       .ilike('username', escapeLikePattern(clean))
-      .or('role.is.null,role.neq.admin')
       .maybeSingle();
 
     if (findErr) throw findErr;
@@ -589,13 +537,7 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
     const userId = get().currentUserId;
     if (!userId || !isQueryableUserUuid(userId)) return;
 
-    const { error } = await supabase
-      .from('peer_connections')
-      .update({ status: 'accepted', updated_at: new Date().toISOString() })
-      .eq('id', requestId)
-      .eq('addressee_id', userId);
-
-    if (error) throw error;
+    await respondToPeerRequest(requestId, 'accepted');
     await get().refreshAll();
   },
 
@@ -603,14 +545,12 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
     const userId = get().currentUserId;
     if (!userId || !isQueryableUserUuid(userId)) return;
 
-    const { error } = await supabase
-      .from('peer_connections')
-      .delete()
-      .eq('id', requestId)
-      .eq('addressee_id', userId);
-
-    if (error) throw error;
+    await respondToPeerRequest(requestId, 'declined');
     await get().refreshAll();
+  },
+
+  cancelRequest: async (peerId) => {
+    await get().removePeer(peerId);
   },
 
   removePeer: async (peerId) => {
@@ -618,14 +558,25 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
     const targetId = peerId.trim();
     if (!userId || !isQueryableUserUuid(userId) || !isQueryableUserUuid(targetId)) return;
 
-    const { error } = await supabase
-      .from('peer_connections')
-      .delete()
-      .or(
-        `and(requester_id.eq.${userId},addressee_id.eq.${targetId}),and(requester_id.eq.${targetId},addressee_id.eq.${userId})`
-      );
+    const userA = userId < targetId ? userId : targetId;
+    const userB = userId < targetId ? targetId : userId;
 
-    if (error) throw error;
+    await Promise.allSettled([
+      supabase
+        .from('peer_connections')
+        .delete()
+        .or(
+          `and(requester_id.eq.${userId},addressee_id.eq.${targetId}),and(requester_id.eq.${targetId},addressee_id.eq.${userId})`
+        ),
+      supabase
+        .from('friend_requests')
+        .delete()
+        .or(
+          `and(sender_id.eq.${userId},receiver_id.eq.${targetId}),and(sender_id.eq.${targetId},receiver_id.eq.${userId})`
+        ),
+      supabase.from('friendships').delete().eq('user_a', userA).eq('user_b', userB),
+    ]);
+
     if (get().currentUserId === userId) {
       set((s) => ({
         peers: s.peers.filter((p) => p.id !== targetId),
@@ -639,7 +590,7 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
         ),
         lastError: null,
       }));
-      await get().refreshDiscoverable();
+      await get().refreshDiscoverable(get().discoverableQuery);
     }
   },
 

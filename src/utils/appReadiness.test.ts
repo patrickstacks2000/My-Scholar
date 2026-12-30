@@ -3,6 +3,10 @@ import test from 'node:test';
 import { parseAuthAndDeepLinkUrl } from './deepLinkAuth.ts';
 import { classifyPaymentReceiptState } from './subscription.ts';
 import { isHeicOrHeifFile, resolveImageUploadContentType } from './imageUpload.ts';
+import {
+  buildPaymentReceiptSummary,
+  isPaymentSettledForReceipt,
+} from './paymentReceipt.ts';
 import { AVATAR_ACCEPT_STRING } from '../components/avatar/types.ts';
 
 test('parseAuthAndDeepLinkUrl routes PKCE magic-link ?code= away from ResetPasswordView', () => {
@@ -86,6 +90,18 @@ test('classifyPaymentReceiptState handles pending, verified, expired, revoked, a
   );
   assert.equal(activeSub.state, 'verified');
   assert.equal(activeSub.auditNote, 'Airtel Money SMS verified');
+
+  const stackedSub = classifyPaymentReceiptState(
+    {
+      status: 'approved',
+      verification_status: 'verified',
+      payment_category: 'subscription',
+      verified_at: '2026-11-01T00:00:00Z',
+      entitlement_expires_at: '2027-01-15T00:00:00Z',
+    },
+    now
+  );
+  assert.equal(stackedSub.state, 'verified');
 });
 
 test('imageUpload helpers detect HEIC/HEIF and resolve fallback MIME types', () => {
@@ -101,3 +117,79 @@ test('imageUpload helpers detect HEIC/HEIF and resolve fallback MIME types', () 
   assert.match(AVATAR_ACCEPT_STRING, /\.heic/i);
   assert.match(AVATAR_ACCEPT_STRING, /\.heif/i);
 });
+
+test('paymentReceipt allows receipt emission only on settled payments and never on pending/revoked', () => {
+  assert.equal(
+    isPaymentSettledForReceipt({ status: 'pending', verification_status: 'pending_verification' }),
+    false
+  );
+  assert.equal(
+    isPaymentSettledForReceipt({ status: 'rejected', verification_status: 'rejected' }),
+    false
+  );
+  assert.equal(
+    isPaymentSettledForReceipt({ status: 'refunded', verification_status: 'verified' }),
+    false
+  );
+  assert.equal(
+    isPaymentSettledForReceipt({ status: 'approved', verification_status: 'verified' }),
+    true
+  );
+  assert.equal(
+    isPaymentSettledForReceipt({ status: 'completed', verification_status: 'verified' }),
+    true
+  );
+});
+
+test('buildPaymentReceiptSummary renders 30 days / stacked expiry and item IDs accurately', () => {
+  const stackedReceipt = buildPaymentReceiptSummary({
+    id: 'pay-sub-1',
+    item_type: 'subscription',
+    item_key: 'monthly',
+    amount_zmw: 30,
+    payment_reference: 'AIRTEL-SUB-001',
+    status: 'approved',
+    verification_status: 'verified',
+    verified_at: '2026-12-28T08:00:00Z',
+    entitlement_expires_at: '2027-02-11T08:00:00Z',
+    receipt_sent_at: '2026-12-28T08:00:05Z',
+    receipt_provider_id: 're_abc123',
+  });
+  assert.equal(stackedReceipt.isSettled, true);
+  assert.equal(stackedReceipt.isStackedExpiry, true);
+  assert.equal(stackedReceipt.isReceiptSent, true);
+  assert.match(stackedReceipt.accessSummary, /30 days added/);
+  assert.match(stackedReceipt.accessSummary, /stacked expiry/);
+
+  const courseReceipt = buildPaymentReceiptSummary({
+    id: 'pay-course-1',
+    item_type: 'short_course',
+    item_key: 'sc-zambia-tax-101',
+    amount_zmw: 150,
+    payment_reference: 'AIRTEL-SC-778',
+    status: 'completed',
+    verification_status: 'verified',
+  });
+  assert.equal(courseReceipt.itemType, 'short_course');
+  assert.equal(courseReceipt.itemKey, 'sc-zambia-tax-101');
+  assert.match(courseReceipt.accessSummary, /Short Course ID: sc-zambia-tax-101/);
+  assert.ok(
+    courseReceipt.summaryRows.some(
+      (r) => r.label === 'Purchased Item ID' && r.value === 'sc-zambia-tax-101'
+    )
+  );
+
+  const paperReceipt = buildPaymentReceiptSummary({
+    id: 'pay-paper-1',
+    payment_category: 'paid_material',
+    resource_id: 'paper-cpa-2025-dec',
+    amount_zmw: 25,
+    reference_code: 'AIRTEL-PAP-902',
+    status: 'approved',
+    verification_status: 'verified',
+  });
+  assert.equal(paperReceipt.itemType, 'paid_material');
+  assert.equal(paperReceipt.itemKey, 'paper-cpa-2025-dec');
+  assert.match(paperReceipt.accessSummary, /Paper \/ Material ID: paper-cpa-2025-dec/);
+});
+

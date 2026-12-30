@@ -18,6 +18,7 @@ import {
   type ResourceSourceType,
   type UserRole,
 } from '../utils/academic';
+import { mergeCatalogShortCourses } from '../utils/shortCourseCatalog25.ts';
 import {
   getPlanOption,
   type GeneralPaymentRequest,
@@ -26,6 +27,13 @@ import {
   type SubscriptionPlanId,
 } from '../utils/subscription';
 import {
+  isStrictUuid,
+  type CheckoutBillingMode,
+  type TypedCheckoutItemType,
+} from '../utils/paymentCheckout';
+import {
+  getSubscriptionDurationDays,
+  isSubscriptionPaymentRecord,
   isValidPaymentAmountZmw,
   MAX_PAYMENT_AMOUNT_ZMW,
   normalizePaymentMethod,
@@ -2745,17 +2753,222 @@ export async function upgradeSubscriptionViaPayment(params: {
   };
 }
 
+export interface TypedCheckoutTargetItem {
+  id: string;
+  title: string;
+  subtitle: string | null;
+  priceZmw: number;
+}
+
+export interface TypedCheckoutCatalog {
+  courses: TypedCheckoutTargetItem[];
+  shortCourses: TypedCheckoutTargetItem[];
+  papers: TypedCheckoutTargetItem[];
+}
+
+export async function fetchTypedCheckoutTargets(): Promise<TypedCheckoutCatalog> {
+  const [coursesRes, lecturerCoursesRes, shortCoursesRes, resourcesRes] = await Promise.all([
+    supabase
+      .from('courses')
+      .select('id, title, code, price_zmw')
+      .order('title', { ascending: true })
+      .limit(100),
+    supabase
+      .from('lecturer_courses')
+      .select('id, course_code, course_title')
+      .order('course_code', { ascending: true })
+      .limit(100),
+    supabase
+      .from('short_courses')
+      .select('id, title, course_code, price_zmw')
+      .order('title', { ascending: true })
+      .limit(100),
+    supabase
+      .from('resources')
+      .select('id, title, course_code, category, price_zmw, is_paid')
+      .order('created_at', { ascending: false })
+      .limit(120),
+  ]);
+
+  const coursesMap = new Map<string, TypedCheckoutTargetItem>();
+  if (!coursesRes.error && Array.isArray(coursesRes.data)) {
+    for (const row of coursesRes.data as Array<{
+      id?: string;
+      title?: string | null;
+      code?: string | null;
+      price_zmw?: number | null;
+    }>) {
+      if (row.id && isStrictUuid(row.id)) {
+        coursesMap.set(row.id, {
+          id: row.id,
+          title: (row.title || row.code || 'Course').trim(),
+          subtitle: row.code ? String(row.code).trim() : null,
+          priceZmw: Number(row.price_zmw) > 0 ? Number(row.price_zmw) : 30,
+        });
+      }
+    }
+  }
+  if (!lecturerCoursesRes.error && Array.isArray(lecturerCoursesRes.data)) {
+    for (const row of lecturerCoursesRes.data as Array<{
+      id?: string;
+      course_code?: string | null;
+      course_title?: string | null;
+    }>) {
+      if (row.id && isStrictUuid(row.id) && !coursesMap.has(row.id)) {
+        coursesMap.set(row.id, {
+          id: row.id,
+          title: (row.course_title || row.course_code || 'Lecturer Course').trim(),
+          subtitle: row.course_code ? String(row.course_code).trim() : null,
+          priceZmw: 30,
+        });
+      }
+    }
+  }
+
+  const shortCourses: TypedCheckoutTargetItem[] = [];
+  if (!shortCoursesRes.error && Array.isArray(shortCoursesRes.data)) {
+    for (const row of shortCoursesRes.data as Array<{
+      id?: string;
+      title?: string | null;
+      course_code?: string | null;
+      price_zmw?: number | null;
+    }>) {
+      if (row.id && isStrictUuid(row.id)) {
+        shortCourses.push({
+          id: row.id,
+          title: (row.title || row.course_code || 'Short Course').trim(),
+          subtitle: row.course_code ? String(row.course_code).trim() : null,
+          priceZmw: Number(row.price_zmw) > 0 ? Number(row.price_zmw) : 45,
+        });
+      }
+    }
+  }
+
+  const papers: TypedCheckoutTargetItem[] = [];
+  if (!resourcesRes.error && Array.isArray(resourcesRes.data)) {
+    const rawPapers = resourcesRes.data as Array<{
+      id?: string;
+      title?: string | null;
+      course_code?: string | null;
+      category?: string | null;
+      price_zmw?: number | null;
+      is_paid?: boolean | null;
+    }>;
+    const paidFirst = [
+      ...rawPapers.filter((r) => r.is_paid === true || (Number(r.price_zmw) || 0) > 0),
+      ...rawPapers.filter((r) => r.is_paid !== true && !(Number(r.price_zmw) > 0)),
+    ];
+    for (const row of paidFirst) {
+      if (row.id && isStrictUuid(row.id)) {
+        papers.push({
+          id: row.id,
+          title: (row.title || 'Past Paper / Material').trim(),
+          subtitle:
+            [row.course_code, row.category].filter(Boolean).join(' · ') || null,
+          priceZmw: Number(row.price_zmw) > 0 ? Number(row.price_zmw) : 15,
+        });
+      }
+    }
+  }
+
+  return {
+    courses: Array.from(coursesMap.values()),
+    shortCourses,
+    papers,
+  };
+}
+
+export async function checkActiveEntitlementLedger(
+  userId: string,
+  itemKey: string
+): Promise<{ active: boolean; expiresAt: string | null }> {
+  const cleanUserId = String(userId ?? '').trim();
+  const cleanKey = String(itemKey ?? '').trim();
+  if (!cleanUserId || !cleanKey) return { active: false, expiresAt: null };
+
+  const nowMs = Date.now();
+  const { data: ledgerRows, error: ledgerErr } = await supabase
+    .from('entitlement_ledger')
+    .select('id, status, expires_at')
+    .eq('user_id', cleanUserId)
+    .eq('item_key', cleanKey)
+    .eq('status', 'active')
+    .limit(5);
+
+  if (!ledgerErr && Array.isArray(ledgerRows)) {
+    for (const row of ledgerRows as Array<{ expires_at?: string | null }>) {
+      if (!row.expires_at) {
+        return { active: true, expiresAt: null };
+      }
+      const expMs = Date.parse(String(row.expires_at));
+      if (Number.isFinite(expMs) && expMs > nowMs) {
+        return { active: true, expiresAt: String(row.expires_at) };
+      }
+    }
+    return { active: false, expiresAt: null };
+  }
+
+  // Fallback when entitlement_ledger migration has not been applied yet: inspect user_entitlements / profiles
+  const colonIdx = cleanKey.indexOf(':');
+  const keyType = colonIdx > 0 ? cleanKey.slice(0, colonIdx) : cleanKey;
+  const keyTarget = colonIdx > 0 ? cleanKey.slice(colonIdx + 1) : '';
+  const entType =
+    keyType === 'paper' ? 'paid_material' : keyType;
+  const entResource =
+    keyType === 'subscription' ? 'monthly' : keyTarget;
+
+  const activeEnts = await fetchActiveUserEntitlements(cleanUserId);
+  if (Array.isArray(activeEnts)) {
+    const match = activeEnts.find((e) => {
+      const t = String(e.entitlement_type ?? '').trim().toLowerCase();
+      const rid = String(e.resource_id ?? '').trim();
+      if (keyType === 'subscription') {
+        return t === 'subscription';
+      }
+      return t === entType && rid === entResource;
+    });
+    if (match) {
+      return {
+        active: true,
+        expiresAt: match.expires_at ? String(match.expires_at) : null,
+      };
+    }
+  }
+
+  if (keyType === 'subscription') {
+    const prof = await fetchProfile(cleanUserId);
+    const subMs = prof?.subscription_ends_at ? Date.parse(String(prof.subscription_ends_at)) : NaN;
+    if (
+      prof &&
+      prof.subscription_status !== 'revoked' &&
+      isPaidSubscriptionTier(prof.subscription_tier) &&
+      Number.isFinite(subMs) &&
+      subMs > nowMs
+    ) {
+      return { active: true, expiresAt: prof.subscription_ends_at ?? null };
+    }
+  }
+
+  return { active: false, expiresAt: null };
+}
+
 export async function submitGeneralPaymentRequest(params: {
   amountZmw: number;
   paymentPurpose: string;
   paymentCategory?: PaymentCategory;
   paymentType?: PaymentCategory;
+  itemType?: TypedCheckoutItemType;
+  itemKey?: string;
+  billingMode?: CheckoutBillingMode;
+  periods?: number;
   referenceCode?: string;
   plan?: string;
   payerPhone?: string;
   resourceId?: string | null;
   resourceType?: string | null;
   courseId?: string | null;
+  shortCourseId?: string | null;
+  paperId?: string | null;
   enrollmentId?: string | null;
   lecturerId?: string | null;
   targetTitle?: string | null;
@@ -2774,7 +2987,7 @@ export async function submitGeneralPaymentRequest(params: {
   const resolvedPlan = normalizePaymentPlan(
     resolvedCategory === 'short_course'
       ? 'short_course'
-      : resolvedCategory === 'paid_material'
+      : resolvedCategory === 'paid_material' || resolvedCategory === 'paper'
         ? 'paid_material'
         : params.plan?.trim() ||
           (resolvedCategory === 'subscription' ? 'subscription' : resolvedCategory),
@@ -2792,12 +3005,22 @@ export async function submitGeneralPaymentRequest(params: {
       payment_purpose: params.paymentPurpose.trim(),
       payment_category: resolvedCategory,
       payment_type: resolvedCategory,
+      item_type: params.itemType,
+      item_key: params.itemKey?.trim() || undefined,
+      billing_mode: params.billingMode ?? 'standard',
+      periods: params.periods ?? 1,
       reference_code: cleanRef,
       plan: resolvedPlan,
       payer_phone: params.payerPhone?.trim() || undefined,
       resource_type: params.resourceType?.trim() || undefined,
       resource_id: params.resourceId?.trim() || undefined,
-      course_id: params.courseId?.trim() || undefined,
+      course_id: params.courseId ? params.courseId.trim() : params.courseId === null ? null : undefined,
+      short_course_id: params.shortCourseId
+        ? params.shortCourseId.trim()
+        : params.shortCourseId === null
+          ? null
+          : undefined,
+      paper_id: params.paperId ? params.paperId.trim() : params.paperId === null ? null : undefined,
       enrollment_id: params.enrollmentId?.trim() || undefined,
       lecturer_id: params.lecturerId?.trim() || undefined,
       target_title: params.targetTitle?.trim() || undefined,
@@ -2859,6 +3082,50 @@ export async function fetchLecturerDirectoryData(): Promise<{
   ]);
 
   if (lectResult.error) {
+    const isPermissionDenied =
+      lectResult.error.code === '42501' ||
+      /permission denied for function is_admin/i.test(String(lectResult.error.message ?? ''));
+    if (isPermissionDenied) {
+      try {
+        const res = await fetch('/api/tuition/lecturers');
+        if (res.ok) {
+          const payload = (await res.json()) as { lecturers?: Array<Record<string, unknown>> };
+          const mappedLecturers = (payload.lecturers ?? []).map(
+            (row) =>
+              ({
+                ...row,
+                id: String(row.id ?? ''),
+                username: String(row.username ?? ''),
+                role: 'lecturer',
+                onboarding_completed: true,
+                full_name: (row.full_name as string | null) ?? null,
+                correspondence_email: null,
+                phone_number: null,
+                institution_id: (row.institution_id as string | null) ?? null,
+                institution_name: (row.institution_name as string | null) ?? null,
+                is_self_employed: Boolean(row.is_self_employed),
+                program_id: (row.program_id as string | null) ?? null,
+                year_of_study: (row.year_of_study as number | null) ?? null,
+                subscription_tier: (row.subscription_tier as Profile['subscription_tier']) ?? 'tier_2',
+                lecturer_verified: true,
+                verification_status: 'approved',
+                is_suspended: false,
+                session_duration_mins: Number(row.session_duration_mins ?? 60) || 60,
+                session_rate_zmw:
+                  row.session_rate_zmw !== null && row.session_rate_zmw !== undefined
+                    ? Number(row.session_rate_zmw)
+                    : null,
+              }) as Profile
+          );
+          return {
+            lecturers: mappedLecturers,
+            courses: courseResult.error ? [] : ((courseResult.data ?? []) as LecturerCourse[]),
+          };
+        }
+      } catch {
+        // Fall through and log original error below
+      }
+    }
     logSupabaseError('profiles', 'select_verified_lecturers', lectResult.error);
     throw new Error(`Failed to load lecturers: ${lectResult.error.message}`);
   }
@@ -3750,16 +4017,41 @@ export async function fetchShortCourses(options?: {
     'short_courses:catalog',
     2 * 60_000,
     async () => {
+      let dbCourses: ShortCourse[] = [];
       const { data, error } = await supabase
         .from('short_courses')
         .select(SHORT_COURSE_SELECT)
         .order('created_at', { ascending: false });
 
-      if (error) {
+      if (!error && Array.isArray(data)) {
+        dbCourses = data as unknown as ShortCourse[];
+      }
+
+      // Fallback to authenticated server route when direct query fails or returns empty
+      try {
+        const rawToken = await getSupabaseAccessToken().catch(() => null);
+        const jwt = rawToken && rawToken.split('.').length === 3 ? rawToken : null;
+        if (jwt) {
+          const res = await fetch('/api/short-courses', {
+            headers: { Authorization: `Bearer ${jwt}` },
+          });
+          if (res.ok) {
+            const payload = (await res.json()) as { courses?: ShortCourse[] };
+            if (Array.isArray(payload.courses) && payload.courses.length > dbCourses.length) {
+              dbCourses = payload.courses;
+            }
+          }
+        }
+      } catch {
+        // Fall through
+      }
+
+      if (error && dbCourses.length === 0) {
         logSupabaseError('short_courses', 'select', error);
         throw new Error(`Failed to load short courses: ${error.message}`);
       }
-      return (data ?? []) as unknown as ShortCourse[];
+
+      return mergeCatalogShortCourses(dbCourses);
     },
     options
   );
@@ -4087,6 +4379,7 @@ export interface AdminPaymentRecord {
 
 export interface AdminOverviewPayload {
   usingServiceRole: boolean;
+  warnings?: string[];
   counts: {
     totalStudents: number;
     totalLecturers: number;
@@ -4683,27 +4976,6 @@ export function clearFlaggedSocialPost(postId: string): FlaggedSocialPostReport[
   return next;
 }
 
-const LOCAL_STORAGE_REACTIONS_KEY = 'myscholar_social_reactions';
-
-function getLocalReactions(): Array<{ id: string; post_id: string; user_id: string; reaction_type: string }> {
-  try {
-    if (typeof window === 'undefined') return [];
-    const raw = localStorage.getItem(LOCAL_STORAGE_REACTIONS_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveLocalReactions(items: Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>) {
-  try {
-    if (typeof window === 'undefined') return;
-    localStorage.setItem(LOCAL_STORAGE_REACTIONS_KEY, JSON.stringify(items));
-  } catch {
-    // ignore
-  }
-}
-
 export async function fetchSocialPosts(options?: {
   limit?: number;
   beforeCreatedAt?: string | null;
@@ -4769,31 +5041,17 @@ export async function fetchSocialPosts(options?: {
     );
   }
 
-  let reactionsMap = new Map<string, Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>>();
+  const reactionsMap = new Map<string, Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>>();
   if (postIds.length > 0) {
-    try {
-      const { data: reactionRows, error: reactionError } = await supabase
-        .from('social_post_reactions')
-        .select('id, post_id, user_id, reaction_type')
-        .in('post_id', postIds);
+    const { data: reactionRows, error: reactionError } = await supabase
+      .from('social_post_reactions')
+      .select('id, post_id, user_id, reaction_type')
+      .in('post_id', postIds);
 
-      if (!reactionError && reactionRows) {
-        for (const r of reactionRows as Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>) {
-          const list = reactionsMap.get(r.post_id) ?? [];
-          list.push(r);
-          reactionsMap.set(r.post_id, list);
-        }
-      } else {
-        const local = getLocalReactions();
-        for (const r of local) {
-          const list = reactionsMap.get(r.post_id) ?? [];
-          list.push(r);
-          reactionsMap.set(r.post_id, list);
-        }
-      }
-    } catch {
-      const local = getLocalReactions();
-      for (const r of local) {
+    if (reactionError) {
+      logSupabaseError('social_post_reactions', 'select', reactionError);
+    } else if (reactionRows) {
+      for (const r of reactionRows as Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>) {
         const list = reactionsMap.get(r.post_id) ?? [];
         list.push(r);
         reactionsMap.set(r.post_id, list);
@@ -4813,69 +5071,53 @@ export async function toggleSocialPostReaction(params: {
   userId: string;
   reactionType: string;
 }): Promise<Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>> {
-  try {
-    const { data: existing, error: findError } = await supabase
-      .from('social_post_reactions')
-      .select('id')
-      .eq('post_id', params.postId)
-      .eq('user_id', params.userId)
-      .eq('reaction_type', params.reactionType)
-      .maybeSingle();
+  const { data: existing, error: findError } = await supabase
+    .from('social_post_reactions')
+    .select('id')
+    .eq('post_id', params.postId)
+    .eq('user_id', params.userId)
+    .eq('reaction_type', params.reactionType)
+    .maybeSingle();
 
-    if (!findError) {
-      if (existing) {
-        await supabase
-          .from('social_post_reactions')
-          .delete()
-          .eq('id', existing.id);
-      } else {
-        await supabase
-          .from('social_post_reactions')
-          .insert({
-            post_id: params.postId,
-            user_id: params.userId,
-            reaction_type: params.reactionType,
-          });
-      }
-
-      const { data: allReactions, error: fetchError } = await supabase
-        .from('social_post_reactions')
-        .select('id, post_id, user_id, reaction_type')
-        .eq('post_id', params.postId);
-
-      if (!fetchError && allReactions) {
-        return allReactions as Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>;
-      }
-    }
-  } catch {
-    // fall through to local fallback
+  if (findError) {
+    logSupabaseError('social_post_reactions', 'select_existing', findError);
+    throw new Error(`Unable to update reaction: ${findError.message}`);
   }
 
-  // Fallback storage when table is not yet provisioned in schema
-  const local = getLocalReactions();
-  const existingIndex = local.findIndex(
-    (r) =>
-      r.post_id === params.postId &&
-      r.user_id === params.userId &&
-      r.reaction_type === params.reactionType
-  );
-
-  let updatedList: Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>;
-  if (existingIndex >= 0) {
-    updatedList = local.filter((_, idx) => idx !== existingIndex);
+  if (existing) {
+    const { error: delError } = await supabase
+      .from('social_post_reactions')
+      .delete()
+      .eq('id', existing.id);
+    if (delError) {
+      logSupabaseError('social_post_reactions', 'delete', delError);
+      throw new Error(`Unable to remove reaction: ${delError.message}`);
+    }
   } else {
-    updatedList = [
-      ...local,
-      {
-        id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    const { error: insError } = await supabase
+      .from('social_post_reactions')
+      .insert({
         post_id: params.postId,
         user_id: params.userId,
         reaction_type: params.reactionType,
-      },
-    ];
+      });
+    if (insError) {
+      logSupabaseError('social_post_reactions', 'insert', insError);
+      throw new Error(`Unable to add reaction: ${insError.message}`);
+    }
   }
-  saveLocalReactions(updatedList);
-  return updatedList.filter((r) => r.post_id === params.postId);
+
+  const { data: allReactions, error: fetchError } = await supabase
+    .from('social_post_reactions')
+    .select('id, post_id, user_id, reaction_type')
+    .eq('post_id', params.postId);
+
+  if (fetchError) {
+    logSupabaseError('social_post_reactions', 'select_after_toggle', fetchError);
+    throw new Error(`Unable to refresh reactions: ${fetchError.message}`);
+  }
+
+  return (allReactions ?? []) as Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>;
 }
 
 export async function createSocialPost(params: {
@@ -5259,7 +5501,7 @@ export async function requestOwnAccountDeletion(params: {
     return {
       deletedImmediately: false,
       message:
-        'Automated instant deletion is unavailable for this session. Send your pre-filled deletion request to axiomyouthfoundation@gmail.com and it will be processed within 21 days.',
+        'Automated instant deletion is unavailable for this session. Send your pre-filled deletion request to myscholarsupport@axiomtech.run.place and it will be processed within 21 days.',
       mailtoUrl,
     };
   }
@@ -5288,7 +5530,7 @@ export async function requestOwnAccountDeletion(params: {
       message:
         payload.message ||
         payload.error ||
-        'Automated instant deletion is unavailable right now. Send your pre-filled deletion request to axiomyouthfoundation@gmail.com and it will be processed within 21 days.',
+        'Automated instant deletion is unavailable right now. Send your pre-filled deletion request to myscholarsupport@axiomtech.run.place and it will be processed within 21 days.',
       mailtoUrl,
     };
   }
@@ -5312,7 +5554,7 @@ export async function requestOwnAccountDeletion(params: {
     deletedImmediately: false,
     message:
       payload.message ||
-      'Your account deletion request is ready to send to axiomyouthfoundation@gmail.com. Requests are processed within 21 days under Zambia’s Data Protection Act.',
+      'Your account deletion request is ready to send to myscholarsupport@axiomtech.run.place. Requests are processed within 21 days under Zambia’s Data Protection Act.',
     mailtoUrl,
   };
 }
@@ -5673,148 +5915,343 @@ async function resolveActiveProfileOrSubscriptionFallback(
   > & { subscription_status?: Profile['subscription_status'] },
   baseState: UserAccessState
 ): Promise<UserAccessState> {
-  if (
-    baseState.access_mode === 'full' ||
-    baseState.subscription_status === 'revoked' ||
-    String(profile.subscription_status ?? '').trim().toLowerCase() === 'revoked'
-  ) {
+  if (baseState.access_mode === 'full') {
     return baseState;
   }
 
-  // Check if user_entitlements actually has any subscription/trial row (including expired/revoked)
+  const nowMs = Date.now();
+  let latestRevokedMs = -Infinity;
+  const revokedPaymentIds = new Set<string>();
+  let hasSubEntitlementRow = false;
+  let hasTrialEntitlementRow = false;
+  let activeTrialExpiresAt: string | null = null;
+
+  // 1. Inspect user_entitlements for subscription/trial rows (checking active grants BEFORE revocations)
   try {
     const subRowsRes = await supabase
       .from('user_entitlements')
-      .select('entitlement_type, status, expires_at')
+      .select('entitlement_type, status, expires_at, revoked_at, updated_at, source_payment_id')
       .eq('user_id', cleanUserId)
       .in('entitlement_type', ['subscription', 'trial']);
 
     if (!subRowsRes.error && Array.isArray(subRowsRes.data) && subRowsRes.data.length > 0) {
-      const hasRevoked = subRowsRes.data.some(
-        (r) => String(r.status ?? '').trim().toLowerCase() === 'revoked'
-      );
-      if (hasRevoked) {
-        return {
-          ...baseState,
-          access_mode: 'payments_only',
-          subscription_status: 'revoked',
-        };
+      let bestActiveSubIso: string | null = null;
+      let bestActiveSubMs = -Infinity;
+
+      for (const r of subRowsRes.data as Array<{
+        entitlement_type?: string | null;
+        status?: string | null;
+        expires_at?: string | null;
+        revoked_at?: string | null;
+        updated_at?: string | null;
+        source_payment_id?: string | null;
+      }>) {
+        const type = String(r.entitlement_type ?? '').trim().toLowerCase();
+        const status = String(r.status ?? '').trim().toLowerCase();
+        const expMs = r.expires_at ? Date.parse(String(r.expires_at)) : NaN;
+
+        if (type === 'subscription') {
+          hasSubEntitlementRow = true;
+          if (status === 'active' && Number.isFinite(expMs) && expMs > nowMs && expMs > bestActiveSubMs) {
+            bestActiveSubMs = expMs;
+            bestActiveSubIso = String(r.expires_at);
+          } else if (status === 'revoked') {
+            const revTs = r.revoked_at || r.updated_at;
+            const revMs = revTs ? Date.parse(String(revTs)) : NaN;
+            if (Number.isFinite(revMs) && revMs > latestRevokedMs) {
+              latestRevokedMs = revMs;
+            } else if (latestRevokedMs === -Infinity) {
+              latestRevokedMs = 0;
+            }
+            if (r.source_payment_id) {
+              revokedPaymentIds.add(String(r.source_payment_id));
+            }
+          }
+        } else if (type === 'trial') {
+          hasTrialEntitlementRow = true;
+          if (status === 'active' && Number.isFinite(expMs) && expMs > nowMs) {
+            if (!activeTrialExpiresAt || expMs > Date.parse(activeTrialExpiresAt)) {
+              activeTrialExpiresAt = String(r.expires_at);
+            }
+          }
+        }
       }
-      // If user_entitlements explicitly manages subscription/trial rows and none are active/future, keep baseState
-      const nowMs = Date.now();
-      const activeSubRow = subRowsRes.data.find(
-        (r) =>
-          String(r.entitlement_type ?? '').trim().toLowerCase() === 'subscription' &&
-          String(r.status ?? '').trim().toLowerCase() === 'active' &&
-          r.expires_at &&
-          Date.parse(String(r.expires_at)) > nowMs
-      );
-      if (activeSubRow?.expires_at) {
+
+      if (bestActiveSubIso) {
         return {
           ...baseState,
           access_mode: 'full',
           subscription_status: 'active',
-          subscription_expires_at: String(activeSubRow.expires_at),
+          subscription_expires_at: bestActiveSubIso,
         };
       }
-      const activeTrialRow = subRowsRes.data.find(
-        (r) =>
-          String(r.entitlement_type ?? '').trim().toLowerCase() === 'trial' &&
-          String(r.status ?? '').trim().toLowerCase() === 'active' &&
-          r.expires_at &&
-          Date.parse(String(r.expires_at)) > nowMs
-      );
-      if (activeTrialRow?.expires_at) {
+    }
+  } catch {
+    // Fall through to ledger/subscriptions/payments/profile checks
+  }
+
+  const isAfterLatestRevoke = (ts: string | null | undefined): boolean => {
+    if (latestRevokedMs === -Infinity) return true;
+    const ms = ts ? Date.parse(String(ts)) : NaN;
+    return Number.isFinite(ms) && ms > latestRevokedMs;
+  };
+
+  // 2. Check entitlement_ledger for an active future subscription grant
+  try {
+    const ledgerRes = await supabase
+      .from('entitlement_ledger')
+      .select('status, expires_at, starts_at, updated_at, source_payment_id')
+      .eq('user_id', cleanUserId)
+      .eq('item_type', 'subscription')
+      .eq('status', 'active')
+      .order('expires_at', { ascending: false })
+      .limit(5);
+    if (!ledgerRes.error && Array.isArray(ledgerRes.data)) {
+      for (const row of ledgerRes.data as Array<{
+        expires_at?: string | null;
+        starts_at?: string | null;
+        updated_at?: string | null;
+        source_payment_id?: string | null;
+      }>) {
+        if (row.source_payment_id && revokedPaymentIds.has(String(row.source_payment_id))) {
+          continue;
+        }
+        const expMs = row.expires_at ? Date.parse(String(row.expires_at)) : NaN;
+        if (
+          Number.isFinite(expMs) &&
+          expMs > nowMs &&
+          isAfterLatestRevoke(row.updated_at ?? row.starts_at)
+        ) {
+          return {
+            ...baseState,
+            access_mode: 'full',
+            subscription_status: 'active',
+            subscription_expires_at: String(row.expires_at),
+          };
+        }
+      }
+    }
+  } catch {
+    // Ignore if entitlement_ledger isn't deployed yet
+  }
+
+  // 3. Check verified non-refunded subscription payments (schema-tolerant; also handles NULL entitlement_expires_at)
+  //    (self-heals split-brain accounts where the official receipt is verified & active)
+  try {
+    const payRes = await supabase
+      .from('payments')
+      .select('*')
+      .eq('user_id', cleanUserId)
+      .order('created_at', { ascending: false })
+      .limit(30);
+    if (!payRes.error && Array.isArray(payRes.data)) {
+      const profSubEndsAt =
+        typeof profile.subscription_ends_at === 'string' ? profile.subscription_ends_at : null;
+      const profSubEndsMs = profSubEndsAt ? Date.parse(profSubEndsAt) : NaN;
+      const isProfRevoked =
+        String(profile.subscription_status ?? '').trim().toLowerCase() === 'revoked';
+      let bestPayExpIso: string | null = null;
+      let bestPayExpMs = -Infinity;
+
+      for (const pay of payRes.data as Array<Record<string, unknown>>) {
+        if (pay.id && revokedPaymentIds.has(String(pay.id))) continue;
+        if (pay.is_refunded === true) continue;
+        const st = String(pay.status ?? '').trim().toLowerCase();
+        const vst = String(pay.verification_status ?? '').trim().toLowerCase();
+        const isRevokedPay =
+          st === 'refunded' || st === 'rejected' || st === 'cancelled' || st === 'chargeback' ||
+          vst === 'refunded' || vst === 'rejected' || vst === 'cancelled' || vst === 'chargeback';
+        const isSettled =
+          st === 'verified' || st === 'approved' || st === 'completed' || vst === 'verified';
+        if (isRevokedPay || !isSettled) continue;
+
+        const meta =
+          pay.metadata && typeof pay.metadata === 'object'
+            ? (pay.metadata as Record<string, unknown>)
+            : {};
+        const iType = String(pay.item_type ?? meta.item_type ?? '').trim().toLowerCase();
+        const iKey = String(pay.item_key ?? meta.item_key ?? '').trim().toLowerCase();
+        const cat = String(pay.payment_category ?? meta.payment_category ?? '').trim().toLowerCase();
+        const payType = String(pay.payment_type ?? '').trim().toLowerCase();
+        const plan = String(pay.plan ?? meta.plan ?? '').trim().toLowerCase();
+        const isSubPay =
+          iType === 'subscription' ||
+          iKey.startsWith('subscription:') ||
+          cat === 'subscription' ||
+          isSubscriptionPaymentRecord({
+            category: cat,
+            paymentType: payType,
+            metaPaymentType: typeof meta.payment_type === 'string' ? meta.payment_type : null,
+            paymentKind: typeof meta.payment_kind === 'string' ? meta.payment_kind : null,
+            plan,
+          });
+        if (!isSubPay) continue;
+
+        const settledAnchor =
+          (typeof pay.verified_at === 'string' && pay.verified_at) ||
+          (typeof pay.reviewed_at === 'string' && pay.reviewed_at) ||
+          (typeof pay.created_at === 'string' && pay.created_at) ||
+          null;
+        if (!isAfterLatestRevoke(settledAnchor)) continue;
+
+        const rawPeriods = Number(pay.periods ?? meta.periods ?? 1);
+        const periods = Number.isFinite(rawPeriods) && rawPeriods >= 1 ? Math.floor(rawPeriods) : 1;
+        const durationDays = getSubscriptionDurationDays(plan || iKey || 'monthly') * periods;
+
+        let effectiveExpIso =
+          (typeof pay.entitlement_expires_at === 'string' && pay.entitlement_expires_at) ||
+          (typeof pay.expires_at === 'string' && pay.expires_at) ||
+          (typeof meta.entitlement_expires_at === 'string' && meta.entitlement_expires_at) ||
+          null;
+
+        if (
+          !effectiveExpIso &&
+          !isProfRevoked &&
+          Number.isFinite(profSubEndsMs) &&
+          profSubEndsMs > nowMs
+        ) {
+          effectiveExpIso = profSubEndsAt;
+        }
+        if (!effectiveExpIso && settledAnchor) {
+          const anchorMs = Date.parse(settledAnchor);
+          if (Number.isFinite(anchorMs)) {
+            effectiveExpIso = new Date(anchorMs + durationDays * 24 * 60 * 60 * 1000).toISOString();
+          }
+        }
+
+        const expMs = effectiveExpIso ? Date.parse(effectiveExpIso) : NaN;
+        if (Number.isFinite(expMs) && expMs > nowMs && expMs > bestPayExpMs) {
+          bestPayExpMs = expMs;
+          bestPayExpIso = effectiveExpIso;
+        }
+      }
+
+      if (bestPayExpIso) {
         return {
           ...baseState,
           access_mode: 'full',
-          subscription_status: 'trial',
-          subscription_expires_at: String(activeTrialRow.expires_at),
+          subscription_status: 'active',
+          subscription_expires_at: bestPayExpIso,
         };
       }
-      return baseState;
     }
   } catch {
-    // Fall through to profile/subscriptions timestamp check if table query fails
+    // Ignore if payments table isn't readable by client
   }
 
-  // No subscription/trial row exists in user_entitlements yet: check fresh profile & subscriptions dates
-  const nowMs = Date.now();
-  let effectiveTier = String(profile.subscription_tier ?? '').trim().toLowerCase();
-  let effectiveStatus = String(profile.subscription_status ?? '').trim().toLowerCase();
-  let effectiveSubEnds = profile.subscription_ends_at ?? null;
-  let effectiveTrialEnds = profile.trial_ends_at ?? null;
-
-  try {
-    const freshProfRes = await supabase
-      .from('profiles')
-      .select('subscription_tier, subscription_status, subscription_ends_at, trial_ends_at')
-      .eq('id', cleanUserId)
-      .maybeSingle();
-    if (!freshProfRes.error && freshProfRes.data) {
-      const fp = freshProfRes.data as {
-        subscription_tier?: string | null;
-        subscription_status?: string | null;
-        subscription_ends_at?: string | null;
-        trial_ends_at?: string | null;
-      };
-      if (fp.subscription_tier) effectiveTier = String(fp.subscription_tier).trim().toLowerCase();
-      if (fp.subscription_status) effectiveStatus = String(fp.subscription_status).trim().toLowerCase();
-      if (fp.subscription_ends_at) effectiveSubEnds = fp.subscription_ends_at;
-      if (fp.trial_ends_at) effectiveTrialEnds = fp.trial_ends_at;
-    }
-  } catch {
-    // Ignore transient profile check failure
-  }
-
-  if (effectiveStatus === 'revoked') {
-    return { ...baseState, access_mode: 'payments_only', subscription_status: 'revoked' };
-  }
-
-  const isPaidTier = isPaidSubscriptionTier(effectiveTier);
-  const subMs = effectiveSubEnds ? Date.parse(effectiveSubEnds) : NaN;
-  if (isPaidTier && Number.isFinite(subMs) && subMs > nowMs) {
-    return {
-      ...baseState,
-      access_mode: 'full',
-      subscription_status: 'active',
-      subscription_expires_at: effectiveSubEnds,
-    };
-  }
-
-  const trialMs = effectiveTrialEnds ? Date.parse(effectiveTrialEnds) : NaN;
-  if (effectiveTier === 'trial' && Number.isFinite(trialMs) && trialMs > nowMs) {
-    return {
-      ...baseState,
-      access_mode: 'full',
-      subscription_status: 'trial',
-      subscription_expires_at: effectiveTrialEnds,
-    };
-  }
-
-  // Last check: active row in public.subscriptions if profiles update trailed behind
+  // 4. Check active row in public.subscriptions if user_entitlements trailed behind
   try {
     const subTableRes = await supabase
       .from('subscriptions')
-      .select('status, expires_at')
+      .select('*')
       .eq('user_id', cleanUserId)
       .eq('status', 'active')
       .order('expires_at', { ascending: false })
       .limit(1)
       .maybeSingle();
-    if (!subTableRes.error && subTableRes.data?.expires_at) {
-      const subRowMs = Date.parse(String(subTableRes.data.expires_at));
-      if (Number.isFinite(subRowMs) && subRowMs > nowMs) {
+    const subRowRecord = (subTableRes.data ?? null) as Record<string, unknown> | null;
+    const subRowExpiresAt =
+      typeof subRowRecord?.expires_at === 'string' ? subRowRecord.expires_at : null;
+    const subRowUpdatedAt =
+      (typeof subRowRecord?.updated_at === 'string' && subRowRecord.updated_at) ||
+      (typeof subRowRecord?.created_at === 'string' && subRowRecord.created_at) ||
+      null;
+    if (!subTableRes.error && subRowExpiresAt) {
+      const subRowMs = Date.parse(subRowExpiresAt);
+      if (
+        Number.isFinite(subRowMs) &&
+        subRowMs > nowMs &&
+        isAfterLatestRevoke(subRowUpdatedAt)
+      ) {
         return {
           ...baseState,
           access_mode: 'full',
           subscription_status: 'active',
-          subscription_expires_at: String(subTableRes.data.expires_at),
+          subscription_expires_at: subRowExpiresAt,
         };
       }
     }
   } catch {
     // Ignore if subscriptions table isn't readable by client
+  }
+
+  if (activeTrialExpiresAt) {
+    return {
+      ...baseState,
+      access_mode: 'full',
+      subscription_status: 'trial',
+      subscription_expires_at: activeTrialExpiresAt,
+    };
+  }
+
+  // 5. Respect genuine revocation when no newer active grant exists
+  if (
+    latestRevokedMs !== -Infinity ||
+    baseState.subscription_status === 'revoked' ||
+    String(profile.subscription_status ?? '').trim().toLowerCase() === 'revoked'
+  ) {
+    return {
+      ...baseState,
+      access_mode: 'payments_only',
+      subscription_status: 'revoked',
+    };
+  }
+
+  // 6. Fresh profile dates fallback (when user_entitlements has no subscription row — including expired-trial accounts)
+  if (!hasSubEntitlementRow) {
+    let effectiveTier = String(profile.subscription_tier ?? '').trim().toLowerCase();
+    let effectiveStatus = String(profile.subscription_status ?? '').trim().toLowerCase();
+    let effectiveSubEnds = profile.subscription_ends_at ?? null;
+    let effectiveTrialEnds = profile.trial_ends_at ?? null;
+
+    try {
+      const freshProfRes = await supabase
+        .from('profiles')
+        .select('subscription_tier, subscription_status, subscription_ends_at, trial_ends_at')
+        .eq('id', cleanUserId)
+        .maybeSingle();
+      if (!freshProfRes.error && freshProfRes.data) {
+        const fp = freshProfRes.data as {
+          subscription_tier?: string | null;
+          subscription_status?: string | null;
+          subscription_ends_at?: string | null;
+          trial_ends_at?: string | null;
+        };
+        if (fp.subscription_tier) effectiveTier = String(fp.subscription_tier).trim().toLowerCase();
+        if (fp.subscription_status) effectiveStatus = String(fp.subscription_status).trim().toLowerCase();
+        if (fp.subscription_ends_at) effectiveSubEnds = fp.subscription_ends_at;
+        if (fp.trial_ends_at) effectiveTrialEnds = fp.trial_ends_at;
+      }
+    } catch {
+      // Ignore transient profile check failure
+    }
+
+    if (effectiveStatus === 'revoked') {
+      return { ...baseState, access_mode: 'payments_only', subscription_status: 'revoked' };
+    }
+
+    const isPaidTier = isPaidSubscriptionTier(effectiveTier);
+    const subMs = effectiveSubEnds ? Date.parse(effectiveSubEnds) : NaN;
+    if (isPaidTier && Number.isFinite(subMs) && subMs > nowMs) {
+      return {
+        ...baseState,
+        access_mode: 'full',
+        subscription_status: 'active',
+        subscription_expires_at: effectiveSubEnds,
+      };
+    }
+
+    if (!hasTrialEntitlementRow) {
+      const trialMs = effectiveTrialEnds ? Date.parse(effectiveTrialEnds) : NaN;
+      if (effectiveTier === 'trial' && Number.isFinite(trialMs) && trialMs > nowMs) {
+        return {
+          ...baseState,
+          access_mode: 'full',
+          subscription_status: 'trial',
+          subscription_expires_at: effectiveTrialEnds,
+        };
+      }
+    }
   }
 
   return baseState;
@@ -5838,34 +6275,59 @@ export async function fetchUserAccessState(
     });
   }
 
+  let resolved: UserAccessState;
   const rpcRes = await supabase.rpc('get_user_access_state', {
     p_user_id: cleanUserId,
   });
 
   if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
     const normalized = normalizeUserAccessState(rpcRes.data, { isAdmin: false });
-    return resolveActiveProfileOrSubscriptionFallback(cleanUserId, profile, normalized);
+    resolved = await resolveActiveProfileOrSubscriptionFallback(cleanUserId, profile, normalized);
+  } else {
+    // Fallback when RPC hasn't been deployed yet
+    const isMissingRpc =
+      rpcRes.error?.code === 'PGRST202' ||
+      rpcRes.error?.code === '42883' ||
+      String(rpcRes.error?.message ?? '').toLowerCase().includes('get_user_access_state');
+    if (rpcRes.error && !isMissingRpc) {
+      logSupabaseError('get_user_access_state', 'rpc', rpcRes.error);
+    }
+
+    const entitlements = await fetchActiveUserEntitlements(cleanUserId);
+    const derived = deriveUserAccessState({
+      role: profile.role,
+      subscription_tier: profile.subscription_tier,
+      subscription_status: profile.subscription_status,
+      subscription_ends_at: profile.subscription_ends_at,
+      trial_ends_at: profile.trial_ends_at,
+      entitlements,
+    });
+    resolved = await resolveActiveProfileOrSubscriptionFallback(cleanUserId, profile, derived);
   }
 
-  // Fallback when RPC hasn't been deployed yet
-  const isMissingRpc =
-    rpcRes.error?.code === 'PGRST202' ||
-    rpcRes.error?.code === '42883' ||
-    String(rpcRes.error?.message ?? '').toLowerCase().includes('get_user_access_state');
-  if (rpcRes.error && !isMissingRpc) {
-    logSupabaseError('get_user_access_state', 'rpc', rpcRes.error);
+  // Always cross-check the server route when the browser reports payments_only:
+  // browser RLS or older SQL RPCs can hide verified future subscription receipts.
+  if (resolved.access_mode === 'payments_only') {
+    try {
+      const token = await getSupabaseAccessToken();
+      if (token) {
+        const res = await fetch('/api/auth/access-state', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const serverPayload = await res.json();
+          const serverState = normalizeUserAccessState(serverPayload, { isAdmin: false });
+          if (serverState.access_mode === 'full') {
+            return serverState;
+          }
+        }
+      }
+    } catch {
+      // Keep client-resolved state if offline or server unreachable
+    }
   }
 
-  const entitlements = await fetchActiveUserEntitlements(cleanUserId);
-  const derived = deriveUserAccessState({
-    role: profile.role,
-    subscription_tier: profile.subscription_tier,
-    subscription_status: profile.subscription_status,
-    subscription_ends_at: profile.subscription_ends_at,
-    trial_ends_at: profile.trial_ends_at,
-    entitlements,
-  });
-  return resolveActiveProfileOrSubscriptionFallback(cleanUserId, profile, derived);
+  return resolved;
 }
 
 export interface AccessStateRealtimePayload {
@@ -5980,11 +6442,15 @@ export async function fetchDirectoryProfiles(currentUserId: string): Promise<Dir
       ? baseCols
       : `${baseCols}, is_admin, is_marketplace_player`;
 
-  let { data, error } = await supabase
-    .from('profiles')
-    .select(selectCols)
-    .or('role.is.null,role.neq.admin')
-    .order('full_name', { ascending: true });
+  const buildQuery = (cols: string) => {
+    let q = supabase.from('profiles').select(cols).order('full_name', { ascending: true });
+    if (isQueryableUserUuid(currentUserId)) {
+      q = q.neq('id', currentUserId);
+    }
+    return q;
+  };
+
+  let { data, error } = await buildQuery(selectCols);
 
   if (
     error &&
@@ -5994,11 +6460,7 @@ export async function fetchDirectoryProfiles(currentUserId: string): Promise<Dir
       /is_admin|is_marketplace_player/i.test(error.message ?? ''))
   ) {
     directorySupportsExtendedFlags = false;
-    const fallback = await supabase
-      .from('profiles')
-      .select(baseCols)
-      .or('role.is.null,role.neq.admin')
-      .order('full_name', { ascending: true });
+    const fallback = await buildQuery(baseCols);
     data = fallback.data as typeof data;
     error = fallback.error;
   } else if (!error && selectCols !== baseCols) {
@@ -6011,16 +6473,35 @@ export async function fetchDirectoryProfiles(currentUserId: string): Promise<Dir
       error.code === 'PGRST204' ||
       /avatar_url/i.test(error.message ?? ''))
   ) {
-    const fallback = await supabase
-      .from('profiles')
-      .select(legacyBaseCols)
-      .or('role.is.null,role.neq.admin')
-      .order('full_name', { ascending: true });
+    const fallback = await buildQuery(legacyBaseCols);
     data = fallback.data as typeof data;
     error = fallback.error;
   }
 
   if (error) {
+    const isPermissionDenied =
+      error.code === '42501' ||
+      /permission denied for function is_admin/i.test(String(error.message ?? ''));
+    if (isPermissionDenied) {
+      try {
+        const token = await getSupabaseAccessToken();
+        if (token) {
+          const res = await fetch('/api/social/directory', {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            const payload = (await res.json()) as { profiles?: DirectoryProfile[] };
+            if (Array.isArray(payload.profiles)) {
+              return payload.profiles.filter(
+                (row) => Boolean(row?.id) && row.id !== currentUserId
+              );
+            }
+          }
+        }
+      } catch {
+        // Fall through and log original error below
+      }
+    }
     logSupabaseError('profiles', 'fetchDirectoryProfiles', error);
     throw new Error(`Unable to load directory: ${error.message}`);
   }
@@ -6029,16 +6510,16 @@ export async function fetchDirectoryProfiles(currentUserId: string): Promise<Dir
   const marketplaceUserIds = new Set<string>();
   const { data: mpRows, error: mpError } = await supabase
     .from('marketplace_profiles')
-    .select('user_id, is_active')
-    .eq('is_active', true);
+    .select('id, is_marketplace_player')
+    .eq('is_marketplace_player', true);
   if (!mpError && mpRows) {
-    for (const row of mpRows as Array<{ user_id: string }>) {
-      if (row.user_id) marketplaceUserIds.add(String(row.user_id));
+    for (const row of mpRows as Array<{ id?: string | null }>) {
+      if (row.id) marketplaceUserIds.add(String(row.id));
     }
   }
 
   return ((data ?? []) as unknown as DirectoryProfile[])
-    .filter((row) => isNonAdminDirectoryProfile(row, currentUserId))
+    .filter((row) => Boolean(row?.id) && row.id !== currentUserId)
     .map((row) => ({
       ...row,
       is_marketplace_player:
@@ -6077,27 +6558,143 @@ export interface PeerConnection {
   updated_at: string;
 }
 
+function isMissingColumnSimple(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return (
+    err.code === '42703' ||
+    err.code === 'PGRST204' ||
+    /column .* does not exist|could not find the .* column/i.test(String(err.message ?? ''))
+  );
+}
+
 export async function fetchPeerConnections(userId: string): Promise<PeerConnection[]> {
   if (!userId || userId === ADMIN_SESSION_PROFILE_ID) return [];
-  const { data, error } = await supabase
+
+  const merged = new Map<string, PeerConnection>();
+  const pairKey = (a: string, b: string) => (a < b ? `${a}:${b}` : `${b}:${a}`);
+
+  // 1. Primary peer_connections (supports addressee_id or legacy recipient_id)
+  const pcRes = await supabase
     .from('peer_connections')
     .select('id, requester_id, addressee_id, status, created_at, updated_at')
     .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`)
     .order('updated_at', { ascending: false });
 
-  if (error) {
-    if (isMissingTableError(error)) return [];
-    logSupabaseError('peer_connections', 'select', error);
-    return [];
+  let pcError = pcRes.error;
+  let pcRows: PeerConnection[] = (pcRes.data ?? []) as PeerConnection[];
+
+  if (pcError && isMissingColumnSimple(pcError)) {
+    const legacyPc = await supabase
+      .from('peer_connections')
+      .select('id, requester_id, recipient_id, status, created_at, updated_at')
+      .or(`requester_id.eq.${userId},recipient_id.eq.${userId}`)
+      .order('updated_at', { ascending: false });
+    pcError = legacyPc.error;
+    pcRows = (legacyPc.data ?? []).map((r: any) => ({
+      id: r.id,
+      requester_id: r.requester_id,
+      addressee_id: r.recipient_id,
+      status: r.status,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    })) as PeerConnection[];
   }
-  return (data ?? []) as PeerConnection[];
+
+  if (pcError) {
+    if (!isMissingTableError(pcError)) {
+      logSupabaseError('peer_connections', 'select', pcError);
+    }
+  } else {
+    for (const row of pcRows) {
+      if (row.requester_id && row.addressee_id) {
+        merged.set(pairKey(row.requester_id, row.addressee_id), row);
+      }
+    }
+  }
+
+  // 2. Also read friend_requests & friendships (if deployed) so both tables stay unified
+  const [frRes, fsRes] = await Promise.all([
+    supabase
+      .from('friend_requests')
+      .select('id, sender_id, receiver_id, status, created_at, updated_at')
+      .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
+      .order('updated_at', { ascending: false }),
+    supabase
+      .from('friendships')
+      .select('id, user_a, user_b, created_at')
+      .or(`user_a.eq.${userId},user_b.eq.${userId}`),
+  ]);
+
+  if (!frRes.error && Array.isArray(frRes.data)) {
+    for (const r of frRes.data as Array<{
+      id: string;
+      sender_id: string;
+      receiver_id: string;
+      status: PeerConnectionStatus;
+      created_at: string;
+      updated_at: string;
+    }>) {
+      const key = pairKey(r.sender_id, r.receiver_id);
+      if (!merged.has(key)) {
+        merged.set(key, {
+          id: r.id,
+          requester_id: r.sender_id,
+          addressee_id: r.receiver_id,
+          status: r.status,
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+        });
+      }
+    }
+  }
+
+  if (!fsRes.error && Array.isArray(fsRes.data)) {
+    for (const f of fsRes.data as Array<{
+      id: string;
+      user_a: string;
+      user_b: string;
+      created_at: string;
+    }>) {
+      const key = pairKey(f.user_a, f.user_b);
+      const existing = merged.get(key);
+      if (!existing || existing.status !== 'accepted') {
+        merged.set(key, {
+          id: existing?.id ?? f.id,
+          requester_id: f.user_a,
+          addressee_id: f.user_b,
+          status: 'accepted',
+          created_at: f.created_at,
+          updated_at: f.created_at,
+        });
+      }
+    }
+  }
+
+  return Array.from(merged.values());
 }
 
 export async function sendPeerRequest(
   requesterId: string,
   addresseeId: string
 ): Promise<PeerConnection> {
-  const { data, error } = await supabase
+  // Best-effort mirror to friend_requests when available
+  const syncFriendRequest = async () => {
+    try {
+      await supabase.from('friend_requests').upsert(
+        {
+          sender_id: requesterId,
+          receiver_id: addresseeId,
+          status: 'pending',
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'sender_id,receiver_id' }
+      );
+    } catch {
+      // Non-fatal if friend_requests is not yet created
+    }
+  };
+
+  let { data, error } = await supabase
     .from('peer_connections')
     .insert({
       requester_id: requesterId,
@@ -6107,13 +6704,64 @@ export async function sendPeerRequest(
     .select('id, requester_id, addressee_id, status, created_at, updated_at')
     .single();
 
+  if (error && isMissingColumnSimple(error)) {
+    const legacyRes = await supabase
+      .from('peer_connections')
+      .insert({
+        requester_id: requesterId,
+        recipient_id: addresseeId,
+        status: 'pending',
+      })
+      .select('id, requester_id, recipient_id, status, created_at, updated_at')
+      .single();
+    error = legacyRes.error;
+    data = legacyRes.data
+      ? ({
+          id: (legacyRes.data as any).id,
+          requester_id: (legacyRes.data as any).requester_id,
+          addressee_id: (legacyRes.data as any).recipient_id,
+          status: (legacyRes.data as any).status,
+          created_at: (legacyRes.data as any).created_at,
+          updated_at: (legacyRes.data as any).updated_at,
+        } as any)
+      : null;
+  }
+
+  if (error && isMissingTableError(error)) {
+    const frRes = await supabase
+      .from('friend_requests')
+      .upsert(
+        {
+          sender_id: requesterId,
+          receiver_id: addresseeId,
+          status: 'pending',
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'sender_id,receiver_id' }
+      )
+      .select('id, sender_id, receiver_id, status, created_at, updated_at')
+      .single();
+    if (frRes.error) {
+      logSupabaseError('friend_requests', 'insert', frRes.error);
+      throw new Error(frRes.error.message || 'Unable to send friend request.');
+    }
+    const row = frRes.data as any;
+    return {
+      id: row.id,
+      requester_id: row.sender_id,
+      addressee_id: row.receiver_id,
+      status: row.status,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
   if (error) {
     logSupabaseError('peer_connections', 'insert', error);
-    if (isMissingTableError(error)) {
-      throw new Error('Peer requests are not yet enabled in the database. Run the latest migration first.');
-    }
     throw new Error(error.message || 'Unable to send peer request.');
   }
+
+  await syncFriendRequest();
   return data as PeerConnection;
 }
 
@@ -6121,18 +6769,85 @@ export async function respondToPeerRequest(
   connectionId: string,
   status: 'accepted' | 'declined'
 ): Promise<PeerConnection> {
-  const { data, error } = await supabase
-    .from('peer_connections')
-    .update({ status, updated_at: new Date().toISOString() })
-    .eq('id', connectionId)
-    .select('id, requester_id, addressee_id, status, created_at, updated_at')
-    .single();
+  const nowIso = new Date().toISOString();
+  let saved: PeerConnection | null = null;
 
-  if (error) {
-    logSupabaseError('peer_connections', 'update', error);
-    throw new Error(error.message || 'Unable to update peer request.');
+  const pcRes = await supabase
+    .from('peer_connections')
+    .update({ status, updated_at: nowIso })
+    .eq('id', connectionId)
+    .select('id, requester_id, status, created_at, updated_at, addressee_id')
+    .maybeSingle();
+
+  if (pcRes.error && isMissingColumnSimple(pcRes.error)) {
+    const legacyPc = await supabase
+      .from('peer_connections')
+      .update({ status, updated_at: nowIso })
+      .eq('id', connectionId)
+      .select('id, requester_id, recipient_id, status, created_at, updated_at')
+      .maybeSingle();
+    if (legacyPc.data) {
+      const r = legacyPc.data as any;
+      saved = {
+        id: r.id,
+        requester_id: r.requester_id,
+        addressee_id: r.recipient_id,
+        status: r.status,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      };
+    } else if (legacyPc.error && !isMissingTableError(legacyPc.error)) {
+      logSupabaseError('peer_connections', 'update', legacyPc.error);
+      throw new Error(legacyPc.error.message || 'Unable to update peer request.');
+    }
+  } else if (pcRes.data) {
+    saved = pcRes.data as PeerConnection;
+  } else if (pcRes.error && !isMissingTableError(pcRes.error)) {
+    logSupabaseError('peer_connections', 'update', pcRes.error);
+    throw new Error(pcRes.error.message || 'Unable to update peer request.');
   }
-  return data as PeerConnection;
+
+  if (!saved) {
+    const frRes = await supabase
+      .from('friend_requests')
+      .update({ status, updated_at: nowIso })
+      .eq('id', connectionId)
+      .select('id, sender_id, receiver_id, status, created_at, updated_at')
+      .single();
+    if (frRes.error) {
+      logSupabaseError('friend_requests', 'update', frRes.error);
+      throw new Error(frRes.error.message || 'Unable to update friend request.');
+    }
+    const row = frRes.data as any;
+    saved = {
+      id: row.id,
+      requester_id: row.sender_id,
+      addressee_id: row.receiver_id,
+      status: row.status,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  if (saved && status === 'accepted') {
+    const userA = saved.requester_id < saved.addressee_id ? saved.requester_id : saved.addressee_id;
+    const userB = saved.requester_id < saved.addressee_id ? saved.addressee_id : saved.requester_id;
+    try {
+      await supabase.from('friendships').upsert(
+        { user_a: userA, user_b: userB },
+        { onConflict: 'user_a,user_b' }
+      );
+      await supabase
+        .from('friend_requests')
+        .update({ status: 'accepted', updated_at: nowIso })
+        .eq('sender_id', saved.requester_id)
+        .eq('receiver_id', saved.addressee_id);
+    } catch {
+      // Non-fatal if friendships/friend_requests isn't deployed yet
+    }
+  }
+
+  return saved;
 }
 
 export interface LiveStudyRoom {
@@ -6152,23 +6867,47 @@ export async function fetchStudyRooms(): Promise<{
   rooms: LiveStudyRoom[];
   tableReady: boolean;
 }> {
-  const { data, error } = await supabase
+  let roomsRes = await supabase
     .from('study_rooms')
     .select(
-      'id, host_id, room_name, topic, participants_count, max_participants, status, scheduled_time, created_at'
+      'id, host_id, room_name, topic, participants_count, max_participants, status, scheduled_time, created_at, is_demo'
     )
     .in('status', ['live', 'scheduled'])
+    .neq('is_demo', true)
     .order('created_at', { ascending: false });
 
-  if (error) {
-    if (isMissingTableError(error)) {
-      return { rooms: [], tableReady: false };
-    }
-    logSupabaseError('study_rooms', 'select', error);
-    throw new Error(`Unable to load study rooms: ${error.message}`);
+  if (roomsRes.error && isMissingColumnSimple(roomsRes.error)) {
+    roomsRes = (await supabase
+      .from('study_rooms')
+      .select(
+        'id, host_id, room_name, topic, participants_count, max_participants, status, scheduled_time, created_at'
+      )
+      .in('status', ['live', 'scheduled'])
+      .order('created_at', { ascending: false })) as typeof roomsRes;
   }
 
-  const rawRooms = (data ?? []) as Array<{
+  const battlesRes = await supabase
+    .from('study_battles')
+    .select(
+      'id, host_id, title, topic, participants_count, max_participants, status, scheduled_time, created_at, is_demo'
+    )
+    .in('status', ['live', 'scheduled'])
+    .neq('is_demo', true)
+    .order('created_at', { ascending: false });
+
+  const roomsMissing = Boolean(roomsRes.error && isMissingTableError(roomsRes.error));
+  const battlesMissing = Boolean(battlesRes.error && isMissingTableError(battlesRes.error));
+
+  if (roomsRes.error && !roomsMissing) {
+    logSupabaseError('study_rooms', 'select', roomsRes.error);
+    throw new Error(`Unable to load study rooms: ${roomsRes.error.message}`);
+  }
+
+  if (roomsMissing && battlesMissing) {
+    return { rooms: [], tableReady: false };
+  }
+
+  const rawRooms: Array<{
     id: string;
     host_id: string;
     room_name: string;
@@ -6178,7 +6917,42 @@ export async function fetchStudyRooms(): Promise<{
     status: 'live' | 'scheduled' | 'ended';
     scheduled_time: string | null;
     created_at: string;
-  }>;
+  }> = [];
+
+  if (!roomsRes.error && Array.isArray(roomsRes.data)) {
+    for (const r of roomsRes.data as any[]) {
+      if (r.is_demo === true) continue;
+      rawRooms.push({
+        id: r.id,
+        host_id: r.host_id,
+        room_name: r.room_name,
+        topic: r.topic,
+        participants_count: Number(r.participants_count) || 1,
+        max_participants: Number(r.max_participants) || 10,
+        status: r.status,
+        scheduled_time: r.scheduled_time ?? null,
+        created_at: r.created_at,
+      });
+    }
+  }
+
+  if (!battlesRes.error && Array.isArray(battlesRes.data)) {
+    const seenIds = new Set(rawRooms.map((r) => r.id));
+    for (const b of battlesRes.data as any[]) {
+      if (b.is_demo === true || seenIds.has(b.id)) continue;
+      rawRooms.push({
+        id: b.id,
+        host_id: b.host_id,
+        room_name: b.title,
+        topic: b.topic,
+        participants_count: Number(b.participants_count) || 1,
+        max_participants: Number(b.max_participants) || 10,
+        status: b.status,
+        scheduled_time: b.scheduled_time ?? null,
+        created_at: b.created_at,
+      });
+    }
+  }
 
   if (rawRooms.length === 0) {
     return { rooms: [], tableReady: true };
@@ -6205,10 +6979,12 @@ export async function fetchStudyRooms(): Promise<{
 
   return {
     tableReady: true,
-    rooms: rawRooms.map((r) => ({
-      ...r,
-      host_name: hostMap.get(r.host_id) || 'My Scholar Member',
-    })),
+    rooms: rawRooms
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+      .map((r) => ({
+        ...r,
+        host_name: hostMap.get(r.host_id) || 'My Scholar Member',
+      })),
   };
 }
 

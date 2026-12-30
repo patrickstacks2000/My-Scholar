@@ -8,6 +8,7 @@ import {
   Smartphone,
 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { OPERATOR_DETAILS, dispatchOpenLegalDocument } from '../utils/legalDocs';
 
 export function AppInstallGuideCard() {
   const { isInstallable, isInstalled, isIOS, isAndroid, install } = usePWAInstall();
@@ -138,6 +139,38 @@ export function AppInstallGuideCard() {
             </li>
           </ul>
         )}
+      </div>
+
+      <div className="border-t border-slate-100 pt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+        <button
+          type="button"
+          onClick={() => dispatchOpenLegalDocument('privacy')}
+          className="font-medium text-[#1E3A5F] hover:underline"
+        >
+          Privacy Policy
+        </button>
+        <span aria-hidden="true" className="text-slate-300">·</span>
+        <button
+          type="button"
+          onClick={() => dispatchOpenLegalDocument('terms')}
+          className="font-medium text-[#1E3A5F] hover:underline"
+        >
+          Terms &amp; Conditions
+        </button>
+        <span aria-hidden="true" className="text-slate-300">·</span>
+        <a
+          href="#account-deletion"
+          className="font-medium text-[#1E3A5F] hover:underline"
+        >
+          Account &amp; Data Deletion
+        </a>
+        <span aria-hidden="true" className="text-slate-300">·</span>
+        <a
+          href={`mailto:${OPERATOR_DETAILS.supportEmail}`}
+          className="font-medium text-[#1E3A5F] hover:underline"
+        >
+          {OPERATOR_DETAILS.supportEmail}
+        </a>
       </div>
     </section>
   );

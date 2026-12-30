@@ -29,7 +29,7 @@ export function buildWhatsAppReminder(params: {
     ``,
     `Payment Method: Airtel Money (Send Money)`,
     `Send to: 0975431580 (Account Name: Patrick Mukomena)`,
-    `Support WhatsApp: +260975431580 | Email: axiomyouthfoundation@gmail.com`,
+    `Support WhatsApp: +260975431580 | Email: myscholarsupport@axiomtech.run.place`,
     ``,
     `Reply STOP to unsubscribe from WhatsApp reminders.`,
   ].join('\n');

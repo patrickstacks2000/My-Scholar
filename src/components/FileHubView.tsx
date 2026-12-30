@@ -192,17 +192,40 @@ export function FileHubView({ profile, adminToken }: FileHubViewProps) {
     setLoading(true);
     setErrorMessage(null);
     try {
-      const [resourceRows, catalog, myRows] = await Promise.all([
+      const [resourceRes, catalogRes, myRowsRes] = await Promise.allSettled([
         fetchHubResources('file'),
-        fetchInstitutionsAndPrograms().catch(() => ({ institutions: [], programs: [] })),
+        fetchInstitutionsAndPrograms(),
         profile.role === 'student'
-          ? fetchMyContributedResources(profile.id, 'file').catch(() => [])
-          : Promise.resolve([]),
+          ? fetchMyContributedResources(profile.id, 'file')
+          : Promise.resolve([] as Resource[]),
       ]);
-      setFiles(resourceRows);
-      setInstitutions(catalog.institutions);
-      setPrograms(catalog.programs);
-      setMyContributions(myRows);
+
+      if (resourceRes.status === 'fulfilled') {
+        setFiles(resourceRes.value);
+      } else {
+        throw resourceRes.reason;
+      }
+
+      const loadFailures: string[] = [];
+      if (catalogRes.status === 'fulfilled') {
+        setInstitutions(catalogRes.value.institutions);
+        setPrograms(catalogRes.value.programs);
+      } else {
+        setInstitutions([]);
+        setPrograms([]);
+        loadFailures.push('institutions catalog');
+      }
+
+      if (myRowsRes.status === 'fulfilled') {
+        setMyContributions(myRowsRes.value);
+      } else {
+        setMyContributions([]);
+        loadFailures.push('your uploads');
+      }
+
+      if (loadFailures.length > 0) {
+        setErrorMessage(`Some File Hub data failed to load (${loadFailures.join(', ')}).`);
+      }
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load File Hub items.'

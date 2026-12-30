@@ -335,7 +335,6 @@ export function isShortCoursePaymentRecord(input: PaymentClassificationInput): b
     metaType === 'short_course' ||
     kind === 'short_course' ||
     plan === 'short_course' ||
-    plan === 'course' ||
     plan.startsWith('short_course:')
   );
 }

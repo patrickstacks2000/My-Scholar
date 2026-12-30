@@ -19,6 +19,7 @@ import {
   readExtendedProfileStorageBackup,
   uploadImageDataUriToStorage,
 } from '../lib/lecturerMetadata.ts';
+import { sendLecturerVerificationStatusEmail } from '../lib/brevoEmailService.ts';
 
 export interface LecturerOnboardingRouteDeps {
   supabaseUrl: string;
@@ -406,17 +407,22 @@ export function createLecturerOnboardingRouter(deps: LecturerOnboardingRouteDeps
     return { row: null, usedFallback: true, httpStatus: lastStatus, error: lastError };
   }
 
-  async function tryWriteVerificationAudit(record: Record<string, unknown>): Promise<void> {
+  async function tryWriteVerificationAudit(record: Record<string, unknown>): Promise<string | null> {
     try {
       const res = await supaFetch('/rest/v1/lecturer_verifications', {
         method: 'POST',
+        headers: {
+          Prefer: 'return=representation',
+        },
         body: JSON.stringify(record),
       });
       if (!res.ok) {
-        // Table may not exist yet prior to migration run — ignore cleanly
+        return null;
       }
+      const rows = (await res.json().catch(() => [])) as Array<{ id?: string }>;
+      return Array.isArray(rows) && rows[0]?.id ? String(rows[0].id) : null;
     } catch {
-      // Non-fatal
+      return null;
     }
   }
 
@@ -1180,7 +1186,7 @@ export function createLecturerOnboardingRouter(deps: LecturerOnboardingRouteDeps
         await saveAuthUserMetadataFallback(lecturerId, extendedPayload);
       }
 
-      await tryWriteVerificationAudit({
+      const verificationId = await tryWriteVerificationAudit({
         lecturer_id: lecturerId,
         status: extendedPayload.lecturer_status,
         admin_note: extendedPayload.admin_note ?? null,
@@ -1191,6 +1197,18 @@ export function createLecturerOnboardingRouter(deps: LecturerOnboardingRouteDeps
 
       const meta = result.usedFallback ? extendedPayload : await fetchAuthUserMetadata(lecturerId);
       const record = mergeProfileAndMeta(result.row, meta);
+
+      if (action === 'approve' || action === 'reject') {
+        const emailStatus = action === 'approve' ? 'approved' : 'rejected';
+        void sendLecturerVerificationStatusEmail({
+          verificationId: verificationId || `${lecturerId}-${nowIso.slice(0, 10)}`,
+          lecturerId,
+          status: emailStatus,
+          recipientEmail: record.correspondence_email || record.email || null,
+          recipientName: record.full_name || record.username || null,
+          reasonOrNote: action === 'reject' ? reason : null,
+        }).catch(() => undefined);
+      }
 
       res.json({
         profile: result.row,

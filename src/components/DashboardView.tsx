@@ -117,6 +117,8 @@ export function DashboardView({
         throw resourceRes.reason;
       }
 
+      const loadWarnings: string[] = [];
+
       if (catalogRes.status === 'fulfilled') {
         setAllInstitutions(catalogRes.value.institutions);
         setInstitution(
@@ -124,6 +126,10 @@ export function DashboardView({
         );
         setProgram(
           catalogRes.value.programs.find((prog) => prog.id === profile.program_id) ?? null
+        );
+      } else {
+        loadWarnings.push(
+          catalogRes.reason instanceof Error ? catalogRes.reason.message : 'Unable to load institutions.'
         );
       }
 
@@ -142,11 +148,48 @@ export function DashboardView({
           isRealUser ? fetchExamCountdowns(profile.id) : Promise.resolve([]),
         ]).then(([attemptsRes, coursesRes, enrollmentsRes, weeklyRes, countdownsRes]) => {
           if (loadEpochRef.current !== epoch) return;
-          setPracticeAttempts(attemptsRes.status === 'fulfilled' ? attemptsRes.value : []);
-          setShortCourses(coursesRes.status === 'fulfilled' ? coursesRes.value : []);
-          setShortCourseEnrollments(enrollmentsRes.status === 'fulfilled' ? enrollmentsRes.value : []);
-          setWeeklyTopics(weeklyRes.status === 'fulfilled' ? weeklyRes.value : []);
-          setExamCountdowns(countdownsRes.status === 'fulfilled' ? countdownsRes.value : []);
+          const secondaryFailures: string[] = [...loadWarnings];
+
+          if (attemptsRes.status === 'fulfilled') {
+            setPracticeAttempts(attemptsRes.value);
+          } else {
+            setPracticeAttempts([]);
+            secondaryFailures.push('practice attempts');
+          }
+
+          if (coursesRes.status === 'fulfilled') {
+            setShortCourses(coursesRes.value);
+          } else {
+            setShortCourses([]);
+            secondaryFailures.push('short courses');
+          }
+
+          if (enrollmentsRes.status === 'fulfilled') {
+            setShortCourseEnrollments(enrollmentsRes.value);
+          } else {
+            setShortCourseEnrollments([]);
+            secondaryFailures.push('enrollments');
+          }
+
+          if (weeklyRes.status === 'fulfilled') {
+            setWeeklyTopics(weeklyRes.value);
+          } else {
+            setWeeklyTopics([]);
+            secondaryFailures.push('weekly study topics');
+          }
+
+          if (countdownsRes.status === 'fulfilled') {
+            setExamCountdowns(countdownsRes.value);
+          } else {
+            setExamCountdowns([]);
+            secondaryFailures.push('exam countdowns');
+          }
+
+          if (secondaryFailures.length > 0) {
+            setErrorMessage(
+              `Some dashboard data could not be loaded (${secondaryFailures.join(', ')}).`
+            );
+          }
         });
       };
 

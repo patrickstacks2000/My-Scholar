@@ -35,11 +35,11 @@ function LegalDocumentArticle({ docId }: { docId: LegalDocId }) {
             <span>{OPERATOR_DETAILS.location}</span>
           </span>
           <a
-            href={`mailto:${OPERATOR_DETAILS.email}`}
-            className="inline-flex items-center gap-1.5 text-[#1E3A5F] hover:underline"
+            href={`mailto:${OPERATOR_DETAILS.supportEmail}`}
+            className="inline-flex items-center gap-1.5 text-[#1E3A5F] font-medium hover:underline"
           >
             <Mail className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{OPERATOR_DETAILS.email}</span>
+            <span>{OPERATOR_DETAILS.supportEmail}</span>
           </a>
           <a
             href={`tel:${OPERATOR_DETAILS.phone}`}
@@ -47,6 +47,14 @@ function LegalDocumentArticle({ docId }: { docId: LegalDocId }) {
           >
             <Phone className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{OPERATOR_DETAILS.phone}</span>
+          </a>
+          <a
+            href={`mailto:${OPERATOR_DETAILS.supportEmail}?subject=${encodeURIComponent(
+              'Account & Personal Data Deletion Request'
+            )}`}
+            className="inline-flex items-center gap-1.5 text-red-700 hover:underline font-medium"
+          >
+            <span>Request Account &amp; Data Deletion</span>
           </a>
         </div>
       </header>

@@ -22,7 +22,7 @@ test('parseLegalDocFromPathname maps all public legal routes cleanly', () => {
 
 test('legal documents reflect operator details, ZMW 30/mo pricing, and clean prose without raw markdown', () => {
   assert.equal(LEGAL_DOCUMENTS.length, 5);
-  assert.equal(OPERATOR_DETAILS.email, 'axiomyouthfoundation@gmail.com');
+  assert.equal(OPERATOR_DETAILS.email, 'myscholarsupport@axiomtech.run.place');
   assert.equal(OPERATOR_DETAILS.phone, '+260975431580');
 
   for (const doc of LEGAL_DOCUMENTS) {
@@ -53,7 +53,7 @@ test('AI disclaimers and deletion mailto helper format cleanly', () => {
     email: 'mwamba@unza.zm',
     fullName: 'Mwamba Chanda',
   });
-  assert.ok(mailto.startsWith('mailto:axiomyouthfoundation@gmail.com?'));
+  assert.ok(mailto.startsWith('mailto:myscholarsupport@axiomtech.run.place?'));
   assert.ok(mailto.includes('mwamba'));
   assert.ok(mailto.includes('Data%20Protection%20Act'));
 });

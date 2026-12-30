@@ -5,6 +5,7 @@ import {
   sanitizePushSubscriptionInput,
   sanitizeTelemetryPayload,
 } from './notificationsHelper.ts';
+import { parseBrevoSender } from './paymentReceiptService.ts';
 
 test('redactTelemetrySecrets strips Bearer tokens, JWTs, and API key prefixes', () => {
   const dirty =
@@ -69,3 +70,15 @@ test('sanitizePushSubscriptionInput validates HTTPS Web Push endpoints and FCM t
   assert.equal(fcmOnly.endpoint, 'fcm://android-fcm-device-token-123');
   assert.equal(fcmOnly.fcmToken, 'android-fcm-device-token-123');
 });
+
+test('parseBrevoSender handles plain emails and Display Name <email> headers', () => {
+  assert.deepEqual(parseBrevoSender('receipts@myscholar.app', 'My Scholar'), {
+    name: 'My Scholar',
+    email: 'receipts@myscholar.app',
+  });
+  assert.deepEqual(parseBrevoSender('My Scholar Receipts <billing@myscholar.app>', 'Fallback'), {
+    name: 'My Scholar Receipts',
+    email: 'billing@myscholar.app',
+  });
+});
+

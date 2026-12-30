@@ -55,12 +55,15 @@ router.post('/api/telemetry', async (req: Request, res: Response) => {
 
   for (const event of validEvents) {
     if (event.eventType === 'crash' || event.eventType === 'error') {
+      const meta = event.metadata ?? {};
       console.error('[client-telemetry]', {
         eventType: event.eventType,
         route: event.route,
         statusCode: event.statusCode,
         message: event.message,
         userId: userId ?? null,
+        payment_id: typeof meta.payment_id === 'string' ? meta.payment_id : null,
+        item_key: typeof meta.item_key === 'string' ? meta.item_key : null,
       });
     }
   }

@@ -13,12 +13,23 @@ export interface NormalizedDmThread {
   schemaVariant: DmSchemaVariant;
 }
 
+export interface DmAttachmentPayload {
+  url: string;
+  name: string;
+  type: string | null;
+  size: number | null;
+}
+
 export interface NormalizedDmMessage {
   id: string;
   thread_id: string;
   sender_id: string;
   recipient_id: string;
   body: string;
+  attachment_url: string | null;
+  attachment_name: string | null;
+  attachment_type: string | null;
+  attachment_size: number | null;
   read_at: string | null;
   created_at: string;
 }
@@ -33,7 +44,11 @@ export interface PostgrestErrorLike {
 const MODERN_THREAD_SELECT = 'id, user_a_id, user_b_id, last_message_at, created_at';
 const LEGACY_THREAD_SELECT = 'id, user_a, user_b, last_message_text, last_message_at, updated_at';
 const MODERN_MESSAGE_SELECT = 'id, thread_id, sender_id, body, sent_at, delivered_at, seen_at';
+const MODERN_MESSAGE_SELECT_WITH_ATTACH =
+  'id, thread_id, sender_id, body, sent_at, delivered_at, seen_at, attachment_url, attachment_name, attachment_type, attachment_size';
 const LEGACY_MESSAGE_SELECT = 'id, thread_id, sender_id, recipient_id, body, read_at, created_at';
+const LEGACY_MESSAGE_SELECT_WITH_ATTACH =
+  'id, thread_id, sender_id, recipient_id, body, read_at, created_at, attachment_url, attachment_name, attachment_type, attachment_size';
 
 export function isMissingColumnError(err: PostgrestErrorLike | null | undefined): boolean {
   if (!err) return false;
@@ -117,12 +132,26 @@ export function normalizeDmMessageRow(
         ? raw.sent_at
         : new Date().toISOString();
 
+  const parsedSize = Number(raw.attachment_size);
   return {
     id: String(raw.id ?? ''),
     thread_id: String(raw.thread_id ?? ''),
     sender_id: senderId,
     recipient_id: recipientId,
     body: String(raw.body ?? ''),
+    attachment_url:
+      typeof raw.attachment_url === 'string' && raw.attachment_url.trim()
+        ? raw.attachment_url.trim()
+        : null,
+    attachment_name:
+      typeof raw.attachment_name === 'string' && raw.attachment_name.trim()
+        ? raw.attachment_name.trim()
+        : null,
+    attachment_type:
+      typeof raw.attachment_type === 'string' && raw.attachment_type.trim()
+        ? raw.attachment_type.trim()
+        : null,
+    attachment_size: Number.isFinite(parsedSize) && parsedSize >= 0 ? parsedSize : null,
     read_at: readAt,
     created_at: createdAt,
   };
@@ -401,46 +430,56 @@ export async function fetchThreadMessages(
   const limit = options.limit ?? 40;
 
   if (thread.schemaVariant === 'modern') {
-    let query = db
+    for (const selectCols of [MODERN_MESSAGE_SELECT_WITH_ATTACH, MODERN_MESSAGE_SELECT]) {
+      let query = db
+        .from('dm_messages')
+        .select(selectCols)
+        .eq('thread_id', thread.id)
+        .order('sent_at', { ascending: false })
+        .limit(limit);
+      if (options.before) {
+        query = query.lt('sent_at', options.before);
+      }
+
+      const modern = await query;
+      if (!modern.error) {
+        const normalized = ((modern.data ?? []) as unknown as Record<string, unknown>[])
+          .map((row) => normalizeDmMessageRow(row, thread))
+          .reverse();
+        return { messages: normalized, error: null };
+      }
+      if (!isMissingColumnError(modern.error)) {
+        return { messages: [], error: modern.error };
+      }
+    }
+  }
+
+  let lastLegacyErr: PostgrestErrorLike | null = null;
+  for (const selectCols of [LEGACY_MESSAGE_SELECT_WITH_ATTACH, LEGACY_MESSAGE_SELECT]) {
+    let legacyQuery = db
       .from('dm_messages')
-      .select(MODERN_MESSAGE_SELECT)
+      .select(selectCols)
       .eq('thread_id', thread.id)
-      .order('sent_at', { ascending: false })
+      .order('created_at', { ascending: false })
       .limit(limit);
     if (options.before) {
-      query = query.lt('sent_at', options.before);
+      legacyQuery = legacyQuery.lt('created_at', options.before);
     }
 
-    const modern = await query;
-    if (!modern.error) {
-      const normalized = ((modern.data ?? []) as Record<string, unknown>[])
+    const legacy = await legacyQuery;
+    if (!legacy.error) {
+      const normalized = ((legacy.data ?? []) as unknown as Record<string, unknown>[])
         .map((row) => normalizeDmMessageRow(row, thread))
         .reverse();
       return { messages: normalized, error: null };
     }
-    if (!isMissingColumnError(modern.error)) {
-      return { messages: [], error: modern.error };
+    lastLegacyErr = legacy.error;
+    if (!isMissingColumnError(legacy.error)) {
+      return { messages: [], error: legacy.error };
     }
   }
 
-  let legacyQuery = db
-    .from('dm_messages')
-    .select(LEGACY_MESSAGE_SELECT)
-    .eq('thread_id', thread.id)
-    .order('created_at', { ascending: false })
-    .limit(limit);
-  if (options.before) {
-    legacyQuery = legacyQuery.lt('created_at', options.before);
-  }
-
-  const legacy = await legacyQuery;
-  if (legacy.error) {
-    return { messages: [], error: legacy.error };
-  }
-  const normalized = ((legacy.data ?? []) as Record<string, unknown>[])
-    .map((row) => normalizeDmMessageRow(row, thread))
-    .reverse();
-  return { messages: normalized, error: null };
+  return { messages: [], error: lastLegacyErr };
 }
 
 export async function sendMessageInThread(
@@ -448,23 +487,57 @@ export async function sendMessageInThread(
   thread: NormalizedDmThread,
   senderId: string,
   recipientId: string,
-  body: string
+  body: string,
+  attachment?: DmAttachmentPayload | null
 ): Promise<{ message: NormalizedDmMessage | null; error: PostgrestErrorLike | null }> {
   const now = new Date().toISOString();
+  const hasAttach = Boolean(attachment?.url);
+  const attachFields = hasAttach
+    ? {
+        attachment_url: attachment!.url,
+        attachment_name: attachment!.name,
+        attachment_type: attachment!.type,
+        attachment_size: attachment!.size,
+      }
+    : {};
+  const previewText = body
+    ? truncateSnippet(body)
+    : hasAttach
+      ? `📎 ${truncateSnippet(attachment!.name || 'Attachment', 60)}`
+      : '';
+
+  const modernPayload: Record<string, unknown> = {
+    thread_id: thread.id,
+    sender_id: senderId,
+    body,
+    ...attachFields,
+  };
 
   if (thread.schemaVariant === 'modern') {
-    const modern = await db
+    let modern = await db
       .from('dm_messages')
-      .insert({
-        thread_id: thread.id,
-        sender_id: senderId,
-        body,
-      })
-      .select(MODERN_MESSAGE_SELECT)
+      .insert(modernPayload)
+      .select(hasAttach ? MODERN_MESSAGE_SELECT_WITH_ATTACH : MODERN_MESSAGE_SELECT)
       .single();
 
+    if (hasAttach && modern.error && isMissingColumnError(modern.error)) {
+      // Fallback: encode attachment link into message body if attachment columns are not migrated yet
+      const fallbackBody = [body, `[Attachment: ${attachment!.name}] ${attachment!.url}`]
+        .filter(Boolean)
+        .join('\n');
+      modern = await db
+        .from('dm_messages')
+        .insert({
+          thread_id: thread.id,
+          sender_id: senderId,
+          body: fallbackBody,
+        })
+        .select(MODERN_MESSAGE_SELECT)
+        .single();
+    }
+
     if (!modern.error && modern.data) {
-      const normalized = normalizeDmMessageRow(modern.data as Record<string, unknown>, thread);
+      const normalized = normalizeDmMessageRow(modern.data as unknown as Record<string, unknown>, thread);
       await db
         .from('dm_threads')
         .update({ last_message_at: normalized.created_at || now })
@@ -477,17 +550,37 @@ export async function sendMessageInThread(
     }
   }
 
-  const legacy = await db
+  const legacyPayload: Record<string, unknown> = {
+    thread_id: thread.id,
+    sender_id: senderId,
+    recipient_id: recipientId,
+    body,
+    created_at: now,
+    ...attachFields,
+  };
+
+  let legacy = await db
     .from('dm_messages')
-    .insert({
-      thread_id: thread.id,
-      sender_id: senderId,
-      recipient_id: recipientId,
-      body,
-      created_at: now,
-    })
-    .select(LEGACY_MESSAGE_SELECT)
+    .insert(legacyPayload)
+    .select(hasAttach ? LEGACY_MESSAGE_SELECT_WITH_ATTACH : LEGACY_MESSAGE_SELECT)
     .single();
+
+  if (hasAttach && legacy.error && isMissingColumnError(legacy.error)) {
+    const fallbackBody = [body, `[Attachment: ${attachment!.name}] ${attachment!.url}`]
+      .filter(Boolean)
+      .join('\n');
+    legacy = await db
+      .from('dm_messages')
+      .insert({
+        thread_id: thread.id,
+        sender_id: senderId,
+        recipient_id: recipientId,
+        body: fallbackBody,
+        created_at: now,
+      })
+      .select(LEGACY_MESSAGE_SELECT)
+      .single();
+  }
 
   if (legacy.error || !legacy.data) {
     return { message: null, error: legacy.error };
@@ -497,7 +590,7 @@ export async function sendMessageInThread(
   await db
     .from('dm_threads')
     .update({
-      last_message_text: truncateSnippet(body),
+      last_message_text: previewText,
       last_message_at: now,
       updated_at: now,
       ...(isUserA ? { user_a_last_read_at: now } : { user_b_last_read_at: now }),
@@ -505,7 +598,7 @@ export async function sendMessageInThread(
     .eq('id', thread.id);
 
   return {
-    message: normalizeDmMessageRow(legacy.data as Record<string, unknown>, thread),
+    message: normalizeDmMessageRow(legacy.data as unknown as Record<string, unknown>, thread),
     error: null,
   };
 }

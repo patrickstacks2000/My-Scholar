@@ -378,9 +378,18 @@ export function AdminLecturersTab({
             <AlertCircle className="h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
             <span>{localError}</span>
           </div>
-          <button type="button" onClick={() => setLocalError(null)} className="text-red-700">
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadDirectory()}
+              className="font-semibold underline hover:no-underline"
+            >
+              Retry
+            </button>
+            <button type="button" onClick={() => setLocalError(null)} aria-label="Dismiss error" className="text-red-700">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       )}
 

@@ -9,76 +9,109 @@ import {
   shouldAutoOpenTour,
 } from './components/FirstTimeTourModal';
 
-const AccountStatusLockout = lazy(() =>
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+) {
+  return lazy(async () => {
+    try {
+      return await factory();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isChunkError =
+        /failed to fetch dynamically imported module|importing a module script failed|loading chunk/i.test(
+          msg
+        );
+      if (isChunkError) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        try {
+          return await factory();
+        } catch (retryErr) {
+          if (typeof window !== 'undefined') {
+            const key = 'myscholar:chunk_reload_once';
+            if (!window.sessionStorage.getItem(key)) {
+              window.sessionStorage.setItem(key, '1');
+              window.location.reload();
+              return new Promise<{ default: T }>(() => {});
+            }
+          }
+          throw retryErr;
+        }
+      }
+      throw err;
+    }
+  });
+}
+
+const AccountStatusLockout = lazyWithRetry(() =>
   import('./components/AccountStatusLockout').then((m) => ({ default: m.AccountStatusLockout }))
 );
-const AdminPortalModal = lazy(() =>
+const AdminPortalModal = lazyWithRetry(() =>
   import('./components/AdminPortalModal').then((m) => ({ default: m.AdminPortalModal }))
 );
-const AdminPortalView = lazy(() =>
+const AdminPortalView = lazyWithRetry(() =>
   import('./components/AdminPortalView').then((m) => ({ default: m.AdminPortalView }))
 );
-const CoursePlayerView = lazy(() =>
+const CoursePlayerView = lazyWithRetry(() =>
   import('./components/CoursePlayerView').then((m) => ({ default: m.CoursePlayerView }))
 );
-const DashboardView = lazy(() =>
+const DashboardView = lazyWithRetry(() =>
   import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
 );
-const ExamFolderView = lazy(() =>
+const ExamFolderView = lazyWithRetry(() =>
   import('./components/ExamFolderView').then((m) => ({ default: m.ExamFolderView }))
 );
-const FileHubView = lazy(() =>
+const FileHubView = lazyWithRetry(() =>
   import('./components/FileHubView').then((m) => ({ default: m.FileHubView }))
 );
-const KuzipaView = lazy(() =>
+const KuzipaView = lazyWithRetry(() =>
   import('./components/KuzipaView').then((m) => ({ default: m.KuzipaView }))
 );
-const LecturerCourseStudio = lazy(() =>
+const LecturerCourseStudio = lazyWithRetry(() =>
   import('./components/LecturerCourseStudio').then((m) => ({ default: m.LecturerCourseStudio }))
 );
-const LecturerHubView = lazy(() =>
+const LecturerHubView = lazyWithRetry(() =>
   import('./components/LecturerHubView').then((m) => ({ default: m.LecturerHubView }))
 );
-const LecturerProfileView = lazy(() =>
+const LecturerProfileView = lazyWithRetry(() =>
   import('./components/LecturerProfileView').then((m) => ({ default: m.LecturerProfileView }))
 );
-const LegalDocumentModal = lazy(() =>
+const LegalDocumentModal = lazyWithRetry(() =>
   import('./components/LegalDocumentView').then((m) => ({ default: m.LegalDocumentModal }))
 );
-const LegalDocumentPage = lazy(() =>
+const LegalDocumentPage = lazyWithRetry(() =>
   import('./components/LegalDocumentView').then((m) => ({ default: m.LegalDocumentPage }))
 );
-const OnboardingWizard = lazy(() =>
+const OnboardingWizard = lazyWithRetry(() =>
   import('./components/OnboardingWizard').then((m) => ({ default: m.OnboardingWizard }))
 );
-const PaymentsView = lazy(() =>
+const PaymentsView = lazyWithRetry(() =>
   import('./components/PaymentsView').then((m) => ({ default: m.PaymentsView }))
 );
-const ProfileView = lazy(() =>
+const ProfileView = lazyWithRetry(() =>
   import('./components/ProfileView').then((m) => ({ default: m.ProfileView }))
 );
-const ResetPasswordView = lazy(() =>
+const ResetPasswordView = lazyWithRetry(() =>
   import('./components/ResetPasswordView').then((m) => ({ default: m.ResetPasswordView }))
 );
-const ShortCoursesView = lazy(() =>
+const ShortCoursesView = lazyWithRetry(() =>
   import('./components/ShortCoursesView').then((m) => ({ default: m.ShortCoursesView }))
 );
-const SocialHubView = lazy(() =>
+const SocialHubView = lazyWithRetry(() =>
   import('./components/SocialHubView').then((m) => ({ default: m.SocialHubView }))
 );
-const StudyCalendarView = lazy(() =>
+const StudyCalendarView = lazyWithRetry(() =>
   import('./components/StudyCalendarView').then((m) => ({ default: m.StudyCalendarView }))
 );
-const TeachingLedgerView = lazy(() =>
+const TeachingLedgerView = lazyWithRetry(() =>
   import('./components/TeachingLedgerView').then((m) => ({ default: m.TeachingLedgerView }))
 );
-const UpgradePaywallModal = lazy(() =>
+const UpgradePaywallModal = lazyWithRetry(() =>
   import('./components/UpgradePaywallModal').then((m) => ({ default: m.UpgradePaywallModal }))
 );
-const UploadResourceView = lazy(() =>
+const UploadResourceView = lazyWithRetry(() =>
   import('./components/UploadResourceView').then((m) => ({ default: m.UploadResourceView }))
 );
-const VideoHubView = lazy(() =>
+const VideoHubView = lazyWithRetry(() =>
   import('./components/VideoHubView').then((m) => ({ default: m.VideoHubView }))
 );
 import {
@@ -126,8 +159,14 @@ import {
   isPushNotificationSupported,
   isPushPromptDismissed,
   notifyMeaningfulActionForPush,
+  registerNativePushListeners,
   subscribeBrowserToPush,
-} from './utils/pushNotifications';
+} from './lib/pushNotifications';
+import {
+  APP_RESUME_EVENT,
+  DEEP_LINK_EVENT,
+  registerNativeLifecycleHandlers,
+} from './lib/nativeLifecycle';
 
 const ADMIN_TOKEN_STORAGE_KEY = 'myscholar_admin_token';
 
@@ -582,6 +621,92 @@ export default function App() {
     };
   }, [profile?.id]);
 
+  // Reconcile access/payments & peer Realtime connections on iOS/Android foreground resume + native push listeners
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const handleDeepLinkUrl = (rawUrl: string) => {
+      const parsed = parseAuthAndDeepLinkUrl(rawUrl);
+      if (parsed.pkceCode) {
+        void supabase.auth.exchangeCodeForSession(parsed.pkceCode).catch(() => undefined);
+      }
+      if (parsed.courseSlug) {
+        setCourseRoute(parsed.courseSlug);
+        setSection('courses');
+      } else if (parsed.targetSection) {
+        setCourseRoute(null);
+        setSection(parsed.targetSection);
+      }
+      if (parsed.paymentReturnStatus || parsed.paymentReturnRef) {
+        const refPart = parsed.paymentReturnRef ? ` (Ref: ${parsed.paymentReturnRef})` : '';
+        setSubscriptionBanner(
+          `Returned from payment${refPart}. Refreshing verification status…`
+        );
+        void access.refresh();
+        window.dispatchEvent(new CustomEvent('myscholar:payment-updated'));
+      }
+      // Support ?course=<uuid_or_slug> query param directly
+      try {
+        const u = new URL(rawUrl, window.location.origin);
+        const courseParam = u.searchParams.get('course');
+        if (courseParam && u.pathname.startsWith('/courses')) {
+          setCourseRoute(null);
+          setSection('courses');
+        }
+      } catch {
+        // Ignore malformed deep link
+      }
+    };
+
+    const cleanupLifecycle = registerNativeLifecycleHandlers({
+      onResume: () => {
+        if (profileRef.current?.id) {
+          void access.refresh();
+          const uid = profileRef.current.id;
+          if (isQueryableUserUuid(uid)) {
+            void usePeerConnectionsStore.getState().bindUser(uid);
+          }
+          window.dispatchEvent(new CustomEvent('myscholar:payment-updated'));
+        }
+      },
+      onDeepLink: handleDeepLinkUrl,
+    });
+
+    const handleDeepLinkEvent = (event: Event) => {
+      const custom = event as CustomEvent<{ url?: string }>;
+      if (custom.detail?.url) {
+        handleDeepLinkUrl(custom.detail.url);
+      }
+    };
+
+    const handleResumeEvent = () => {
+      void supabase.auth.getSession().then(({ data }) => {
+        if (data.session?.access_token) {
+          setSessionAccessToken(data.session.access_token);
+        }
+      });
+    };
+
+    window.addEventListener(DEEP_LINK_EVENT, handleDeepLinkEvent);
+    window.addEventListener(APP_RESUME_EVENT, handleResumeEvent);
+
+    void registerNativePushListeners({
+      getAccessToken: async () => {
+        const { data } = await supabase.auth.getSession();
+        return data.session?.access_token ?? null;
+      },
+      onForegroundNotification: (title, body) => {
+        setSubscriptionBanner(`${title}: ${body}`);
+      },
+    });
+
+    return () => {
+      cleanupLifecycle();
+      window.removeEventListener(DEEP_LINK_EVENT, handleDeepLinkEvent);
+      window.removeEventListener(APP_RESUME_EVENT, handleResumeEvent);
+    };
+  }, []);
+
   useEffect(() => {
     return () => {
       usePeerConnectionsStore.getState().stopRealtime();
@@ -622,6 +747,29 @@ export default function App() {
     };
   }, [sessionAccessToken, profile?.id]);
 
+  // Trigger idempotent welcome onboarding email once per user (enforced server-side via email_deliveries)
+  useEffect(() => {
+    if (!sessionAccessToken || !profile || !isQueryableUserUuid(profile.id)) return;
+    if (profile.role === 'admin' || !profile.onboarding_completed) return;
+    const storageKey = `myscholar_welcome_${profile.id}`;
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage.getItem(storageKey)) {
+        return;
+      }
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.setItem(storageKey, '1');
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    void fetch('/api/auth/welcome-onboarding', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${sessionAccessToken}`,
+      },
+    }).catch(() => undefined);
+  }, [sessionAccessToken, profile?.id, profile?.role, profile?.onboarding_completed]);
+
   // Enforce payments_only routing: keep user on /payments unless viewing an already-purchased short course
   useEffect(() => {
     if (!profile || profile.role === 'admin') return;
@@ -655,7 +803,12 @@ export default function App() {
 
     if (!canEnterWorkspace) return;
 
-    const subState = computeSubscriptionState(profile, Date.now(), userEntitlements);
+    const subState = computeSubscriptionState(
+      profile,
+      Date.now(),
+      userEntitlements,
+      access.accessState
+    );
     const paywallBlocked = profile.role !== 'admin' && subState.isAccessExpired;
     if (paywallBlocked) return;
 
@@ -925,7 +1078,12 @@ export default function App() {
     );
   }
 
-  const subscriptionState = computeSubscriptionState(profile, Date.now(), userEntitlements);
+  const subscriptionState = computeSubscriptionState(
+    profile,
+    Date.now(),
+    userEntitlements,
+    access.accessState
+  );
   const isPaymentsOnly =
     profile.role !== 'admin' &&
     (access.accessMode === 'payments_only' || subscriptionState.isAccessExpired);
@@ -1013,9 +1171,47 @@ export default function App() {
         onOpenLegal={(docId) => setLegalModalDoc(docId)}
         onReplayTour={() => setTourOpen(true)}
         entitlements={userEntitlements}
+        accessState={access.accessState}
         accessMode={isPaymentsOnly ? 'payments_only' : 'full'}
         subscriptionBanner={subscriptionBanner}
         onDismissBanner={() => setSubscriptionBanner(null)}
+        onNavigateUrl={(rawUrl) => {
+          const clean = (rawUrl || '').trim();
+          if (!clean) return;
+          if (/^https?:\/\//i.test(clean)) {
+            try {
+              const parsed = new URL(clean);
+              if (parsed.origin === window.location.origin) {
+                const pathPart = `${parsed.pathname}${parsed.search}`;
+                if (pathPart.startsWith('/courses/') && pathPart.length > 9) {
+                  setCourseRoute(parsed.pathname.replace('/courses/', '').replace(/\/+$/, ''));
+                  return;
+                }
+                const seg = parsed.pathname.replace(/^\/+/, '').split('/')[0] as WorkspaceSection;
+                if (seg) {
+                  setCourseRoute(null);
+                  setSection(isPaymentsOnly && seg !== 'payments' ? 'payments' : seg);
+                  return;
+                }
+              }
+            } catch {
+              // Ignore invalid URL
+            }
+            return;
+          }
+          if (clean.startsWith('/courses/') && !clean.startsWith('/courses?')) {
+            const slug = clean.replace('/courses/', '').split(/[?#]/)[0].trim();
+            if (slug) {
+              setCourseRoute(slug);
+              return;
+            }
+          }
+          const pathOnly = clean.split(/[?#]/)[0].replace(/^\/+/, '').trim() as WorkspaceSection;
+          if (pathOnly) {
+            setCourseRoute(null);
+            setSection(isPaymentsOnly && pathOnly !== 'payments' ? 'payments' : pathOnly);
+          }
+        }}
       >
         <Suspense fallback={<SectionSuspenseFallback />}>
           {courseRoute ? (
@@ -1082,6 +1278,7 @@ export default function App() {
             <PaymentsView
               profile={profile}
               entitlements={userEntitlements}
+              accessState={access.accessState}
               onEntitlementsRefreshed={(nextEnts) => {
                 setUserEntitlements(nextEnts);
                 void access.refresh();

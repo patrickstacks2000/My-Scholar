@@ -36,6 +36,7 @@ import {
 import {
   SUBSCRIPTION_EXPIRED_BANNER,
   type AccessMode,
+  type UserAccessState,
   type UserEntitlement,
 } from '../utils/entitlements';
 import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
@@ -80,9 +81,14 @@ interface AppShellProps {
   onOpenLegal?: (docId: LegalDocId) => void;
   onReplayTour?: () => void;
   entitlements?: ReadonlyArray<UserEntitlement> | null;
+  accessState?: Pick<
+    UserAccessState,
+    'access_mode' | 'subscription_status' | 'subscription_expires_at'
+  > | null;
   accessMode?: AccessMode;
   subscriptionBanner?: string | null;
   onDismissBanner?: () => void;
+  onNavigateUrl?: (url: string) => void;
   children: React.ReactNode;
 }
 
@@ -121,14 +127,16 @@ export function AppShell({
   onOpenLegal,
   onReplayTour,
   entitlements,
+  accessState,
   accessMode,
   subscriptionBanner,
   onDismissBanner,
+  onNavigateUrl,
   children,
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const { isInstallable, isInstalled, install } = usePWAInstall();
-  const subState = computeSubscriptionState(profile, Date.now(), entitlements);
+  const subState = computeSubscriptionState(profile, Date.now(), entitlements, accessState);
   const allowUpload = canUploadResources(profile);
   const showTeachingTab = isApprovedLecturer(profile);
   const isLecturerRole = profile.role === 'lecturer';
@@ -168,7 +176,7 @@ export function AppShell({
     ...(allowUpload
       ? [{ id: 'upload' as const, label: 'Upload Resource', icon: Upload }]
       : []),
-    { id: 'payments', label: 'Payments & Manual Verification', icon: CreditCard },
+    { id: 'payments', label: 'Payments & Receipts', icon: CreditCard },
     ...(isLecturerRole
       ? [
           {
@@ -192,7 +200,7 @@ export function AppShell({
     icon: React.ComponentType<{ className?: string }>;
     badgeDot?: boolean;
   }> = isPaymentsOnly
-    ? [{ id: 'payments', label: 'Payments & Manual Verification', icon: CreditCard }]
+    ? [{ id: 'payments', label: 'Payments & Receipts', icon: CreditCard }]
     : fullNavItems;
 
   const handleNavClick = (section: WorkspaceSection) => {
@@ -228,7 +236,7 @@ export function AppShell({
       }`}
     >
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200">
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 pt-safe pb-safe pl-safe">
         <div className="px-5 py-4 border-b border-slate-200">
           <BrandLogo size="sm" />
         </div>
@@ -328,14 +336,14 @@ export function AppShell({
             onClick={() => setMobileMenuOpen(false)}
             className="fixed inset-0 bg-slate-950/40"
           />
-          <aside className="relative z-10 flex h-full w-72 max-w-[85vw] flex-col bg-white border-r border-slate-200">
+          <aside className="relative z-10 flex h-full w-72 max-w-[85vw] flex-col bg-white border-r border-slate-200 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
               <BrandLogo size="sm" />
               <button
                 type="button"
                 aria-label="Close navigation menu"
                 onClick={() => setMobileMenuOpen(false)}
-                className="p-2 rounded-lg text-slate-600 hover:bg-slate-100"
+                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -441,14 +449,14 @@ export function AppShell({
         <OfflineBanner
           onOpenOfflineLibrary={() => handleNavClick(isPaymentsOnly ? 'payments' : 'files')}
         />
-        <header className="shrink-0 sticky top-0 z-20 bg-white/95 backdrop-blur-xs border-b border-slate-200 px-3 sm:px-8 py-2.5 sm:py-3.5">
-          <div className="max-w-6xl mx-auto flex items-center justify-between gap-2 sm:gap-8 min-w-0">
-            <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+        <header className="shrink-0 sticky top-0 z-20 bg-white/95 backdrop-blur-xs border-b border-slate-200 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 sm:py-3.5 pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] sm:px-8">
+          <div className="max-w-6xl mx-auto flex items-center justify-between gap-1.5 sm:gap-6 min-w-0">
+            <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1">
               <button
                 type="button"
                 aria-label="Open navigation menu"
                 onClick={() => setMobileMenuOpen(true)}
-                className="lg:hidden h-10 w-10 shrink-0 inline-flex items-center justify-center -ml-1.5 rounded-lg text-slate-600 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+                className="lg:hidden min-h-[44px] min-w-[44px] shrink-0 inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
               >
                 <Menu className="h-5 w-5" />
               </button>
@@ -459,27 +467,28 @@ export function AppShell({
                 <span className="text-slate-400 hidden sm:inline" aria-hidden="true">
                   /
                 </span>
-                <span className="font-display font-semibold text-slate-900 truncate">
+                <span className="font-display font-semibold text-slate-900 truncate text-[13px] sm:text-sm">
                   {SECTION_TITLES[activeSection]}
                 </span>
               </nav>
             </div>
 
-            <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
               {subState.isTrialActive && (
                 <>
                   <span
                     data-testid="subscription-status-badge"
-                    className="inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-900 whitespace-nowrap shrink-0"
+                    className="hidden xs:inline-flex sm:inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-2 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-medium text-amber-900 whitespace-nowrap shrink-0 max-w-[110px] sm:max-w-none truncate"
                   >
                     {subState.topBarBadgeLabel}
                   </span>
                   <button
                     type="button"
                     onClick={() => onOpenUpgrade('tier_2')}
-                    className="rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+                    className="rounded-lg bg-[#1E3A5F] px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
                   >
-                    Subscribe · ZMW 30/mo
+                    <span className="sm:hidden">Subscribe</span>
+                    <span className="hidden sm:inline">Subscribe · ZMW 30/mo</span>
                   </button>
                 </>
               )}
@@ -487,12 +496,19 @@ export function AppShell({
               {!subState.isTrialActive && subState.normalizedTier === 'tier_2' && (
                 <span
                   data-testid="subscription-status-badge"
-                  className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-900 whitespace-nowrap shrink-0"
+                  title={subState.detailLabel}
+                  className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-medium text-emerald-900 whitespace-nowrap shrink-0"
                 >
                   {isAdmin ? (
-                    <span>Admin · Unlimited</span>
+                    <>
+                      <span className="sm:hidden">Admin</span>
+                      <span className="hidden sm:inline">Admin · Unlimited</span>
+                    </>
                   ) : (
-                    <span>Subscribed · ZMW 30/mo</span>
+                    <>
+                      <span className="sm:hidden">Active</span>
+                      <span className="hidden sm:inline">Subscribed · ZMW 30/mo</span>
+                    </>
                   )}
                 </span>
               )}
@@ -501,17 +517,21 @@ export function AppShell({
                 <>
                   <span
                     data-testid="subscription-status-badge"
-                    className="inline-flex items-center gap-1.5 rounded-md border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-medium text-red-800 whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-medium text-red-800 whitespace-nowrap shrink-0 max-w-[104px] sm:max-w-none truncate"
                   >
-                    <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>{subState.topBarBadgeLabel}</span>
+                    <AlertCircle className="h-3 w-3 sm:h-3.5 sm:w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="sm:hidden">Expired</span>
+                    <span className="hidden sm:inline">{subState.topBarBadgeLabel}</span>
                   </span>
                   <button
                     type="button"
                     onClick={() => onOpenUpgrade('tier_2')}
-                    className="rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+                    className="rounded-lg bg-[#1E3A5F] px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
                   >
-                    {subState.hasExpiredSubscription ? 'Renew · ZMW 30/mo' : 'Subscribe · ZMW 30/mo'}
+                    <span className="sm:hidden">{subState.hasExpiredSubscription ? 'Renew' : 'Pay'}</span>
+                    <span className="hidden sm:inline">
+                      {subState.hasExpiredSubscription ? 'Renew · ZMW 30/mo' : 'Subscribe · ZMW 30/mo'}
+                    </span>
                   </button>
                 </>
               )}
@@ -529,8 +549,10 @@ export function AppShell({
               )}
 
               <NotificationsBellDrawer
+                userId={profile.id}
                 accessToken={accessToken ?? null}
                 onNavigateSection={(sec) => handleNavClick(sec as WorkspaceSection)}
+                onNavigateUrl={onNavigateUrl}
               />
 
               <button
@@ -538,7 +560,7 @@ export function AppShell({
                 onClick={onSignOut}
                 title="One-tap sign out"
                 aria-label="Sign out"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+                className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-0 sm:h-auto sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white sm:px-2.5 sm:py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
               >
                 <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span className="hidden sm:inline">Sign Out</span>
@@ -636,7 +658,7 @@ export function AppShell({
           </div>
         </main>
 
-        <div className={isKuzipaMobileFull ? 'hidden lg:block' : ''}>
+        <div className={isKuzipaMobileFull ? 'hidden lg:block' : 'pb-[env(safe-area-inset-bottom)] px-safe'}>
           <LegalFooterBar onOpenLegal={openLegal} />
         </div>
       </div>
