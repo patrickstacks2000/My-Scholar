@@ -5,8 +5,6 @@ import {
   Ban,
   Check,
   CheckCheck,
-  Download,
-  FileText,
   Flag,
   Loader2,
   MessageSquare,
@@ -28,11 +26,11 @@ import {
   formatDmSendError,
   formatFileSize,
   isDmPeerAllowed,
-  isImageAttachment,
   isPeerGateError,
-  isSafeAttachmentUrl,
   validateSocialAttachment,
 } from '../utils/social';
+import { extractAttachment, stripLegacyAttachmentText } from '../utils/chatAttachments';
+import { ChatAttachmentView } from './social/ChatAttachmentView';
 
 interface SocialHubInboxProps {
   currentUserId: string;
@@ -375,7 +373,7 @@ export function SocialHubInbox({
         // Fallback: direct authenticated upload to Supabase Storage bucket if server lacks service role
         const cleanName = file.name.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 120);
         const path = `${currentUserId}/${Date.now()}-${cleanName}`;
-        for (const bucket of ['dm-attachments', 'social-hub-files']) {
+        for (const bucket of ['social-hub-files', 'dm-attachments']) {
           const { error: upErr } = await supabase.storage.from(bucket).upload(path, file, {
             contentType: file.type || 'application/octet-stream',
             upsert: false,
@@ -676,7 +674,8 @@ export function SocialHubInbox({
                     <span className="mt-1 block truncate text-xs text-slate-500">
                       {thread.isBlocked && !effectiveIsAdmin
                         ? 'Blocked conversation'
-                        : thread.lastMessage?.body || 'No messages yet'}
+                        : stripLegacyAttachmentText(thread.lastMessage?.body) ||
+                          (thread.lastMessage ? 'Attachment' : 'No messages yet')}
                     </span>
                   </span>
                 </button>
@@ -779,12 +778,8 @@ export function SocialHubInbox({
                 )}
                 {messages.map((message) => {
                   const ownMessage = message.sender_id === currentUserId;
-                  const safeAttachUrl = isSafeAttachmentUrl(message.attachment_url)
-                    ? message.attachment_url!
-                    : null;
-                  const showImagePreview =
-                    safeAttachUrl &&
-                    isImageAttachment(message.attachment_type, message.attachment_name);
+                  const attachment = extractAttachment(message);
+                  const displayText = attachment ? attachment.text : message.body.trim();
 
                   return (
                     <div key={message.id} className={`flex ${ownMessage ? 'justify-end' : 'justify-start'}`}>
@@ -795,49 +790,13 @@ export function SocialHubInbox({
                             : 'rounded-bl-md border border-slate-200 bg-white text-slate-800'
                         }`}
                       >
-                        {safeAttachUrl && (
-                          <div className={message.body ? 'mb-2' : ''}>
-                            {showImagePreview ? (
-                              <a
-                                href={safeAttachUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="block overflow-hidden rounded-xl border border-black/10"
-                              >
-                                <img
-                                  src={safeAttachUrl}
-                                  alt={message.attachment_name || 'Shared image'}
-                                  className="max-h-56 w-full object-cover"
-                                  loading="lazy"
-                                />
-                              </a>
-                            ) : (
-                              <a
-                                href={safeAttachUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-xs transition-colors ${
-                                  ownMessage
-                                    ? 'border-white/25 bg-white/10 text-white hover:bg-white/20'
-                                    : 'border-slate-200 bg-slate-50 text-slate-800 hover:bg-slate-100'
-                                }`}
-                              >
-                                <FileText className="h-4 w-4 shrink-0" />
-                                <span className="min-w-0 flex-1 truncate font-medium">
-                                  {message.attachment_name || 'Attachment'}
-                                </span>
-                                {message.attachment_size ? (
-                                  <span className="shrink-0 opacity-75">
-                                    {formatFileSize(message.attachment_size)}
-                                  </span>
-                                ) : null}
-                                <Download className="h-3.5 w-3.5 shrink-0" />
-                              </a>
-                            )}
+                        {attachment && (
+                          <div className={displayText ? 'mb-2' : ''}>
+                            <ChatAttachmentView attachment={attachment} ownMessage={ownMessage} />
                           </div>
                         )}
-                        {message.body && (
-                          <p className="whitespace-pre-wrap break-words">{message.body}</p>
+                        {displayText && (
+                          <p className="whitespace-pre-wrap break-words">{displayText}</p>
                         )}
                         <div className={`mt-1 flex items-center justify-end gap-1 text-[10px] ${ownMessage ? 'text-blue-100' : 'text-slate-400'}`}>
                           <time dateTime={message.created_at}>
