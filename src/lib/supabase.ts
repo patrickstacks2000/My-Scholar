@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { getClientPlatform, getClientPlatformHeaders } from './platform';
 import {
   buildLecturerCredentialPath,
   buildScholarStoragePath,
@@ -2781,6 +2782,7 @@ export async function fetchTypedCheckoutTargets(): Promise<TypedCheckoutCatalog>
     supabase
       .from('short_courses')
       .select('id, title, course_code, price_zmw')
+      .eq('is_published', true)
       .order('title', { ascending: true })
       .limit(100),
     supabase
@@ -2999,8 +3001,10 @@ export async function submitGeneralPaymentRequest(params: {
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
+      ...getClientPlatformHeaders(),
     },
     body: JSON.stringify({
+      client_platform: getClientPlatform(),
       amount_zmw: Number(params.amountZmw),
       payment_purpose: params.paymentPurpose.trim(),
       payment_category: resolvedCategory,

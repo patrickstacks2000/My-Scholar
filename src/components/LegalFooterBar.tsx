@@ -13,16 +13,16 @@ interface LegalFooterBarProps {
 
 export function LegalFooterBar({ onOpenLegal, compact = false }: LegalFooterBarProps) {
   const handleAccountDeletionClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault();
     if (typeof document !== 'undefined') {
       const target = document.getElementById('account-deletion');
       if (target) {
-        event.preventDefault();
         target.scrollIntoView({ behavior: 'smooth', block: 'start' });
         return;
       }
     }
-    // Outside Profile view (e.g. signed out or other tabs), open mailto support & Privacy Policy rights section
-    onOpenLegal('privacy');
+    // Outside Profile view (e.g. signed out or other tabs), open the public deletion page
+    onOpenLegal('delete-account');
   };
 
   return (

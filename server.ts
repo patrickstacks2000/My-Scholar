@@ -7917,6 +7917,26 @@ async function startServer() {
   });
 
   // Submit a general manual-verification payment request (mandatory reference_code, optional locked target context)
+  const detectClientPlatformFromRequest = (
+    req: Request,
+    body: Record<string, unknown>
+  ): 'web' | 'android' | 'ios' => {
+    const header = String(req.headers['x-myscholar-client-platform'] ?? '')
+      .trim()
+      .toLowerCase();
+    if (header === 'android' || header === 'ios' || header === 'web') return header;
+
+    const bodyValue = typeof body.client_platform === 'string' ? body.client_platform.trim().toLowerCase() : '';
+    if (bodyValue === 'android' || bodyValue === 'ios' || bodyValue === 'web') return bodyValue;
+
+    const ua = String(req.headers['user-agent'] ?? '');
+    if (/android/i.test(ua) && (/;\s*wv\)/i.test(ua) || /Version\/\d+\.\d+ Chrome/i.test(ua))) {
+      return 'android';
+    }
+    if (/iPad|iPhone|iPod/.test(ua) && !/Safari\//.test(ua)) return 'ios';
+    return 'web';
+  };
+
   const handleCreatePaymentRequest = async (req: Request, res: Response) => {
     const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
     if (!identity.valid || !identity.userId) {
@@ -7994,6 +8014,33 @@ async function startServer() {
           : paymentPurpose;
 
       const typedOption = normalizeCheckoutItemType(body.item_type ?? paymentCategory);
+
+      // Store compliance: digital unlocks requested from an Android/iOS build must be sold
+      // through Google Play Billing or Apple StoreKit, never external mobile-money checkout.
+      const clientPlatform = detectClientPlatformFromRequest(req, body);
+      const nativeDigitalItemTypes = new Set([
+        'subscription',
+        'course',
+        'short_course',
+        'paper',
+        'paid_material',
+        'exam_unlock',
+      ]);
+      if (
+        clientPlatform !== 'web' &&
+        identity.isAdmin === false &&
+        (nativeDigitalItemTypes.has(typedOption ?? paymentCategory) ||
+          nativeDigitalItemTypes.has(paymentCategory))
+      ) {
+        res.status(403).json({
+          error:
+            'Digital purchases inside the Android or iOS app must go through Google Play Billing or Apple StoreKit. Open My Scholar in a web browser to pay with mobile money.',
+          code: 'NATIVE_IAP_REQUIRED',
+          client_platform: clientPlatform,
+        });
+        return;
+      }
+
       const requestedBillingMode =
         String(body.billing_mode ?? 'standard').trim().toLowerCase() === 'advance'
           ? 'advance'

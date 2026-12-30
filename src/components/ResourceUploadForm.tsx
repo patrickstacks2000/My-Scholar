@@ -24,6 +24,7 @@ import {
 } from '../lib/supabase';
 import {
   FILE_HUB_CATEGORIES,
+  MAX_STUDY_FILES_PER_UPLOAD,
   MAX_VIDEO_FILE_SIZE_BYTES,
   STUDY_MATERIAL_ACCEPT,
   VIDEO_FILE_ACCEPT,
@@ -228,6 +229,12 @@ export function ResourceUploadForm({
         (existing) => existing.name === file.name && existing.size === file.size
       );
       if (!duplicate) merged.push(file);
+    }
+    if (merged.length > MAX_STUDY_FILES_PER_UPLOAD) {
+      setErrorMessage(
+        `You can upload up to ${MAX_STUDY_FILES_PER_UPLOAD} study files at a time. Remove a file or upload this one separately.`
+      );
+      return;
     }
     if (selectedFiles.length <= 1 && merged.length > 1) {
       setUploadMode('separate');
@@ -1378,7 +1385,7 @@ export function ResourceUploadForm({
                 htmlFor="upload-study-files"
                 className="block text-sm font-medium text-slate-800 mb-1.5"
               >
-                Upload Study Files (Select multiple: PDF, PPT/PPTX, DOC/DOCX, TXT, PNG/JPG/WebP — max 20 MB each)
+                Upload Study Files (Select multiple: PDF, PPT/PPTX, DOC/DOCX, TXT, PNG/JPG/WebP — max 20 MB each, up to 10 files)
               </label>
               <input
                 id="upload-study-files"

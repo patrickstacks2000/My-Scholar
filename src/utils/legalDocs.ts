@@ -45,7 +45,8 @@ export type LegalDocId =
   | 'terms'
   | 'billing-and-refunds'
   | 'copyright'
-  | 'lecturer-terms';
+  | 'lecturer-terms'
+  | 'delete-account';
 
 export interface LegalBullet {
   label?: string;
@@ -60,7 +61,9 @@ export interface LegalSection {
 
 export interface LegalDocument {
   id: LegalDocId;
-  path: `/${LegalDocId}`;
+  path: string;
+  /** Legacy or alternate public paths that resolve to this document. */
+  aliases?: string[];
   title: string;
   shortLabel: string;
   effectiveDate: string;
@@ -188,7 +191,59 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         ],
       },
       {
-        heading: '8. Changes to This Policy & Contact',
+        heading: '8. Pricing, Payments & Store Purchases (ZMW)',
+        paragraphs: [
+          'All My Scholar prices are published in Zambian Kwacha (ZMW). The Unlimited Subscription is ZMW 30 per 30-day period (entitlement item key "subscription:30d"). Short courses are individually priced on their published course listing, and only courses with a published status and a valid database identifier can be purchased.',
+        ],
+        bullets: [
+          {
+            label: 'Web Checkout',
+            text: 'On the My Scholar website you pay by mobile money / local payment gateway, then submit the transaction reference for verification. We record the payment request, verification status, and the entitlement granted to your account.',
+          },
+          {
+            label: 'What We Store',
+            text: 'Payment amount, currency, payment method, reference code, verification status, and the entitlement ledger entry. We never store your mobile-money PIN, full card number, or bank credentials.',
+          },
+          {
+            label: 'Store Purchases (Google Play Billing / Apple StoreKit)',
+            text: 'When you buy a digital unlock inside the Android or iOS app, the transaction is processed by Google Play or the App Store. We receive a purchase token or receipt and the resulting entitlement status, not your card details. The store’s own privacy policy and payment terms apply to that transaction.',
+          },
+          {
+            label: 'Cross-Platform Access',
+            text: 'Entitlements belong to your My Scholar account, not to a device or store. A subscription or short course bought on the web applies in the app when you sign in with the same account, and store purchases can be recovered with Restore Purchases.',
+          },
+        ],
+      },
+      {
+        heading: '9. Kuzipa AI, Notifications & Moderation Data',
+        bullets: [
+          {
+            label: 'Kuzipa AI Processing',
+            text: 'Your prompts, pasted text, and study attachments are sent to our AI processing providers (Groq, Google Gemini, OpenRouter) to generate explanations, quizlets, practice-exam marking, and slide content. We do not use your prompts to train our own models, but these providers process the content to return a response — so never paste NRC numbers, passwords, PINs, or private medical records into Kuzipa.',
+          },
+          {
+            label: 'Push Notification Data',
+            text: 'If you enable push notifications we store a device push token (via Firebase Cloud Messaging for Android and APNs for iOS) plus your notification preferences and delivery records, so we can send and de-duplicate alerts. Disabling notifications in Profile Settings stops them and you can ask us to remove the token.',
+          },
+          {
+            label: 'Email Delivery Logs',
+            text: 'Transactional emails (receipts, reminders, account notices) are logged with recipient, template type, status, provider message identifier, and a de-duplication key so the same receipt is never sent twice. These logs are retained for support, fraud prevention, and accounting.',
+          },
+          {
+            label: 'Moderation Data',
+            text: 'Reports, blocks, flagged direct messages, admin review notes, and upload approval or rejection records are stored to keep the community safe. Safety records may be retained after account deletion where needed to prevent repeat abuse, resolve disputes, or meet legal obligations.',
+          },
+        ],
+      },
+      {
+        heading: '10. User Uploads, Copyright & Takedown',
+        paragraphs: [
+          'Study files you upload (PDF, PPT/PPTX, DOC/DOCX, text, and image attachments, plus video media linked or uploaded to resources) are stored in our Supabase storage buckets and reviewed by moderators before they appear publicly. Uploads are subject to the size and format limits shown on the upload screen.',
+          `If you believe uploaded material infringes your copyright, follow the notice-and-takedown procedure in our Copyright & Takedown policy (/copyright-takedown) or contact ${OPERATOR_DETAILS.supportEmail}. Verified notices are actioned within 48 hours.`,
+        ],
+      },
+      {
+        heading: '11. Changes to This Policy & Contact',
         paragraphs: [
           'We may update this Privacy Policy as My Scholar grows or as legal requirements evolve. Any updates will be posted on this page with a revised Effective Date.',
           `For data access, correction, deletion requests, or privacy questions, contact ${OPERATOR_DETAILS.representative} at ${OPERATOR_DETAILS.supportEmail} or ${OPERATOR_DETAILS.phone} (${OPERATOR_DETAILS.location}).`,
@@ -318,7 +373,8 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
   },
   {
     id: 'billing-and-refunds',
-    path: '/billing-and-refunds',
+    path: '/billing-refunds',
+    aliases: ['/billing-and-refunds', '/refund-policy'],
     title: 'Business Disclosures, Billing & Refund Policy — My Scholar',
     shortLabel: 'Billing & Refunds',
     effectiveDate: OPERATOR_DETAILS.effectiveDate,
@@ -361,7 +417,59 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         ],
       },
       {
-        heading: '3. Cancellation & Subscription Expiry',
+        heading: '3. What You Buy: Entitlements (ZMW)',
+        paragraphs: [
+          'Every purchase grants a specific entitlement recorded against your My Scholar account:',
+        ],
+        bullets: [
+          {
+            label: 'Unlimited Subscription — subscription:30d — ZMW 30',
+            text: 'One 30-day period of unlimited access to the File Hub, Video Hub, Kuzipa AI tutoring, Quizlets, Practice Exams, and AI marking. Access starts when the payment is verified (web) or confirmed by the store (Android/iOS) and expires at the end of the paid period unless renewed.',
+          },
+          {
+            label: 'Short Courses — published listings only',
+            text: 'A short course can be purchased only while it is published (is_published = true) and carries a valid database identifier. Its price is the ZMW amount shown on that course listing at checkout; unpublished or delisted courses cannot be sold.',
+          },
+          {
+            label: 'Single-Use Guard',
+            text: 'Checkout checks your entitlement ledger first. A standard checkout will not create a second payment request for an item you already hold, and advance renewal is only created when you explicitly confirm it — so a retried submission never grants duplicate access.',
+          },
+          {
+            label: 'Receipts',
+            text: 'A payment receipt is generated once per settled transaction. Receipts are de-duplicated by transaction, so retries or repeated verification do not send duplicate receipts.',
+          },
+        ],
+      },
+      {
+        heading: '4. Store Purchases (Google Play / Apple) vs Web Mobile Money',
+        paragraphs: [
+          'Where you buy changes who processes the payment and who handles refunds:',
+        ],
+        bullets: [
+          {
+            label: 'Android app — Google Play Billing',
+            text: 'Digital unlocks bought inside the Android app are sold and processed by Google Play. Prices, taxes and currency are shown by Google Play at confirmation. Billing disputes, cancellations and refunds for those purchases are handled by Google Play support under Google Play’s policies; use Restore Purchases in the app to recover purchases on a new device.',
+          },
+          {
+            label: 'iOS app — Apple StoreKit',
+            text: 'Digital unlocks bought inside the iOS app are sold and processed by Apple through In-App Purchase. Apple’s Media Services terms apply, and refunds are requested from Apple (reportaproblem.apple.com). Use Restore Purchases in the app to recover purchases after reinstalling.',
+          },
+          {
+            label: 'Web — ZMW mobile money / local gateway',
+            text: 'On the My Scholar website you pay in ZMW by mobile money or local gateway and submit the transaction reference. Airtel Money and other provider transaction fees charged by your provider are outside our control. Web purchases are refunded under this policy.',
+          },
+          {
+            label: 'No External Checkout Inside Store Apps',
+            text: 'The Android and iOS builds do not offer external mobile-money checkout for digital unlocks. If a web checkout page is opened inside a store build, the request is rejected and you are pointed to the store purchase options.',
+          },
+          {
+            label: 'One Account, All Platforms',
+            text: 'Entitlements follow your account. A subscription or short course bought on the web is available in the app with the same sign-in, and store purchases are available on the web once the store confirms them.',
+          },
+        ],
+      },
+      {
+        heading: '5. Cancellation & Subscription Expiry',
         bullets: [
           {
             text: 'Because My Scholar operates on a prepaid 30-day access cycle, your ZMW 30/month Unlimited Subscription ends automatically at the close of your 30-day period unless you choose to renew.',
@@ -372,11 +480,19 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         ],
       },
       {
-        heading: '4. Refund Policy',
+        heading: '6. Refund Policy',
         paragraphs: [
           'Because My Scholar provides immediate access to digital study materials, AI tutoring, and downloadable/viewable course content:',
         ],
         bullets: [
+          {
+            label: 'Store Purchases',
+            text: 'Refunds for Google Play or Apple in-app purchases are requested from the store that processed the payment. If the store approves a refund, the matching entitlement is removed from your account.',
+          },
+          {
+            label: 'Short Courses',
+            text: 'A short course fee is refundable only where you were charged twice for the same course, were charged without being enrolled, or the course could not be delivered. Once course modules have been accessed, the fee for that course is non-refundable except where Zambian consumer protection law requires otherwise.',
+          },
           {
             label: 'Duplicate or Erroneous Charges',
             text: 'If you are accidentally charged twice for the same subscription period or course, or charged without receiving access, we will issue a full refund or apply equivalent access credit within 7 business days after verifying the transaction reference.',
@@ -392,7 +508,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         ],
       },
       {
-        heading: '5. Complaints & Dispute Resolution',
+        heading: '7. Complaints & Dispute Resolution',
         paragraphs: [
           `If you have any billing issue, service complaint, or dispute, please contact us directly at ${OPERATOR_DETAILS.email} or ${OPERATOR_DETAILS.phone}. We aim to acknowledge all complaints within 2 business days and resolve them within 7 business days.`,
         ],
@@ -401,7 +517,8 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
   },
   {
     id: 'copyright',
-    path: '/copyright',
+    path: '/copyright-takedown',
+    aliases: ['/copyright'],
     title: 'Copyright, Student Uploads & Takedown Policy — My Scholar',
     shortLabel: 'Copyright & Takedown',
     effectiveDate: OPERATOR_DETAILS.effectiveDate,
@@ -462,6 +579,106 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         paragraphs: [
           `Send takedown notices to ${OPERATOR_DETAILS.email} (or WhatsApp ${OPERATOR_DETAILS.phone}). We review and remove verified infringing content within 48 hours of receiving a valid notice and disable access pending investigation where necessary.`,
           'Accounts that repeatedly upload unauthorized, leaked, or infringing material will be suspended or permanently terminated without refund and forfeited of any +2 free days contribution rewards.',
+        ],
+      },
+    ],
+  },
+  {
+    id: 'delete-account',
+    path: '/delete-account',
+    title: 'Account & Data Deletion Policy — My Scholar',
+    shortLabel: 'Account & Data Deletion',
+    effectiveDate: OPERATOR_DETAILS.effectiveDate,
+    sections: [
+      {
+        heading: '1. Delete Your Account Inside My Scholar',
+        paragraphs: [
+          'You can delete your own account without contacting support. The in-app flow is the fastest route and it takes effect immediately.',
+        ],
+        bullets: [
+          {
+            label: 'Step 1 — Sign in',
+            text: 'Sign in to the account you want to delete. Deletion is only available to the account owner while signed in.',
+          },
+          {
+            label: 'Step 2 — Open Profile / Settings',
+            text: 'Go to Profile (Settings) and find the "Delete Account & Personal Data" section.',
+          },
+          {
+            label: 'Step 3 — Confirm',
+            text: 'Choose Delete Account, read the confirmation dialog, type DELETE in capitals and enter your account password. The confirmation step exists so nobody deletes an account by accident.',
+          },
+          {
+            label: 'Step 4 — Teardown and sign-out',
+            text: 'On confirmation we tear down your profile and authentication record, revoke your active sessions, remove your push tokens, and sign you out of the app and website. You will not be able to sign in again with the deleted account.',
+          },
+          {
+            label: 'If your session has already expired',
+            text: 'The dialog still completes the deletion request and gives you a prepared email containing your account details, so a stale session never traps you in the account.',
+          },
+        ],
+      },
+      {
+        heading: '2. Request Deletion by Email or From the Web',
+        paragraphs: [
+          `If you cannot sign in, email ${OPERATOR_DETAILS.supportEmail} (or WhatsApp ${OPERATOR_DETAILS.phone}) with the subject "Account & Personal Data Deletion Request".`,
+          'Include the email address or username on the account and, if you have it, your User ID. We may ask one verification question to confirm you own the account before deleting it.',
+          'Email and web requests are actioned within 21 days, and normally much sooner. You will receive a confirmation when the deletion is complete.',
+        ],
+      },
+      {
+        heading: '3. What Is Deleted',
+        paragraphs: [
+          'When your account is deleted we remove or irreversibly anonymize:',
+        ],
+        bullets: [
+          { text: 'Your profile record: name, username, email, phone number, institution and programme details.' },
+          { text: 'Your authentication record, so the login can never be used again.' },
+          { text: 'Your study data: Kuzipa chat threads and prompts, quizlet attempts, practice-exam responses and marks, bookmarks, calendar entries, and course progress.' },
+          { text: 'Your social data: posts, direct messages, peer connections, and study-room membership.' },
+          { text: 'Your uploaded study files and attachments, and your push notification device tokens.' },
+          { text: 'Your notification and marketing preferences.' },
+        ],
+      },
+      {
+        heading: '4. What Is Retained, and Why',
+        paragraphs: [
+          'Some records must survive account deletion. These are kept only for the purpose that requires them, and are not used to contact you or to rebuild your profile:',
+        ],
+        bullets: [
+          {
+            label: 'Payment and entitlement ledger',
+            text: 'Transaction references, amounts, verification outcomes, and entitlement grants are retained for statutory accounting and tax records, to honour refunds and chargebacks, and to prevent duplicate or fraudulent payments. Where no statutory period applies we keep the minimum needed and then delete or anonymize it.',
+          },
+          {
+            label: 'Fraud prevention and security records',
+            text: 'Abuse signals, duplicate-reward and duplicate-payment checks, and security logs may be retained to stop the same abuse recurring and to protect other users.',
+          },
+          {
+            label: 'Moderation and safety records',
+            text: 'Reports you filed or that were filed about you, block records, and moderation decisions are retained so blocked users stay blocked and repeat offenders cannot re-register to repeat the behaviour.',
+          },
+          {
+            label: 'Email and notification delivery logs',
+            text: 'Delivery records (recipient, template type, status, provider message identifier, de-duplication key) are retained for support, fraud prevention, and accounting.',
+          },
+          {
+            label: 'Legal obligations and disputes',
+            text: 'Records may be retained where we are legally required to, or where they are needed to establish, exercise, or defend a legal claim.',
+          },
+        ],
+      },
+      {
+        heading: '5. Deletion Is Not the Same as Unsubscribing',
+        paragraphs: [
+          'You can stop marketing email at any time in Profile Settings without deleting your account. Deleting your account also ends any active subscription or short-course access immediately, with no refund for the remaining period except where this policy or Zambian consumer protection law provides one.',
+        ],
+      },
+      {
+        heading: '6. Your Other Rights & Contact',
+        paragraphs: [
+          'Under Zambia’s Data Protection Act No. 3 of 2021 you may also request access to your data, correction of inaccurate data, or object to specific processing. See our Privacy Policy (/privacy) for details, including how to complain to the Office of the Data Protection Commissioner.',
+          `Questions about deletion, or about what was retained: contact ${OPERATOR_DETAILS.representative} at ${OPERATOR_DETAILS.supportEmail} or ${OPERATOR_DETAILS.phone} (${OPERATOR_DETAILS.location}).`,
         ],
       },
     ],
@@ -574,13 +791,13 @@ export function getLegalDocument(docId: LegalDocId): LegalDocument {
 }
 
 export function getLegalDocPath(docId: LegalDocId): string {
-  return `/${docId}`;
+  return getLegalDocument(docId).path;
 }
 
 export function parseLegalDocFromPathname(pathname: string): LegalDocId | null {
   const clean = pathname.replace(/\/+$/, '').toLowerCase() || '/';
   for (const doc of LEGAL_DOCUMENTS) {
-    if (clean === doc.path) {
+    if (clean === doc.path || (doc.aliases ?? []).some((alias) => clean === alias)) {
       return doc.id;
     }
   }

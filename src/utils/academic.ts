@@ -143,6 +143,7 @@ export interface Resource {
 
 export const MAX_PDF_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB
 export const MAX_STUDY_FILE_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB per file
+export const MAX_STUDY_FILES_PER_UPLOAD = 10; // files per study-file upload bundle
 export const MAX_VIDEO_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB per video
 export const MAX_CREDENTIAL_DOC_BYTES = 50 * 1024 * 1024; // 50 MB Supabase Storage limit
 
