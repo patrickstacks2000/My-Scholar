@@ -21,12 +21,22 @@
     <priority>0.4</priority>
   </url>
   <url>
-    <loc>https://my-scholar.fly.dev/refund-policy</loc>
+    <loc>https://my-scholar.fly.dev/billing-refunds</loc>
     <changefreq>monthly</changefreq>
     <priority>0.4</priority>
   </url>
   <url>
-    <loc>https://my-scholar.fly.dev/data-rights</loc>
+    <loc>https://my-scholar.fly.dev/copyright-takedown</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.4</priority>
+  </url>
+  <url>
+    <loc>https://my-scholar.fly.dev/lecturer-terms</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.4</priority>
+  </url>
+  <url>
+    <loc>https://my-scholar.fly.dev/delete-account</loc>
     <changefreq>monthly</changefreq>
     <priority>0.4</priority>
   </url>

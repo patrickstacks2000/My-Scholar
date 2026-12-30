@@ -13,15 +13,19 @@ import {
 test('parseLegalDocFromPathname maps all public legal routes cleanly', () => {
   assert.equal(parseLegalDocFromPathname('/privacy'), 'privacy');
   assert.equal(parseLegalDocFromPathname('/terms/'), 'terms');
+  assert.equal(parseLegalDocFromPathname('/billing-refunds'), 'billing-and-refunds');
+  assert.equal(parseLegalDocFromPathname('/copyright-takedown'), 'copyright');
+  assert.equal(parseLegalDocFromPathname('/lecturer-terms'), 'lecturer-terms');
+  assert.equal(parseLegalDocFromPathname('/delete-account'), 'delete-account');
+  // Legacy paths keep resolving so old links and bookmarks still work
   assert.equal(parseLegalDocFromPathname('/billing-and-refunds'), 'billing-and-refunds');
   assert.equal(parseLegalDocFromPathname('/copyright'), 'copyright');
-  assert.equal(parseLegalDocFromPathname('/lecturer-terms'), 'lecturer-terms');
   assert.equal(parseLegalDocFromPathname('/dashboard'), null);
   assert.equal(parseLegalDocFromPathname('/'), null);
 });
 
 test('legal documents reflect operator details, ZMW 30/mo pricing, and clean prose without raw markdown', () => {
-  assert.equal(LEGAL_DOCUMENTS.length, 5);
+  assert.equal(LEGAL_DOCUMENTS.length, 6);
   assert.equal(OPERATOR_DETAILS.email, 'myscholarsupport@axiomtech.run.place');
   assert.equal(OPERATOR_DETAILS.phone, '+260975431580');
 
@@ -41,6 +45,10 @@ test('legal documents reflect operator details, ZMW 30/mo pricing, and clean pro
   assert.ok(JSON.stringify(getLegalDocument('privacy')).includes('Data Protection Act No. 3 of 2021'));
   assert.ok(JSON.stringify(getLegalDocument('copyright')).includes('48 hours'));
   assert.ok(JSON.stringify(getLegalDocument('lecturer-terms')).includes('70%'));
+  assert.ok(JSON.stringify(getLegalDocument('delete-account')).includes('myscholarsupport@axiomtech.run.place'));
+  assert.ok(JSON.stringify(getLegalDocument('delete-account')).includes('retained'));
+  assert.ok(JSON.stringify(getLegalDocument('billing-and-refunds')).includes('subscription:30d'));
+  assert.ok(JSON.stringify(getLegalDocument('privacy')).includes('Google Play'));
 });
 
 test('AI disclaimers and deletion mailto helper format cleanly', () => {

@@ -40,6 +40,7 @@ import { CourseProfileSelector } from './CourseProfileSelector';
 import { AppInstallGuideCard } from './AppInstallGuideCard';
 import { NotificationSettingsCard } from './NotificationSettingsCard';
 import {
+  LEGAL_DOCUMENTS,
   OPERATOR_DETAILS,
   getStoredMarketingOptIn,
 } from '../utils/legalDocs';
@@ -893,6 +894,14 @@ export function ProfileView({
             subscriptions will end with no further charges. Requests are processed within 21 days in
             accordance with Zambia&apos;s Data Protection Act.
           </p>
+          <p className="text-xs text-slate-600">
+            <a
+              href="/delete-account"
+              className="font-medium text-[#1E3A5F] hover:underline underline-offset-4"
+            >
+              Read what is deleted immediately and what is retained
+            </a>
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
@@ -920,6 +929,41 @@ export function ProfileView({
             <span>Delete Account</span>
           </button>
         </div>
+      </section>
+
+      {/* Legal & Policy Center — public pages, reachable without sign-in */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-3">
+        <div className="space-y-1">
+          <h2 className="font-display text-lg font-semibold text-slate-900">Legal &amp; Policies</h2>
+          <p className="text-sm text-slate-600 leading-relaxed">
+            Every policy below is published as a public page you can open without signing in.
+          </p>
+        </div>
+        <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {LEGAL_DOCUMENTS.map((doc) => (
+            <li key={doc.id}>
+              <a
+                href={doc.path}
+                className="block rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm font-medium text-[#1E3A5F] hover:bg-white hover:border-[#1E3A5F]/40"
+              >
+                {doc.shortLabel}
+              </a>
+            </li>
+          ))}
+        </ul>
+        <p className="text-xs text-slate-500">
+          Support:{' '}
+          <a
+            href={`mailto:${OPERATOR_DETAILS.supportEmail}`}
+            className="font-medium text-[#1E3A5F] hover:underline"
+          >
+            {OPERATOR_DETAILS.supportEmail}
+          </a>{' '}
+          ·{' '}
+          <a href={`tel:${OPERATOR_DETAILS.phone}`} className="font-mono tabular-nums hover:underline">
+            {OPERATOR_DETAILS.phone}
+          </a>
+        </p>
       </section>
 
       {deleteModalOpen && (
