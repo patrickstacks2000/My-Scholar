@@ -514,7 +514,7 @@ router.post('/api/social/dm/upload', async (req: Request, res: Response): Promis
     ? supabaseAdmin
     : createScopedSupabaseClient(req.headers.authorization);
 
-  const bucketsToTry = ['dm-attachments', 'social-hub-files'];
+  const bucketsToTry = ['social-hub-files', 'dm-attachments'];
   let lastError: string | null = null;
   for (const bucket of bucketsToTry) {
     const uploadRes = await db.storage.from(bucket).upload(objectPath, buffer, {
@@ -552,7 +552,7 @@ router.post('/api/social/dm/upload', async (req: Request, res: Response): Promis
   }
 
   res.status(500).json({
-    error: lastError || 'Unable to upload attachment. Ensure the dm-attachments storage bucket exists.',
+    error: lastError || 'Unable to upload attachment. Ensure the social-hub-files storage bucket exists.',
   });
 });
 

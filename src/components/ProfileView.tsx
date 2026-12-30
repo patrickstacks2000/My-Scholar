@@ -39,6 +39,7 @@ import {
 import { CourseProfileSelector } from './CourseProfileSelector';
 import { AppInstallGuideCard } from './AppInstallGuideCard';
 import { NotificationSettingsCard } from './NotificationSettingsCard';
+import { PermissionsPrivacyCard } from './PermissionsPrivacyCard';
 import {
   LEGAL_DOCUMENTS,
   OPERATOR_DETAILS,
@@ -879,6 +880,7 @@ export function ProfileView({
       {/* Mobile App & Android APK Install / Troubleshooting Guide */}
       <AppInstallGuideCard />
       <NotificationSettingsCard />
+      <PermissionsPrivacyCard />
 
       {/* Delete Account & Personal Data Section */}
       <section

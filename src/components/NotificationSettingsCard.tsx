@@ -9,6 +9,13 @@ import {
   registerPushSubscription,
   unsubscribeBrowserFromPush,
 } from '../lib/pushNotifications';
+import { usePermissionRequest } from '../hooks/usePermissionRequest';
+import { PermissionExplanationModal } from './PermissionExplanationModal';
+import {
+  getPermissionBlockedMessage,
+  normalizePermissionStatus,
+  requestNotificationAccess,
+} from '../utils/permissions';
 
 interface NotificationPreferencesState {
   peer_requests_push: boolean;
@@ -32,9 +39,22 @@ export function NotificationSettingsCard() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
-  const [permission, setPermission] = useState<NotificationPermission | 'unsupported'>(() =>
-    getNotificationPermissionState()
-  );
+  const notificationPermission = usePermissionRequest({
+    readStatus: () => normalizePermissionStatus(getNotificationPermissionState()),
+    request: requestNotificationAccess,
+    explainer: {
+      title: 'Turn on push alerts?',
+      description:
+        'My Scholar can notify you about direct messages, course unlocks and payment receipts. In-app alerts in the bell keep working either way.',
+      bullets: [
+        'You can turn this off again any time from this screen.',
+        'Android shows its own permission dialog after you confirm here.',
+      ],
+      confirmLabel: 'Enable Alerts',
+      cancelLabel: 'Not now',
+    },
+  });
+  const permission = notificationPermission.status;
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -128,8 +148,17 @@ export function NotificationSettingsCard() {
         await unsubscribeBrowserFromPush(token);
         setStatusMsg('Push alerts muted on this device.');
       } else {
+        const granted = await notificationPermission.requestPermission();
+        if (granted !== 'granted') {
+          setErrorMsg(
+            granted === 'denied'
+              ? `${getPermissionBlockedMessage('notifications')} In-app alerts still appear in the bell.`
+              : 'Notification permission was not granted.'
+          );
+          return;
+        }
         const res = await registerPushSubscription({ accessToken: token });
-        setPermission(res.permission);
+        await notificationPermission.refresh();
         if (res.ok) setStatusMsg(res.message);
         else setErrorMsg(res.message);
       }
@@ -224,6 +253,19 @@ export function NotificationSettingsCard() {
         </div>
       )}
 
+      {permission === 'denied' && (
+        <div
+          role="status"
+          className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+          <span>
+            {getPermissionBlockedMessage('notifications')} In-app alerts still appear in the bell —
+            see <strong>Settings → Permissions &amp; Privacy</strong> for the full guide.
+          </span>
+        </div>
+      )}
+
       {errorMsg && (
         <div role="alert" className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
@@ -266,6 +308,14 @@ export function NotificationSettingsCard() {
           ))}
         </div>
       )}
+
+      <PermissionExplanationModal
+        open={notificationPermission.explanationOpen}
+        explainer={notificationPermission.explainer}
+        pending={notificationPermission.pending}
+        onConfirm={() => void notificationPermission.confirmExplanation()}
+        onCancel={notificationPermission.cancelExplanation}
+      />
     </section>
   );
 }
