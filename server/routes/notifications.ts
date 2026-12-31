@@ -60,7 +60,6 @@ router.get('/api/notifications', async (req: Request, res: Response) => {
   const vapidPublicKey = getPublicVapidKey();
 
   try {
-    // 1. Primary modern table: public.notifications
     let modernQuery = supabaseAdmin
       .from('notifications')
       .select('id, title, body, category, action_url, metadata, read_at, created_at')
@@ -72,7 +71,25 @@ router.get('/api/notifications', async (req: Request, res: Response) => {
       modernQuery = modernQuery.eq('category', categoryFilter);
     }
 
-    const modernRes = await modernQuery;
+    let modernRes = await modernQuery;
+    if (
+      modernRes.error &&
+      (modernRes.error.code === '42703' ||
+        modernRes.error.code === 'PGRST204' ||
+        /metadata/i.test(String(modernRes.error.message ?? '')))
+    ) {
+      let fallbackQuery = supabaseAdmin
+        .from('notifications')
+        .select('id, title, body, category, action_url, read_at, created_at')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(limit);
+      if (categoryFilter !== 'all') {
+        fallbackQuery = fallbackQuery.eq('category', categoryFilter);
+      }
+      modernRes = await fallbackQuery as typeof modernRes;
+    }
+
     if (!modernRes.error) {
       const notifications = ((modernRes.data ?? []) as Array<Record<string, unknown>>).map(
         (item) => ({

@@ -35,43 +35,12 @@ router.get('/api/video-hub', async (req: Request, res: Response) => {
       userId = userData?.user?.id ?? null;
     }
 
-    let query = client
+    const { data, error } = await client
       .from('video_hub_items')
       .select('*')
+      .eq('item_type', 'video')
+      .eq('is_published', true)
       .order('created_at', { ascending: false });
-
-    if (userId) {
-      const withOwner = await client
-        .from('video_hub_items')
-        .select('*')
-        .or(`is_published.eq.true,created_by.eq.${userId}`)
-        .order('created_at', { ascending: false });
-
-      if (!withOwner.error) {
-        const rows = (withOwner.data ?? []).map((row) =>
-          normalizeHubRow(row as Record<string, unknown>)
-        );
-        res.json({ items: rows });
-        return;
-      }
-
-      const withUser = await client
-        .from('video_hub_items')
-        .select('*')
-        .or(`is_published.eq.true,user_id.eq.${userId}`)
-        .order('created_at', { ascending: false });
-
-      if (!withUser.error) {
-        const rows = (withUser.data ?? []).map((row) =>
-          normalizeHubRow(row as Record<string, unknown>)
-        );
-        res.json({ items: rows });
-        return;
-      }
-    }
-
-    query = query.eq('is_published', true);
-    const { data, error } = await query;
 
     if (error) {
       res.status(500).json({ error: error.message });

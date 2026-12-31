@@ -57,45 +57,10 @@ export async function GET(req: Request): Promise<Response> {
       userId = userData?.user?.id ?? null;
     }
 
-    if (userId) {
-      const withCreatedBy = await supabase
-        .from('video_hub_items')
-        .select('*')
-        .or(`is_published.eq.true,created_by.eq.${userId}`)
-        .order('created_at', { ascending: false });
-
-      if (!withCreatedBy.error) {
-        return Response.json(
-          {
-            items: (withCreatedBy.data ?? []).map((row) =>
-              normalizeHubRow(row as Record<string, unknown>)
-            ),
-          },
-          { headers: { 'Cache-Control': 'no-store' } }
-        );
-      }
-
-      const withUserId = await supabase
-        .from('video_hub_items')
-        .select('*')
-        .or(`is_published.eq.true,user_id.eq.${userId}`)
-        .order('created_at', { ascending: false });
-
-      if (!withUserId.error) {
-        return Response.json(
-          {
-            items: (withUserId.data ?? []).map((row) =>
-              normalizeHubRow(row as Record<string, unknown>)
-            ),
-          },
-          { headers: { 'Cache-Control': 'no-store' } }
-        );
-      }
-    }
-
     const { data, error } = await supabase
       .from('video_hub_items')
       .select('*')
+      .eq('item_type', 'video')
       .eq('is_published', true)
       .order('created_at', { ascending: false });
 

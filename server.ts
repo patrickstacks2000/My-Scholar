@@ -88,7 +88,6 @@ import {
   generateUnitWorkbookPdfBytes,
   hasRealWorkbookContent,
 } from './src/utils/workbookPdf.ts';
-import { dispatchWhatsAppReminder } from './server/lib/whatsappReminders.ts';
 import {
   assertPaidAccess,
   checkActiveEntitlementLedgerServer,
@@ -125,7 +124,6 @@ import { compactLecturerAuthMetadata } from './server/lib/lecturerMetadata.ts';
 import notificationsRouter from './server/routes/notifications.ts';
 import telemetryRouter from './server/routes/telemetry.ts';
 import { createAdminEmailsRouter } from './server/routes/admin-emails.ts';
-import { createReminderSettingsRouter } from './server/routes/reminder-settings.ts';
 import { dispatchTransactionalNotificationAndPush } from './server/lib/notificationsHelper.ts';
 import {
   resolveReceiptItemKey,
@@ -1245,7 +1243,6 @@ async function startServer() {
   app.use(notificationsRouter);
   app.use(telemetryRouter);
   app.use(createAdminEmailsRouter({ verifyAdmin: verifyAdminRequest }));
-  app.use(createReminderSettingsRouter({ verifyAdmin: verifyAdminRequest }));
   app.get('/api/health', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true });
   });
@@ -7919,26 +7916,6 @@ async function startServer() {
   });
 
   // Submit a general manual-verification payment request (mandatory reference_code, optional locked target context)
-  const detectClientPlatformFromRequest = (
-    req: Request,
-    body: Record<string, unknown>
-  ): 'web' | 'android' | 'ios' => {
-    const header = String(req.headers['x-myscholar-client-platform'] ?? '')
-      .trim()
-      .toLowerCase();
-    if (header === 'android' || header === 'ios' || header === 'web') return header;
-
-    const bodyValue = typeof body.client_platform === 'string' ? body.client_platform.trim().toLowerCase() : '';
-    if (bodyValue === 'android' || bodyValue === 'ios' || bodyValue === 'web') return bodyValue;
-
-    const ua = String(req.headers['user-agent'] ?? '');
-    if (/android/i.test(ua) && (/;\s*wv\)/i.test(ua) || /Version\/\d+\.\d+ Chrome/i.test(ua))) {
-      return 'android';
-    }
-    if (/iPad|iPhone|iPod/.test(ua) && !/Safari\//.test(ua)) return 'ios';
-    return 'web';
-  };
-
   const handleCreatePaymentRequest = async (req: Request, res: Response) => {
     const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
     if (!identity.valid || !identity.userId) {
@@ -8016,32 +7993,6 @@ async function startServer() {
           : paymentPurpose;
 
       const typedOption = normalizeCheckoutItemType(body.item_type ?? paymentCategory);
-
-      // Store compliance: digital unlocks requested from an Android/iOS build must be sold
-      // through Google Play Billing or Apple StoreKit, never external mobile-money checkout.
-      const clientPlatform = detectClientPlatformFromRequest(req, body);
-      const nativeDigitalItemTypes = new Set([
-        'subscription',
-        'course',
-        'short_course',
-        'paper',
-        'paid_material',
-        'exam_unlock',
-      ]);
-      if (
-        clientPlatform !== 'web' &&
-        identity.isAdmin === false &&
-        (nativeDigitalItemTypes.has(typedOption ?? paymentCategory) ||
-          nativeDigitalItemTypes.has(paymentCategory))
-      ) {
-        res.status(403).json({
-          error:
-            'Digital purchases inside the Android or iOS app must go through Google Play Billing or Apple StoreKit. Open My Scholar in a web browser to pay with mobile money.',
-          code: 'NATIVE_IAP_REQUIRED',
-          client_platform: clientPlatform,
-        });
-        return;
-      }
 
       const requestedBillingMode =
         String(body.billing_mode ?? 'standard').trim().toLowerCase() === 'advance'
@@ -9894,7 +9845,7 @@ async function startServer() {
     }
   });
 
-  // Manual WhatsApp Reminder Dispatch Route
+  // Manual Brevo Email Reminder Dispatch Route (enqueues into public.email_reminders)
   app.post('/api/reminders/dispatch', async (req: Request, res: Response) => {
     const authAdmin = await verifyAdminRequest(req.headers.authorization);
     const authUser = await verifySupabaseUser(req.headers.authorization);
@@ -9913,7 +9864,7 @@ async function startServer() {
     try {
       const { data: profile } = await supabaseAdmin
         .from('profiles')
-        .select('id, full_name, whatsapp_phone, whatsapp_opt_in')
+        .select('id, full_name, email, correspondence_email')
         .eq('id', targetUserId)
         .single();
 
@@ -9922,14 +9873,9 @@ async function startServer() {
         return;
       }
 
-      if (profile.whatsapp_opt_in !== true) {
-        res.status(400).json({ error: 'User has opted out of WhatsApp reminders.' });
-        return;
-      }
-
-      const phone = typeof profile.whatsapp_phone === 'string' ? profile.whatsapp_phone.trim() : '';
-      if (!phone) {
-        res.status(400).json({ error: 'User WhatsApp phone number is not configured.' });
+      const recipientEmail = String(profile.correspondence_email || profile.email || '').trim().toLowerCase();
+      if (!recipientEmail || !recipientEmail.includes('@')) {
+        res.status(400).json({ error: 'User email address is not configured.' });
         return;
       }
 
@@ -9942,29 +9888,70 @@ async function startServer() {
         .limit(1)
         .maybeSingle();
 
-      const result = await dispatchWhatsAppReminder({
-        fullName: typeof profile.full_name === 'string' ? profile.full_name : 'Scholar',
-        phone,
-        daysRemaining: 3,
-        amountZmw: 30,
-        dryRun: Boolean(body.dryRun),
-      });
+      const fullName = typeof profile.full_name === 'string' && profile.full_name.trim()
+        ? profile.full_name.trim()
+        : 'Scholar';
+      const subject = 'My Scholar Renewal Reminder · Subscription expires in 3 days';
+      const textBody = [
+        `Hello ${fullName},`,
+        '',
+        'Your My Scholar Unlimited Subscription expires in 3 days.',
+        'Renew now for ZMW 30 to maintain uninterrupted access to the File Hub, Video Hub, Kuzipa AI, and Practice Exams.',
+        '',
+        'Renew at: https://my-scholar.fly.dev/?section=payments',
+        'Support: myscholarsupport@axiomtech.run.place',
+      ].join('\n');
+      const esc = (v: string) =>
+        v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      const htmlBody = `<div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px;color:#0f172a;"><h2>${esc(subject)}</h2><p>Hello ${esc(fullName)},</p><p>Your My Scholar Unlimited Subscription expires in 3 days. Renew now for <strong>ZMW 30</strong> to keep uninterrupted access.</p><p><a href="https://my-scholar.fly.dev/?section=payments" style="display:inline-block;background:#1E3A5F;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600;">Renew Subscription</a></p><p style="font-size:12px;color:#64748b;">Support: myscholarsupport@axiomtech.run.place</p></div>`;
 
-      if (result.success) {
-        await supabaseAdmin
-          .from('subscriptions')
-          .update({ reminder_3d_sent_at: new Date().toISOString() })
-          .eq('user_id', targetUserId)
-          .eq('status', 'active');
+      if (body.dryRun) {
+        res.json({
+          success: true,
+          dryRun: true,
+          channel: 'email',
+          recipientEmail,
+          subject,
+          reminder_3d_sent_at: sub?.reminder_3d_sent_at ?? null,
+        });
+        return;
+      }
+
+      const dedupeKey = `manual_renewal_${targetUserId}_${new Date().toISOString().slice(0, 10)}`;
+      const { data: queued, error: queueErr } = await supabaseAdmin
+        .from('email_reminders')
+        .upsert(
+          {
+            user_id: targetUserId,
+            recipient_email: recipientEmail,
+            dedupe_key: dedupeKey,
+            reminder_type: 'renewal_reminder_3d',
+            channel: 'email',
+            subject,
+            html_body: htmlBody,
+            text_body: textBody,
+            scheduled_for: new Date().toISOString(),
+            status: 'pending',
+          },
+          { onConflict: 'dedupe_key' }
+        )
+        .select('id, status, scheduled_for')
+        .maybeSingle();
+
+      if (queueErr) {
+        res.status(500).json({ error: queueErr.message });
+        return;
       }
 
       res.json({
-        ...result,
+        success: true,
+        channel: 'email',
+        queued: queued ?? null,
         reminder_3d_sent_at: sub?.reminder_3d_sent_at ?? null,
       });
     } catch (err) {
       logServerError('reminders.dispatch', err);
-      res.status(500).json({ error: 'Failed to dispatch WhatsApp reminder.' });
+      res.status(500).json({ error: 'Failed to queue email reminder.' });
     }
   });
 
@@ -10051,69 +10038,6 @@ async function startServer() {
       logServerError('auth.welcomeOnboarding', err);
       res.status(500).json({ error: 'Failed to dispatch welcome email.' });
     }
-  });
-
-  // WhatsApp Webhook Stop / Unsubscribe Handler
-  app.post('/api/webhooks/whatsapp-stop', async (req: Request, res: Response) => {
-    // 1. Verify webhook signature before parsing JSON (if signature header provided)
-    const signature = (req.headers['x-hub-signature-256'] || req.headers['x-hub-signature']) as string | undefined;
-    const webhookSecret = process.env.WHATSAPP_WEBHOOK_SECRET || process.env.WHATSAPP_APP_SECRET;
-
-    if (signature && webhookSecret) {
-      const rawBody = (req as unknown as { rawBody?: Buffer }).rawBody || Buffer.from(JSON.stringify(req.body));
-      const expected = 'sha256=' + crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
-      const sigBuf = Buffer.from(signature, 'utf8');
-      const expectedBuf = Buffer.from(expected, 'utf8');
-      if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
-        res.status(401).json({ error: 'Invalid webhook signature.' });
-        return;
-      }
-    }
-
-    const body = (req.body ?? {}) as {
-      entry?: Array<{
-        changes?: Array<{
-          value?: {
-            messages?: Array<{
-              from?: string;
-              text?: { body?: string };
-            }>;
-          };
-        }>;
-      }>;
-      From?: string;
-      Body?: string;
-      text?: string;
-      phone?: string;
-    };
-
-    let phone = '';
-    let incomingText = '';
-
-    if (body.From && body.Body) {
-      phone = String(body.From).replace(/^\+/, '').trim();
-      incomingText = String(body.Body).trim();
-    } else if (body.phone && body.text) {
-      phone = String(body.phone).replace(/^\+/, '').trim();
-      incomingText = String(body.text).trim();
-    } else {
-      const msg = body.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
-      if (msg?.from) phone = String(msg.from).replace(/^\+/, '').trim();
-      if (msg?.text?.body) incomingText = String(msg.text.body).trim();
-    }
-
-    const upperText = incomingText.toUpperCase();
-    if (upperText === 'STOP' || upperText === 'UNSUBSCRIBE' || upperText.includes('STOP') || upperText.includes('UNSUBSCRIBE')) {
-      const cleanPhone = phone.replace(/[^0-9]/g, '');
-      if (cleanPhone || phone) {
-        await supabaseAdmin
-          .from('profiles')
-          .update({ whatsapp_opt_in: false, whatsapp_reminders_opt_in: false })
-          .or(`whatsapp_phone.ilike.%${cleanPhone}%,whatsapp_phone.ilike.%${phone}%`);
-      }
-    }
-
-    res.status(200).send('EVENT_RECEIVED');
   });
 
   // Email Marketing Unsubscribe Route

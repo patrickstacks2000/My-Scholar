@@ -193,22 +193,14 @@ export function AppShell({
       : []),
   ];
 
-  // When access_mode === 'payments_only', hide all other workspace tabs except Payments & Manual Verification
   const navItems: Array<{
     id: WorkspaceSection;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     badgeDot?: boolean;
-  }> = isPaymentsOnly
-    ? [{ id: 'payments', label: 'Payments & Receipts', icon: CreditCard }]
-    : fullNavItems;
+  }> = fullNavItems;
 
   const handleNavClick = (section: WorkspaceSection) => {
-    if (isPaymentsOnly && section !== 'payments') {
-      onSelectSection('payments');
-      setMobileMenuOpen(false);
-      return;
-    }
     if (section === 'admin' && !isAdmin && onOpenAdminPortal) {
       onOpenAdminPortal();
       setMobileMenuOpen(false);
@@ -307,7 +299,7 @@ export function AppShell({
               <span>Install App</span>
             </button>
           )}
-          {onReplayTour && !isPaymentsOnly && (
+          {onReplayTour && (
             <button
               type="button"
               onClick={onReplayTour}
@@ -414,7 +406,7 @@ export function AppShell({
                   <span>Install App</span>
                 </button>
               )}
-              {onReplayTour && !isPaymentsOnly && (
+              {onReplayTour && (
                 <button
                   type="button"
                   onClick={() => {
@@ -447,7 +439,7 @@ export function AppShell({
         }`}
       >
         <OfflineBanner
-          onOpenOfflineLibrary={() => handleNavClick(isPaymentsOnly ? 'payments' : 'files')}
+          onOpenOfflineLibrary={() => handleNavClick('files')}
         />
         <header className="shrink-0 sticky top-0 z-20 bg-white/95 backdrop-blur-xs border-b border-slate-200 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 sm:py-3.5 pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] sm:px-8">
           <div className="max-w-6xl mx-auto flex items-center justify-between gap-1.5 sm:gap-6 min-w-0">
@@ -536,17 +528,15 @@ export function AppShell({
                 </>
               )}
 
-              {!isPaymentsOnly && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleNavClick(activeSection === 'files' ? 'videos' : 'files')
-                  }
-                  className="hidden md:inline-flex rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
-                >
-                  {activeSection === 'files' ? 'Browse Video Hub' : 'Browse File Hub'}
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() =>
+                  handleNavClick(activeSection === 'files' ? 'videos' : 'files')
+                }
+                className="hidden md:inline-flex rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+              >
+                {activeSection === 'files' ? 'Browse Video Hub' : 'Browse File Hub'}
+              </button>
 
               <NotificationsBellDrawer
                 userId={profile.id}
@@ -587,13 +577,24 @@ export function AppShell({
               <div
                 role="alert"
                 data-testid="payments-only-banner"
-                className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs sm:text-sm font-medium text-amber-950"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs sm:text-sm font-medium text-amber-950"
               >
-                <AlertCircle
-                  className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
-                  aria-hidden="true"
-                />
-                <span>{SUBSCRIPTION_EXPIRED_BANNER}</span>
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <AlertCircle
+                    className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                  <span>{SUBSCRIPTION_EXPIRED_BANNER}</span>
+                </div>
+                {activeSection !== 'payments' && (
+                  <button
+                    type="button"
+                    onClick={() => handleNavClick('payments')}
+                    className="rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Go to Payments
+                  </button>
+                )}
               </div>
             )}
             {subscriptionBanner && (

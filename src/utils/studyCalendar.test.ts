@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildWhatsAppReminderLink,
+  buildEmailReminderHtml,
+  buildEmailReminderSubject,
   computeExamCountdown,
   getWeekStartIso,
   shiftWeekIso,
@@ -71,12 +72,18 @@ test('summarizeWeeklyTopics computes session progress percentage accurately', ()
   assert.equal(summary.percentComplete, 75);
 });
 
-test('buildWhatsAppReminderLink formats https://wa.me/<digits>?text=...', () => {
-  const url = buildWhatsAppReminderLink('+260 971-234567', 'EC201 Exam tomorrow at 09:00');
-  assert.equal(
-    url,
-    'https://wa.me/260971234567?text=EC201%20Exam%20tomorrow%20at%2009%3A00'
-  );
+test('buildEmailReminderHtml escapes user text safely and formats subject', () => {
+  const subject = buildEmailReminderSubject('exam_countdown', 'EC201 Exam tomorrow at 09:00');
+  assert.match(subject, /^My Scholar Exam Reminder · EC201 Exam tomorrow/);
+  const html = buildEmailReminderHtml({
+    subject,
+    messageBody: 'Bring calculator <script>alert(1)</script>\nRoom B2',
+    recipientName: 'Chanda & Sons',
+  });
+  assert.ok(!html.includes('<script>'));
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(html.includes('Chanda &amp; Sons'));
+  assert.ok(html.includes('<br />Room B2'));
 });
 
 test('form validators reject missing fields and accept valid inputs', () => {
@@ -96,16 +103,25 @@ test('form validators reject missing fields and accept valid inputs', () => {
     validateReminderForm({
       scheduledFor: '2026-11-26T08:00',
       messageBody: 'Revise EC201',
-      channel: 'whatsapp',
-      phoneNumber: '',
+      channel: 'email',
+      email: '',
     })
   );
   assert.equal(
     validateReminderForm({
       scheduledFor: '2026-11-26T08:00',
       messageBody: 'Revise EC201',
-      channel: 'whatsapp',
-      phoneNumber: '+260971234567',
+      channel: 'email',
+      email: 'student@myscholar.app',
+    }),
+    null
+  );
+  assert.equal(
+    validateReminderForm({
+      scheduledFor: '2026-11-26T08:00',
+      messageBody: 'Revise EC201',
+      channel: 'in_app',
+      email: '',
     }),
     null
   );

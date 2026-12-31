@@ -38,8 +38,6 @@ import {
   type PaymentCategory,
 } from '../utils/subscription';
 import { reportPaymentCorrelationError } from '../utils/telemetry';
-import { getClientPlatform, isStoreNativePlatform } from '../lib/platform';
-import { StoreNativeCheckoutPanel } from './StoreNativeCheckoutPanel';
 
 interface GeneralPaymentRequestFormProps {
   checkoutContext?: CheckoutContext;
@@ -431,28 +429,6 @@ export function GeneralPaymentRequestForm({
       setSubmitting(false);
     }
   };
-
-  // App Store / Google Play rules: digital unlocks inside native builds must use store IAP,
-  // never external mobile-money checkout.
-  const clientPlatform = getClientPlatform();
-  if (isStoreNativePlatform(clientPlatform)) {
-    const nativeItemKey = checkoutContext
-      ? checkoutContext.course_id
-        ? `short_course:${checkoutContext.course_id}`
-        : checkoutContext.resource_id
-          ? `paper:${checkoutContext.resource_id}`
-          : `${checkoutContext.payment_type}`
-      : 'subscription:30d';
-    return (
-      <StoreNativeCheckoutPanel
-        platform={clientPlatform}
-        itemKey={nativeItemKey}
-        itemTitle={checkoutContext?.title || resolvedDefaultPurpose}
-        amountZmw={resolvedDefaultAmount}
-        onCancel={onCancel}
-      />
-    );
-  }
 
   if (submittedRequest) {
     const confirmedRef =

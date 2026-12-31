@@ -145,12 +145,16 @@ export async function fetchVideoHubTopicSuggestions(params: {
   token?: string | null;
 }): Promise<string[]> {
   const fallback = generateFallbackStudyTopics(params);
+  const token = params.token?.trim() || '';
+  if (!token) {
+    return fallback;
+  }
   try {
     const res = await fetch('/api/video-hub/topic-suggestions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(params.token ? { Authorization: `Bearer ${params.token}` } : {}),
+        Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({
         query: params.query,

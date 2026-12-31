@@ -48,7 +48,7 @@ test('legal documents reflect operator details, ZMW 30/mo pricing, and clean pro
   assert.ok(JSON.stringify(getLegalDocument('delete-account')).includes('myscholarsupport@axiomtech.run.place'));
   assert.ok(JSON.stringify(getLegalDocument('delete-account')).includes('retained'));
   assert.ok(JSON.stringify(getLegalDocument('billing-and-refunds')).includes('subscription:30d'));
-  assert.ok(JSON.stringify(getLegalDocument('privacy')).includes('Google Play'));
+  assert.ok(JSON.stringify(getLegalDocument('privacy')).includes('subscription:30d'));
 });
 
 test('AI disclaimers and deletion mailto helper format cleanly', () => {

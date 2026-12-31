@@ -38,8 +38,9 @@ import {
 } from '../utils/academic';
 import { CourseProfileSelector } from './CourseProfileSelector';
 import { AppInstallGuideCard } from './AppInstallGuideCard';
+import { CredentialsSecurityCard } from './CredentialsSecurityCard';
 import { NotificationSettingsCard } from './NotificationSettingsCard';
-import { PermissionsPrivacyCard } from './PermissionsPrivacyCard';
+import { normalizeEmail, normalizePhoneToE164 } from '../utils/credentialNormalization';
 import {
   LEGAL_DOCUMENTS,
   OPERATOR_DETAILS,
@@ -78,8 +79,8 @@ export function ProfileView({
       getStoredMarketingOptIn(profile.correspondence_email);
     return stored ?? false;
   });
-  const [whatsappOptIn, setWhatsappOptIn] = useState<boolean>(() => {
-    return Boolean(profile.whatsapp_reminders_opt_in);
+  const [emailRemindersOptIn, setEmailRemindersOptIn] = useState<boolean>(() => {
+    return profile.email_reminders_opt_in !== false;
   });
 
   // Data export state
@@ -248,9 +249,9 @@ export function ProfileView({
       const updated = await saveOnboardingProfile({
         userId: profile.id,
         role: profile.role,
-        fullName: values.fullName,
-        correspondenceEmail: values.correspondenceEmail,
-        phoneNumber: values.phoneNumber,
+        fullName: values.fullName.trim(),
+        correspondenceEmail: normalizeEmail(values.correspondenceEmail),
+        phoneNumber: normalizePhoneToE164(values.phoneNumber) || values.phoneNumber.trim(),
         institutionId: values.isSelfEmployed ? null : values.institutionId || null,
         institutionName: values.isSelfEmployed ? 'Self-Employed' : values.institutionName,
         isSelfEmployed: values.isSelfEmployed,
@@ -266,7 +267,7 @@ export function ProfileView({
         qualificationDocUrl,
         qualificationDocName,
         marketingOptIn,
-        whatsappOptIn,
+        emailRemindersOptIn,
       });
       setCredentialFile(null);
       onProfileUpdated(updated);
@@ -785,17 +786,17 @@ export function ProfileView({
             </label>
 
             <label
-              htmlFor="profile-whatsapp-optin"
+              htmlFor="profile-email-reminders-optin"
               className="flex items-start gap-2.5 text-sm text-slate-800 cursor-pointer pt-2"
             >
               <input
-                id="profile-whatsapp-optin"
+                id="profile-email-reminders-optin"
                 type="checkbox"
-                checked={whatsappOptIn}
-                onChange={(e) => setWhatsappOptIn(e.target.checked)}
+                checked={emailRemindersOptIn}
+                onChange={(e) => setEmailRemindersOptIn(e.target.checked)}
                 className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F] shrink-0"
               />
-              <span>Send me WhatsApp reminders about upcoming exams, study tips, and subscription renewals (+260975431580)</span>
+              <span>Send me email reminders about upcoming exams, study topics, and subscription renewals</span>
             </label>
             <p className="text-xs text-slate-500 pl-6.5">
               Essential account notices (password resets, payment confirmations, and upload
@@ -877,10 +878,12 @@ export function ProfileView({
         </div>
       </section>
 
+      {/* Credentials & Sign-In Security Section */}
+      <CredentialsSecurityCard profile={profile} />
+
       {/* Mobile App & Android APK Install / Troubleshooting Guide */}
       <AppInstallGuideCard />
       <NotificationSettingsCard />
-      <PermissionsPrivacyCard />
 
       {/* Delete Account & Personal Data Section */}
       <section

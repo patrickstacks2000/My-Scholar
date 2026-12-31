@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -32,8 +32,10 @@ import {
   generateShortCourseUnitsBatch,
   markPracticeExamShortAnswers,
   savePracticeAttempt,
+  subscribeToShortCourses,
   updateShortCourseModuleProgress,
 } from '../lib/supabase';
+import { isStrictUuid } from '../utils/paymentCheckout';
 import {
   getSavedCoursesForProfile,
   resourceMatchesSavedCourses,
@@ -111,6 +113,7 @@ const SLIDE_SECTION_LABELS: Record<ShortCourseSlideSectionType, string> = {
 
 export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
   const [courses, setCourses] = useState<ShortCourse[]>([]);
+  const [totalCount, setTotalCount] = useState<number>(0);
   const [enrollments, setEnrollments] = useState<ShortCourseEnrollment[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -177,15 +180,16 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
   const savedCourses = useMemo(() => getSavedCoursesForProfile(profile), [profile]);
   const { isCoolingDown, cooldownSeconds, startCooldown } = useAiCooldown(3000);
 
-  const loadData = async () => {
+  const loadData = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setErrorMessage(null);
     try {
       const [courseRows, enrollmentRows] = await Promise.all([
-        fetchShortCourses(),
+        fetchShortCourses({ forceRefresh }),
         fetchMyShortCourseEnrollments(profile.id),
       ]);
       setCourses(courseRows);
+      setTotalCount((courseRows as unknown as { count?: number }).count ?? courseRows.length);
       setEnrollments(enrollmentRows);
     } catch (err) {
       setErrorMessage(
@@ -194,11 +198,17 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
     } finally {
       setLoading(false);
     }
-  };
+  }, [profile.id]);
 
   useEffect(() => {
-    loadData();
-  }, [profile.id]);
+    void loadData();
+    const unsubscribe = subscribeToShortCourses(() => {
+      void loadData(true);
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, [loadData]);
 
   // Auto-unlock short course immediately when Realtime entitlement or enrollment arrives
   useEffect(() => {
@@ -287,6 +297,10 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
   const handleOpenEnrollment = (course: ShortCourse) => {
     setErrorMessage(null);
     setNoticeMessage(null);
+    if (!course.id || !isStrictUuid(course.id) || course.is_published !== true) {
+      setErrorMessage('This short course is not published in the database catalog and cannot be purchased.');
+      return;
+    }
     const baseContext: CheckoutContext = {
       payment_type: 'short_course',
       plan: 'short_course',
@@ -1020,13 +1034,19 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => handleOpenEnrollment(activeCourse)}
-                        className="rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49] whitespace-nowrap"
-                      >
-                        Enroll Now ({formatZmw(activeCourse.price_zmw)})
-                      </button>
+                      {activeCourse.id && isStrictUuid(activeCourse.id) && activeCourse.is_published === true ? (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEnrollment(activeCourse)}
+                          className="rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49] whitespace-nowrap"
+                        >
+                          Enroll Now ({formatZmw(activeCourse.price_zmw)})
+                        </button>
+                      ) : (
+                        <span className="rounded-lg bg-slate-100 px-4 py-2 text-xs text-slate-500">
+                          Enrollment Unavailable
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -1312,13 +1332,15 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                                 course (the monthly ZMW 30 plan covers hubs and Kuzipa AI only).
                               </span>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => handleOpenEnrollment(activeCourse)}
-                              className="rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#162C49] whitespace-nowrap shrink-0"
-                            >
-                              Enroll ({formatZmw(activeCourse.price_zmw)})
-                            </button>
+                            {activeCourse.id && isStrictUuid(activeCourse.id) && activeCourse.is_published === true && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEnrollment(activeCourse)}
+                                className="rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#162C49] whitespace-nowrap shrink-0"
+                              >
+                                Enroll ({formatZmw(activeCourse.price_zmw)})
+                              </button>
+                            )}
                           </div>
                         ) : (
                           <>
@@ -1481,9 +1503,16 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
       {/* Header */}
       <section className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 border-b border-slate-200 pb-5">
         <div>
-          <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900">
-            Short Courses
-          </h1>
+          <div className="flex items-center gap-3">
+            <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900">
+              Short Courses
+            </h1>
+            {!loading && (
+              <span className="inline-flex items-center rounded-full bg-[#1E3A5F]/10 px-2.5 py-0.5 text-xs font-semibold text-[#1E3A5F]">
+                {totalCount} {totalCount === 1 ? 'course' : 'courses'}
+              </span>
+            )}
+          </div>
           <p className="mt-1 text-sm text-slate-600">
             Focused, course-scoped short courses taught by Kuzipa AI or verified lecturers (ZMW 45–149).
           </p>
@@ -1502,7 +1531,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           )}
           <button
             type="button"
-            onClick={loadData}
+            onClick={() => void loadData(true)}
             disabled={loading}
             className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
           >
@@ -1546,7 +1575,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           </div>
           <button
             type="button"
-            onClick={loadData}
+            onClick={() => void loadData(true)}
             className="font-medium underline hover:no-underline whitespace-nowrap shrink-0"
           >
             Retry
@@ -1637,6 +1666,14 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           >
             All Courses
           </button>
+        </div>
+      )}
+
+      {!loading && courses.length > 0 && (
+        <div className="flex items-center justify-between text-xs text-slate-500 px-0.5">
+          <span>
+            Showing {filteredCourses.length} of {totalCount} published {totalCount === 1 ? 'course' : 'courses'}
+          </span>
         </div>
       )}
 
@@ -1799,13 +1836,19 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
                       >
                         Preview Free (Slides 1–2)
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenEnrollment(course)}
-                        className="rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap"
-                      >
-                        Enroll Now
-                      </button>
+                      {course.id && isStrictUuid(course.id) && course.is_published === true ? (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEnrollment(course)}
+                          className="rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap"
+                        >
+                          Enroll Now
+                        </button>
+                      ) : (
+                        <span className="rounded-lg bg-slate-100 px-3 py-1.5 text-xs text-slate-500">
+                          Unavailable
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>

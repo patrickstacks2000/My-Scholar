@@ -1,4 +1,4 @@
-export type ReminderChannel = 'push' | 'whatsapp' | 'both';
+export type ReminderChannel = 'email' | 'in_app' | 'both';
 export type ReminderType = 'exam_countdown' | 'weekly_topic' | 'custom';
 
 export interface ExamCountdown {
@@ -26,12 +26,17 @@ export interface WeeklyStudyTopic {
 export interface ReminderQueueItem {
   id: string;
   user_id: string;
+  dedupe_key?: string;
+  subject?: string;
   reminder_type: string;
   channel: string;
   scheduled_for: string;
   message_body: string;
   delivery_status: string | null;
-  recipient_phone: string | null;
+  recipient_email?: string | null;
+  attempts?: number;
+  last_error?: string | null;
+  sent_at?: string | null;
   created_at?: string;
 }
 
@@ -154,21 +159,52 @@ export function summarizeWeeklyTopics(topics: WeeklyStudyTopic[]): WeeklyProgres
   };
 }
 
-export function sanitizePhoneForWhatsApp(phoneNumber: string | null | undefined): string {
-  if (!phoneNumber) return '';
-  return phoneNumber.replace(/[^\d]/g, '');
+export function escapeReminderHtml(raw: string): string {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
-export function buildWhatsAppReminderLink(
-  phoneNumber: string | null | undefined,
+export function buildEmailReminderSubject(
+  reminderType: ReminderType,
   messageBody: string
 ): string {
-  const digits = sanitizePhoneForWhatsApp(phoneNumber);
-  const encodedText = encodeURIComponent(messageBody.trim());
-  if (!digits) {
-    return `https://wa.me/?text=${encodedText}`;
-  }
-  return `https://wa.me/${digits}?text=${encodedText}`;
+  const cleanMsg = messageBody.trim().replace(/\s+/g, ' ');
+  const prefix =
+    reminderType === 'exam_countdown'
+      ? 'My Scholar Exam Reminder'
+      : reminderType === 'weekly_topic'
+      ? 'My Scholar Study Topic Reminder'
+      : 'My Scholar Study Reminder';
+  if (!cleanMsg) return prefix;
+  const snippet = cleanMsg.length > 56 ? `${cleanMsg.slice(0, 53)}…` : cleanMsg;
+  return `${prefix} · ${snippet}`;
+}
+
+export function buildEmailReminderHtml(params: {
+  subject: string;
+  messageBody: string;
+  recipientName?: string | null;
+}): string {
+  const safeSubject = escapeReminderHtml(params.subject);
+  const safeName = escapeReminderHtml(params.recipientName?.trim() || 'Scholar');
+  const safeBody = escapeReminderHtml(params.messageBody.trim()).replace(/\r?\n/g, '<br />');
+  return [
+    '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,sans-serif;color:#0f172a;max-width:600px;margin:0 auto;padding:24px;background:#f8fafc;">',
+    '<div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:24px;">',
+    '<p style="margin:0 0 8px;font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#1E3A5F;">My Scholar · Study Reminder</p>',
+    `<h1 style="margin:0 0 14px;font-size:20px;color:#0f172a;">${safeSubject}</h1>`,
+    `<p style="margin:0 0 12px;font-size:14px;color:#334155;">Hello ${safeName},</p>`,
+    `<div style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#1e293b;">${safeBody}</div>`,
+    '<p style="margin:0 0 18px;"><a href="https://my-scholar.fly.dev" style="display:inline-block;background:#1E3A5F;color:#ffffff;text-decoration:none;font-weight:600;font-size:13px;padding:10px 18px;border-radius:8px;">Open My Scholar</a></p>',
+    '<hr style="border:0;border-top:1px solid #e2e8f0;margin:18px 0;" />',
+    '<p style="margin:0;font-size:12px;color:#64748b;">Support: <strong>myscholarsupport@axiomtech.run.place</strong> · my-scholar.fly.dev</p>',
+    '</div>',
+    '</div>',
+  ].join('');
 }
 
 export function validateExamCountdownForm(values: {
@@ -201,17 +237,18 @@ export function validateReminderForm(values: {
   scheduledFor: string;
   messageBody: string;
   channel: ReminderChannel;
-  phoneNumber: string | null | undefined;
+  email: string | null | undefined;
 }): string | null {
   if (!values.scheduledFor.trim()) return 'Select when this reminder should trigger.';
   const ts = new Date(values.scheduledFor).getTime();
   if (!Number.isFinite(ts)) return 'Enter a valid reminder date and time.';
   if (!values.messageBody.trim()) return 'Enter a reminder message.';
+  const cleanEmail = String(values.email ?? '').trim().toLowerCase();
   if (
-    (values.channel === 'whatsapp' || values.channel === 'both') &&
-    !sanitizePhoneForWhatsApp(values.phoneNumber)
+    (values.channel === 'email' || values.channel === 'both') &&
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)
   ) {
-    return 'Add a WhatsApp phone number first (e.g. +260971234567) for WhatsApp reminders.';
+    return 'Add a valid email address in your Profile Settings first for email reminders.';
   }
   return null;
 }

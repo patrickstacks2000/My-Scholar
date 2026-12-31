@@ -188,32 +188,32 @@ async function areUsersPeers(
   } catch {
     // Fall back to direct peer_connections / friendships checks
   }
-  const [userA, userB] = userId < peerId ? [userId, peerId] : [peerId, userId];
-  const [pcRes, fsRes] = await Promise.all([
-    supabaseAdmin
-      .from('peer_connections')
-      .select('id, status')
-      .in('status', ['accepted', 'approved'])
+  const pcRes = await supabaseAdmin
+    .from('peer_connections')
+    .select('id, status')
+    .in('status', ['accepted', 'approved'])
+    .or(
+      `and(requester_id.eq.${userId},addressee_id.eq.${peerId}),and(requester_id.eq.${peerId},addressee_id.eq.${userId})`
+    )
+    .limit(1);
+
+  if (!pcRes.error && (pcRes.data?.length ?? 0) > 0) return true;
+
+  if (pcRes.error) {
+    if (!isMissingRelationOrColumnError(pcRes.error)) {
+      throw pcRes.error;
+    }
+    const fsRes = await supabaseAdmin
+      .from('friendships')
+      .select('id')
       .or(
         `and(requester_id.eq.${userId},addressee_id.eq.${peerId}),and(requester_id.eq.${peerId},addressee_id.eq.${userId})`
       )
-      .limit(1),
-    supabaseAdmin
-      .from('friendships')
-      .select('id')
-      .eq('user_a', userA)
-      .eq('user_b', userB)
-      .limit(1),
-  ]);
-
-  if (!pcRes.error && (pcRes.data?.length ?? 0) > 0) return true;
-  if (!fsRes.error && (fsRes.data?.length ?? 0) > 0) return true;
-
-  if (pcRes.error && !isMissingRelationOrColumnError(pcRes.error)) {
-    throw pcRes.error;
-  }
-  if (fsRes.error && !isMissingRelationOrColumnError(fsRes.error)) {
-    throw fsRes.error;
+      .limit(1);
+    if (!fsRes.error && (fsRes.data?.length ?? 0) > 0) return true;
+    if (fsRes.error && !isMissingRelationOrColumnError(fsRes.error)) {
+      throw fsRes.error;
+    }
   }
   return false;
 }
@@ -325,7 +325,7 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
     ).filter(Boolean);
     const threadIds = threadList.map((thread) => thread.id).filter(Boolean);
 
-    const [profilesRes, msgStats, blocksRes, peersRes, friendshipsRes] = await Promise.all([
+    const [profilesRes, msgStats, blocksRes, peersRes] = await Promise.all([
       peerIds.length > 0
         ? supabaseAdmin.from('profiles').select('id, full_name, role').in('id', peerIds)
         : Promise.resolve({ data: [], error: null }),
@@ -339,10 +339,6 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
         .select('requester_id, addressee_id')
         .in('status', ['accepted', 'approved'])
         .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`),
-      db
-        .from('friendships')
-        .select('user_a, user_b')
-        .or(`user_a.eq.${userId},user_b.eq.${userId}`),
     ]);
 
     if (profilesRes.error) {
@@ -357,16 +353,10 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
     if (peersRes.error && !isMissingRelationOrColumnError(peersRes.error)) {
       logSocialDmError('GET /api/social/dm/threads', 'peer_connections', peersRes.error, authPresent);
     }
-    if (friendshipsRes.error && !isMissingRelationOrColumnError(friendshipsRes.error)) {
-      logSocialDmError('GET /api/social/dm/threads', 'friendships', friendshipsRes.error, authPresent);
-    }
 
     const acceptedPeerIds = new Set<string>();
     for (const row of (peersRes.data ?? []) as Array<{ requester_id: string; addressee_id: string }>) {
       acceptedPeerIds.add(row.requester_id === userId ? row.addressee_id : row.requester_id);
-    }
-    for (const row of (friendshipsRes.data ?? []) as Array<{ user_a: string; user_b: string }>) {
-      acceptedPeerIds.add(row.user_a === userId ? row.user_b : row.user_a);
     }
 
     const profiles = new Map(

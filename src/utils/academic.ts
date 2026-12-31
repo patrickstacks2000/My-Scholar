@@ -1,3 +1,12 @@
+import {
+  isValidEmailAddress,
+  normalizeEmail,
+  normalizePhoneToE164,
+  validateNormalizedPhoneInput,
+} from './credentialNormalization.ts';
+
+export { normalizeEmail, normalizePhoneToE164 };
+
 export type UserRole = 'student' | 'lecturer' | 'admin';
 export type HubType = 'file' | 'video';
 
@@ -80,7 +89,7 @@ export interface Profile {
   session_duration_mins?: number | null;
   session_rate_zmw?: number | null;
   marketing_opt_in?: boolean | null;
-  whatsapp_reminders_opt_in?: boolean | null;
+  email_reminders_opt_in?: boolean | null;
   tour_dismissed?: boolean | null;
   startup_tour_dismissed_at?: string | null;
   created_at?: string | null;
@@ -535,11 +544,11 @@ export function validateEmailInput(
   email: string,
   options?: { disallowSynthetic?: boolean }
 ): string | null {
-  const clean = email.trim().toLowerCase();
+  const clean = normalizeEmail(email);
   if (!clean) {
     return 'Enter your email address.';
   }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+  if (!isValidEmailAddress(clean)) {
     return 'Enter a valid email address (e.g. mwamba@unza.zm).';
   }
   if (options?.disallowSynthetic !== false && clean.endsWith('@myscholar.local')) {
@@ -764,13 +773,13 @@ export function validateOnboardingStep1(values: OnboardingFormValues): string | 
   if (!values.fullName.trim() || values.fullName.trim().length < 2) {
     return 'Enter your full name.';
   }
-  const email = values.correspondenceEmail.trim();
-  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  const email = normalizeEmail(values.correspondenceEmail);
+  if (!email || !isValidEmailAddress(email)) {
     return 'Enter a valid correspondence email address.';
   }
-  const phone = values.phoneNumber.trim();
-  if (!phone || phone.length < 7) {
-    return 'Enter a valid phone number.';
+  const phoneCheck = validateNormalizedPhoneInput(values.phoneNumber, { required: true });
+  if (!phoneCheck.valid) {
+    return phoneCheck.error || 'Enter a valid phone number (e.g. 0971234567 or +260971234567).';
   }
   return null;
 }

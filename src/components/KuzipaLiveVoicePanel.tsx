@@ -11,13 +11,6 @@ import {
   X,
 } from 'lucide-react';
 import { checkKuzipaStatus, getSupabaseAccessToken } from '../lib/supabase';
-import { usePermissionRequest } from '../hooks/usePermissionRequest';
-import { PermissionExplanationModal } from './PermissionExplanationModal';
-import {
-  getPermissionBlockedMessage,
-  readMicrophonePermissionStatus,
-  requestMicrophoneAccess,
-} from '../utils/permissions';
 import { mergeLiveTranscriptText, type KuzipaMode } from '../utils/kuzipa';
 import {
   decodeBase64Pcm16ToFloat32,
@@ -84,28 +77,6 @@ export function KuzipaLiveVoicePanel({
   const nextStartTimeRef = useRef<number>(0);
   const isMutedRef = useRef<boolean>(false);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
-  const pendingMicStreamRef = useRef<MediaStream | null>(null);
-
-  // Microphone permission is requested contextually — only from the Start/mic gesture.
-  const micPermission = usePermissionRequest({
-    readStatus: readMicrophonePermissionStatus,
-    request: async () => {
-      const result = await requestMicrophoneAccess();
-      pendingMicStreamRef.current = result.stream;
-      return result.status;
-    },
-    explainer: {
-      title: 'Allow microphone for Live Voice?',
-      description:
-        'Kuzipa listens while you speak so you can practise aloud. Audio streams only during the live session and is never saved.',
-      bullets: [
-        'The system prompt appears only after you tap Start Live Voice.',
-        'Declining keeps text-to-voice mode working.',
-      ],
-      confirmLabel: 'Allow Microphone',
-      cancelLabel: 'Use text instead',
-    },
-  });
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -294,9 +265,6 @@ export function KuzipaLiveVoicePanel({
     setErrorMessage(null);
     setMicNotice(null);
 
-    // Explain, then prompt — the browser/device dialog never appears on page load.
-    const micStatus = await micPermission.requestPermission();
-
     cleanupResources();
     setIsMuted(false);
     isMutedRef.current = false;
@@ -339,32 +307,30 @@ export function KuzipaLiveVoicePanel({
         }
       }
 
-      // Capture only when the user allowed the microphone; otherwise stay in text-to-voice.
+      // Request microphone directly on the user gesture; fall back gracefully to text-to-voice if blocked or unavailable.
       let capturedStream: MediaStream | null = null;
-      if (micStatus === 'granted') {
-        capturedStream = pendingMicStreamRef.current;
-        pendingMicStreamRef.current = null;
-        if (!capturedStream) {
-          const access = await requestMicrophoneAccess();
-          if (access.status === 'granted') {
-            capturedStream = access.stream;
-          } else {
-            setMicNotice(
-              `${access.error ?? 'Microphone access unavailable.'} Connected in text-to-voice mode — type a message below to talk with Kuzipa.`
-            );
-          }
+      if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+        try {
+          capturedStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+        } catch (micErr) {
+          const isDenied =
+            micErr instanceof DOMException &&
+            (micErr.name === 'NotAllowedError' || micErr.name === 'PermissionDeniedError');
+          setMicNotice(
+            isDenied
+              ? 'Microphone permission was blocked. Allow microphone access in browser/site settings to speak aloud, or type below for text-to-voice mode.'
+              : 'Microphone unavailable right now. Connected in text-to-voice mode — type a message below to talk with Kuzipa.'
+          );
         }
-      } else if (micStatus === 'denied') {
-        setMicNotice(
-          `${getPermissionBlockedMessage('microphone')} Connected in text-to-voice mode — type a message below.`
-        );
-      } else if (micStatus === 'unsupported') {
-        setMicNotice(
-          'Browser microphone capture is unavailable. Connected in text-to-voice mode — type a message below.'
-        );
       } else {
         setMicNotice(
-          'Microphone was not enabled. Connected in text-to-voice mode — type a message below to talk with Kuzipa.'
+          'Browser microphone capture is unavailable. Connected in text-to-voice mode — type a message below.'
         );
       }
 
@@ -629,7 +595,7 @@ export function KuzipaLiveVoicePanel({
       </div>
 
       {/* Notices & Errors */}
-      {(errorMessage || micNotice || (micPermission.status === 'denied' && !micNotice)) && (
+      {(errorMessage || micNotice) && (
         <div className="px-5 pt-4 space-y-2">
           {errorMessage && (
             <div
@@ -665,19 +631,6 @@ export function KuzipaLiveVoicePanel({
               >
                 <X className="h-3.5 w-3.5" />
               </button>
-            </div>
-          )}
-
-          {micPermission.status === 'denied' && !micNotice && (
-            <div
-              role="status"
-              className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950"
-            >
-              <MicOff className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>
-                {getPermissionBlockedMessage('microphone')} Live Voice still works in text-to-voice
-                mode.
-              </span>
             </div>
           )}
         </div>
@@ -766,14 +719,6 @@ export function KuzipaLiveVoicePanel({
           <span className="hidden sm:inline">Send Turn</span>
         </button>
       </form>
-
-      <PermissionExplanationModal
-        open={micPermission.explanationOpen}
-        explainer={micPermission.explainer}
-        pending={micPermission.pending}
-        onConfirm={() => void micPermission.confirmExplanation()}
-        onCancel={micPermission.cancelExplanation}
-      />
     </section>
   );
 }

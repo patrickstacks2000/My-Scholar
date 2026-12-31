@@ -277,17 +277,19 @@ export function VideoHubView({ profile, adminToken }: VideoHubViewProps) {
         profile.role === 'student'
           ? fetchMyContributedResources(profile.id, 'video')
           : Promise.resolve([] as Resource[]),
-        fetch('/api/video-hub', {
-          cache: 'no-store',
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-        }).then(async (res) => {
-          if (!res.ok) {
-            const body = (await res.json().catch(() => ({}))) as { error?: string };
-            throw new Error(body.error || `Video directory failed (HTTP ${res.status}).`);
-          }
-          const payload = await res.json();
-          return (Array.isArray(payload) ? payload : payload?.items ?? []) as VideoHubApiItem[];
-        }),
+        token
+          ? fetch('/api/video-hub', {
+              cache: 'no-store',
+              headers: { Authorization: `Bearer ${token}` },
+            }).then(async (res) => {
+              if (!res.ok) {
+                const body = (await res.json().catch(() => ({}))) as { error?: string };
+                throw new Error(body.error || `Video directory failed (HTTP ${res.status}).`);
+              }
+              const payload = await res.json();
+              return (Array.isArray(payload) ? payload : payload?.items ?? []) as VideoHubApiItem[];
+            })
+          : Promise.resolve([] as VideoHubApiItem[]),
       ]);
 
       const loadFailures: string[] = [];

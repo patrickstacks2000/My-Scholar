@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock3, Download, Lock, Send, Sparkles } from 'lucide-react';
 import { askKuzipa as askKuzipaService, ensurePendingShortCourseEnrollment } from '../lib/supabase';
+import { isStrictUuid } from '../utils/paymentCheckout';
 import type { Profile } from '../utils/academic';
 import {
   courseApi,
@@ -45,6 +46,7 @@ interface PlayerCourse {
   instructor_display_name: string;
   price_zmw: number;
   preview_slide_limit: number;
+  is_published?: boolean;
   modules: PlayerModule[];
   assessments: StudioAssessment[];
   enrolled: boolean;
@@ -490,29 +492,35 @@ export function CoursePlayerView({
                 <h2 className="mt-3 text-lg font-semibold">This module is locked</h2>
                 <p className="mx-auto mt-2 max-w-lg text-sm text-slate-600">Enroll for ZMW {course.price_zmw} to access the remaining course materials and assessments. Monthly ZMW 30 subscriptions do not unlock paid short courses.</p>
                 <div className="mx-auto mt-5 max-w-lg text-left">
-                  <GeneralPaymentRequestForm
-                    checkoutContext={{
-                      payment_type: 'short_course',
-                      plan: 'short_course',
-                      course_id: course.id,
-                      enrollment_id: pendingEnrollmentId,
-                      title: `Short Course Enrollment: ${course.title}`,
-                      amount_zmw: Number(course.price_zmw),
-                    }}
-                    defaultPhone={profile.phone_number}
-                    submitLabel="Submit Payment for Verification"
-                    idPrefix="player-enroll"
-                    onSubmitted={(submitted) => {
-                      setError('');
-                      setNotice(
-                        formatPendingVerificationReceipt(
-                          Number(submitted.amount_zmw),
-                          submitted.payment_purpose || `Short Course Enrollment: ${course.title}`,
-                          submitted.reference_code ?? submitted.payment_reference
-                        )
-                      );
-                    }}
-                  />
+                  {isStrictUuid(course.id) && course.is_published === true ? (
+                    <GeneralPaymentRequestForm
+                      checkoutContext={{
+                        payment_type: 'short_course',
+                        plan: 'short_course',
+                        course_id: course.id,
+                        enrollment_id: pendingEnrollmentId,
+                        title: `Short Course Enrollment: ${course.title}`,
+                        amount_zmw: Number(course.price_zmw),
+                      }}
+                      defaultPhone={profile.phone_number}
+                      submitLabel="Submit Payment for Verification"
+                      idPrefix="player-enroll"
+                      onSubmitted={(submitted) => {
+                        setError('');
+                        setNotice(
+                          formatPendingVerificationReceipt(
+                            Number(submitted.amount_zmw),
+                            submitted.payment_purpose || `Short Course Enrollment: ${course.title}`,
+                            submitted.reference_code ?? submitted.payment_reference
+                          )
+                        );
+                      }}
+                    />
+                  ) : (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600 text-center">
+                      Checkout is unavailable because this course is not currently published in the live catalog.
+                    </div>
+                  )}
                 </div>
                 <button type="button" onClick={() => void loadCourse()} className="mt-4 text-xs text-[#1E3A5F] underline">Check enrollment status</button>
               </div>

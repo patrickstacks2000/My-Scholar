@@ -15,10 +15,13 @@ import {
 } from 'lucide-react';
 import {
   fetchInstitutionsAndPrograms,
+  resendEmailVerification,
   sendPasswordRecoveryEmail,
+  signInWithGoogleOAuth,
   signInWithIdentifier,
   signUpWithAccount,
 } from '../lib/supabase';
+import { normalizeEmail } from '../utils/credentialNormalization';
 import {
   DEGREE_LEVEL_OPTIONS,
   findMatchingInstitution,
@@ -84,6 +87,9 @@ export function AuthView({
 
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
+  const [pendingVerifyEmail, setPendingVerifyEmail] = useState<string | null>(null);
+  const [resendingVerify, setResendingVerify] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(initialError);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
   const [imageFailed, setImageFailed] = useState(false);
@@ -242,6 +248,29 @@ export function AuthView({
                 >
                   Create Account
                 </button>
+                <button
+                  type="button"
+                  disabled={googleLoading || submitting}
+                  onClick={handleGoogleSignIn}
+                  className="mt-1.5 inline-flex h-10 w-full max-w-[260px] items-center justify-center gap-2 rounded-full border border-white/60 bg-white/90 px-4 text-xs font-semibold text-slate-900 shadow-sm transition hover:bg-white disabled:opacity-70"
+                >
+                  {googleLoading ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-slate-700" aria-hidden="true" />
+                  ) : null}
+                  <span>Continue with Google</span>
+                </button>
+                {pendingVerifyEmail && (
+                  <button
+                    type="button"
+                    disabled={resendingVerify}
+                    onClick={handleResendVerification}
+                    className="mt-1 text-xs font-semibold text-amber-100 underline underline-offset-4 hover:text-white disabled:opacity-70"
+                  >
+                    {resendingVerify
+                      ? 'Resending verification link…'
+                      : `Resend verification email to ${maskEmail(pendingVerifyEmail)}`}
+                  </button>
+                )}
                 {onOpenAdminPortal && (
                   <button
                     type="button"
@@ -262,6 +291,44 @@ export function AuthView({
     setMode(nextMode);
     setErrorMessage(null);
     setNoticeMessage(null);
+    if (nextMode !== 'signin') {
+      setPendingVerifyEmail(null);
+    }
+  }
+
+  async function handleGoogleSignIn() {
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    setGoogleLoading(true);
+    try {
+      await signInWithGoogleOAuth();
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to start Google sign-in right now.'
+      );
+      setGoogleLoading(false);
+    }
+  }
+
+  async function handleResendVerification() {
+    const target = normalizeEmail(
+      pendingVerifyEmail || (identifier.includes('@') ? identifier : signupEmail)
+    );
+    if (!target) return;
+    setResendingVerify(true);
+    setErrorMessage(null);
+    try {
+      const sentTo = await resendEmailVerification(target);
+      setNoticeMessage(
+        `Verification link re-sent to ${maskEmail(sentTo)}. Check your inbox and spam folder.`
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to resend verification email right now.'
+      );
+    } finally {
+      setResendingVerify(false);
+    }
   }
 
   const handleInstitutionTextChange = (rawText: string) => {
@@ -340,9 +407,10 @@ export function AuthView({
             ? { id: institutionId }
             : findMatchingInstitution(institutions, institutionName);
 
+        const cleanSignupEmail = normalizeEmail(signupEmail);
         const result = await signUpWithAccount({
           username: signupUsername,
-          email: signupEmail,
+          email: cleanSignupEmail,
           fullName,
           institutionId: matched?.id ?? null,
           institutionName: isSelfEmployed ? 'Self-Employed' : institutionName,
@@ -358,11 +426,13 @@ export function AuthView({
         if (result.status === 'confirmation_required') {
           setPassword('');
           setIdentifier(result.email);
+          setPendingVerifyEmail(result.email);
           setMode('signin');
           setNoticeMessage(
-            `Account created! Please check ${result.email} and click the confirmation link before signing in.`
+            `Check your inbox at ${result.email} and click the verification link before signing in.`
           );
         } else {
+          setPendingVerifyEmail(null);
           onAuthenticated(result.profile);
         }
       } catch (err) {
@@ -379,7 +449,10 @@ export function AuthView({
     }
 
     // Sign In mode
-    const validationError = validateSignInInput(identifier, password);
+    const normalizedIdentifier = identifier.includes('@')
+      ? normalizeEmail(identifier)
+      : identifier.trim();
+    const validationError = validateSignInInput(normalizedIdentifier, password);
     if (validationError) {
       setErrorMessage(validationError);
       return;
@@ -387,7 +460,7 @@ export function AuthView({
 
     setSubmitting(true);
     try {
-      const result = await signInWithIdentifier({ identifier, password });
+      const result = await signInWithIdentifier({ identifier: normalizedIdentifier, password });
       if (result.kind === 'admin') {
         setPassword('');
         if (onAdminAuthenticated) {
@@ -397,14 +470,17 @@ export function AuthView({
         }
         return;
       }
+      setPendingVerifyEmail(null);
       onAuthenticated(result.profile);
     } catch (err) {
-      setErrorMessage(
-        sanitizeHttpErrorMessage(
-          err instanceof Error ? err.message : 'Authentication failed. Please try again.',
-          'Authentication failed. Please try again.'
-        )
+      const msg = sanitizeHttpErrorMessage(
+        err instanceof Error ? err.message : 'Authentication failed. Please try again.',
+        'Authentication failed. Please try again.'
       );
+      if (msg.toLowerCase().includes('confirm your email') && normalizedIdentifier.includes('@')) {
+        setPendingVerifyEmail(normalizedIdentifier);
+      }
+      setErrorMessage(msg);
     } finally {
       setSubmitting(false);
     }
@@ -922,6 +998,43 @@ export function AuthView({
                   </>
                 )}
               </button>
+
+              {mode !== 'forgot' && (
+                <>
+                  <div className="relative py-1">
+                    <div className="absolute inset-0 flex items-center" aria-hidden="true">
+                      <div className="w-full border-t border-slate-200" />
+                    </div>
+                    <div className="relative flex justify-center text-xs">
+                      <span className="bg-white px-2.5 text-slate-500">or</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={googleLoading || submitting}
+                    onClick={handleGoogleSignIn}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 transition-colors disabled:opacity-60"
+                  >
+                    {googleLoading && (
+                      <Loader2 className="h-4 w-4 animate-spin text-slate-600" aria-hidden="true" />
+                    )}
+                    <span>Continue with Google</span>
+                  </button>
+                </>
+              )}
+
+              {pendingVerifyEmail && mode === 'signin' && (
+                <button
+                  type="button"
+                  disabled={resendingVerify}
+                  onClick={handleResendVerification}
+                  className="w-full rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-60"
+                >
+                  {resendingVerify
+                    ? 'Resending verification email…'
+                    : `Didn’t receive it? Resend verification link to ${maskEmail(pendingVerifyEmail)}`}
+                </button>
+              )}
 
               {mode === 'forgot' && (
                 <button

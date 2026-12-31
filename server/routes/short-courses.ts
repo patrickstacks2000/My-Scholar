@@ -16,7 +16,6 @@ import {
   getCatalogAssessmentById,
   getCatalogCourseById,
   gradeCatalogAssessment,
-  mergeCatalogShortCourses,
   stripAssessmentAnswerKeys,
 } from '../../src/utils/shortCourseCatalog25.ts';
 import {
@@ -340,6 +339,41 @@ async function ensureCatalogSyncedToDb() {
       };
     });
     await supabaseAdmin.from('short_courses').upsert(rows, { onConflict: 'id' });
+
+    const { count: modCount } = await supabaseAdmin
+      .from('course_modules')
+      .select('id', { count: 'exact', head: true });
+
+    if (!modCount || modCount === 0) {
+      const allModulesRows: Array<Record<string, unknown>> = [];
+      for (const c of CATALOG_25_SHORT_COURSES) {
+        const rec = c as unknown as { modules?: Array<{ title?: string; content?: string; summary?: string }> };
+        if (Array.isArray(rec.modules)) {
+          rec.modules.forEach((mod, idx) => {
+            allModulesRows.push({
+              course_id: c.id,
+              title: mod.title ?? `Module ${idx + 1}`,
+              content: mod.content ?? '',
+              summary: mod.summary ?? '',
+              position: idx,
+              is_preview: idx < 2,
+              page_count: Math.max(1, Math.ceil(String(mod.content ?? '').length / 1000)),
+            });
+          });
+        }
+      }
+      if (allModulesRows.length > 0) {
+        for (let i = 0; i < allModulesRows.length; i += 100) {
+          const batch = allModulesRows.slice(i, i + 100);
+          try {
+            await supabaseAdmin.from('course_modules').insert(batch);
+          } catch {
+            // ignore batch errors
+          }
+        }
+      }
+    }
+
     catalogSynced = true;
   } catch (err) {
     console.error('[short-courses] Catalog sync error:', err);
@@ -580,7 +614,7 @@ router.get('/api/short-courses', async (req, res) => {
     })
   );
 
-  res.json({ courses: mergeCatalogShortCourses(results as unknown as ShortCourse[]), course: slug ? results[0] : undefined });
+  res.json({ courses: results, count: results.length, course: slug ? results[0] : undefined });
 });
 
 router.get('/api/lecturer/courses', async (req, res) => {

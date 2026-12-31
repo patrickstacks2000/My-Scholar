@@ -292,7 +292,7 @@ export async function dispatchTransactionalNotificationAndPush(
   let stored = false;
   let usedModernTable = false;
   try {
-    const { error } = await supabaseAdmin.from('notifications').insert({
+    let { error } = await supabaseAdmin.from('notifications').insert({
       user_id: userId,
       title,
       body,
@@ -300,6 +300,21 @@ export async function dispatchTransactionalNotificationAndPush(
       action_url: actionUrl,
       metadata: input.metadata ?? {},
     });
+    if (
+      error &&
+      (error.code === '42703' ||
+        error.code === 'PGRST204' ||
+        /metadata/i.test(String(error.message ?? '')))
+    ) {
+      const retryRes = await supabaseAdmin.from('notifications').insert({
+        user_id: userId,
+        title,
+        body,
+        category: canonicalCategory,
+        action_url: actionUrl,
+      });
+      error = retryRes.error;
+    }
     if (!error) {
       stored = true;
       usedModernTable = true;

@@ -41,7 +41,13 @@ export async function fetchMarketplaceApprovedLecturers(options?: {
     2 * 60_000,
     async () => {
       try {
-        const res = await resilientFetch('/api/tuition/lecturers');
+        const token = await getSupabaseAccessToken().catch(() => null);
+        if (!token) {
+          return [];
+        }
+        const res = await resilientFetch('/api/tuition/lecturers', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         if (!res.ok) {
           throw new Error('Unable to load verified lecturers.');
         }

@@ -197,13 +197,11 @@ export default function App() {
   const [section, setSection] = useState<WorkspaceSection>(() =>
     typeof window === 'undefined'
       ? 'dashboard'
-      : window.location.pathname === '/payments' || window.location.pathname === '/payments/'
-        ? 'payments'
-        : window.location.pathname.startsWith('/lecturer/courses')
-          ? 'studio'
-          : /^\/courses\/[^/]+\/?$/.test(window.location.pathname)
-            ? 'courses'
-            : 'dashboard'
+      : window.location.pathname.startsWith('/lecturer/courses')
+        ? 'studio'
+        : /^\/courses\/[^/]+\/?$/.test(window.location.pathname)
+          ? 'courses'
+          : 'dashboard'
   );
   const [courseRoute, setCourseRoute] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -359,7 +357,14 @@ export default function App() {
         pendingPkceCode = parsedDeepLink.pkceCode;
       }
 
-      if (parsedDeepLink.targetSection) {
+      const hasExplicitSectionParam = window.location.search.includes('section=');
+      if (
+        parsedDeepLink.targetSection &&
+        (parsedDeepLink.targetSection !== 'payments' ||
+          hasExplicitSectionParam ||
+          parsedDeepLink.paymentReturnStatus ||
+          parsedDeepLink.paymentReturnRef)
+      ) {
         setSection(parsedDeepLink.targetSection);
       }
       if (parsedDeepLink.courseSlug) {
@@ -588,8 +593,6 @@ export default function App() {
   const access = useAccessState(profile, {
     onProfileRefreshed: (updated) => setProfile(normalizeProfileForSession(updated)),
     onSubscriptionExpired: () => {
-      setCourseRoute(null);
-      setSection('payments');
       setUpgradeModalOpen(false);
     },
     onUnlocked: (evt) => {
@@ -770,25 +773,17 @@ export default function App() {
     }).catch(() => undefined);
   }, [sessionAccessToken, profile?.id, profile?.role, profile?.onboarding_completed]);
 
-  // Enforce payments_only routing: keep user on /payments unless viewing an already-purchased short course
+  // If a prior session left /payments in the URL bar without an active payment return query,
+  // normalize back to / so the landing experience starts cleanly on Dashboard.
   useEffect(() => {
-    if (!profile || profile.role === 'admin') return;
-    if (isAccountSuspended(profile) || !profile.onboarding_completed) return;
-    if (access.accessMode !== 'payments_only') return;
-
-    const viewingCourse = Boolean(courseRoute);
-    if (viewingCourse) {
-      // CoursePlayerView itself verifies whether this course is unlocked in activeShortCourseIds
-      return;
+    if (typeof window === 'undefined') return;
+    if (
+      (window.location.pathname === '/payments' || window.location.pathname === '/payments/') &&
+      section === 'dashboard'
+    ) {
+      window.history.replaceState(null, '', '/');
     }
-
-    if (section !== 'payments') {
-      setSection('payments');
-    }
-    if (typeof window !== 'undefined' && window.location.pathname !== '/payments') {
-      window.history.replaceState({ section: 'payments' }, '', '/payments');
-    }
-  }, [profile, access.accessMode, section, courseRoute]);
+  }, [section]);
 
   useEffect(() => {
     if (!profile) {
@@ -851,6 +846,9 @@ export default function App() {
       setProfile(null);
       setUserEntitlements(null);
       setSection('dashboard');
+      if (typeof window !== 'undefined' && window.location.pathname === '/payments') {
+        window.history.replaceState(null, '', '/');
+      }
       setUpgradeModalOpen(false);
       setSubscriptionBanner(null);
       setAdminPortalOpen(false);
@@ -1011,6 +1009,9 @@ export default function App() {
             setAuthRedirectError(null);
             setProfile(normalizeProfileForSession(loadedProfile));
             setSection('dashboard');
+            if (typeof window !== 'undefined' && window.location.pathname === '/payments') {
+              window.history.replaceState(null, '', '/');
+            }
             setSubscriptionBanner(null);
           }}
           onAdminAuthenticated={(token) => {
@@ -1019,6 +1020,9 @@ export default function App() {
             setAdminPortalOpen(false);
             setProfile(createAdminSessionProfile('Admin'));
             setSection('dashboard');
+            if (typeof window !== 'undefined' && window.location.pathname === '/payments') {
+              window.history.replaceState(null, '', '/');
+            }
             setSubscriptionBanner(null);
           }}
           onOpenAdminPortal={() => setAdminPortalOpen(true)}
@@ -1088,27 +1092,18 @@ export default function App() {
     profile.role !== 'admin' &&
     (access.accessMode === 'payments_only' || subscriptionState.isAccessExpired);
 
-  const effectiveSection: WorkspaceSection = isPaymentsOnly
-    ? 'payments'
-    : (section === 'upload' && !canUploadResources(profile)) ||
-        (section === 'teaching' && !isApprovedLecturer(profile)) ||
-        (section === 'studio' && !isApprovedLecturer(profile)) ||
-        (section === 'lecturer_profile' && profile.role !== 'lecturer') ||
-        (section === 'admin' && profile.role !== 'admin')
+  const effectiveSection: WorkspaceSection =
+    (section === 'upload' && !canUploadResources(profile)) ||
+    (section === 'teaching' && !isApprovedLecturer(profile)) ||
+    (section === 'studio' && !isApprovedLecturer(profile)) ||
+    (section === 'lecturer_profile' && profile.role !== 'lecturer') ||
+    (section === 'admin' && profile.role !== 'admin')
       ? 'dashboard'
       : section;
 
   const isPaywallOpen = upgradeModalOpen;
 
   const handleOpenUpgrade = (preferredPlan: SubscriptionPlanId = 'tier_2') => {
-    if (isPaymentsOnly) {
-      setCourseRoute(null);
-      setSection('payments');
-      if (typeof window !== 'undefined' && window.location.pathname !== '/payments') {
-        window.history.pushState({ section: 'payments' }, '', '/payments');
-      }
-      return;
-    }
     setUpgradeDefaultPlan(preferredPlan);
     setUpgradeModalOpen(true);
   };
@@ -1140,11 +1135,6 @@ export default function App() {
       <AppShell
         activeSection={effectiveSection}
         onSelectSection={(nextSection) => {
-          if (isPaymentsOnly && nextSection !== 'payments') {
-            setCourseRoute(null);
-            setSection('payments');
-            return;
-          }
           setCourseRoute(null);
           setSection(nextSection);
         }}
@@ -1190,7 +1180,7 @@ export default function App() {
                 const seg = parsed.pathname.replace(/^\/+/, '').split('/')[0] as WorkspaceSection;
                 if (seg) {
                   setCourseRoute(null);
-                  setSection(isPaymentsOnly && seg !== 'payments' ? 'payments' : seg);
+                  setSection(seg);
                   return;
                 }
               }
@@ -1209,7 +1199,7 @@ export default function App() {
           const pathOnly = clean.split(/[?#]/)[0].replace(/^\/+/, '').trim() as WorkspaceSection;
           if (pathOnly) {
             setCourseRoute(null);
-            setSection(isPaymentsOnly && pathOnly !== 'payments' ? 'payments' : pathOnly);
+            setSection(pathOnly);
           }
         }}
       >

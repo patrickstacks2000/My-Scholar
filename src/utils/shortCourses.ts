@@ -106,6 +106,8 @@ export interface ShortCourse {
   instructor_display_name: string | null;
   lecturer_id: string | null;
   price_zmw: number;
+  preview_slide_limit?: number | null;
+  is_published?: boolean;
   modules_json: unknown;
   created_at?: string | null;
 }

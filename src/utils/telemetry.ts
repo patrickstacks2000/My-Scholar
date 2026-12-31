@@ -61,6 +61,9 @@ async function flushTelemetryQueue(useKeepalive = false): Promise<void> {
 
   try {
     const headers = await resolveAuthHeaders();
+    if (!headers.Authorization) {
+      return;
+    }
     await fetch('/api/telemetry', {
       method: 'POST',
       headers,

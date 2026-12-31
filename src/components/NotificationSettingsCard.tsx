@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, BellRing, CheckCircle2, Loader2, Smartphone } from 'lucide-react';
-import { getSupabaseAccessToken } from '../lib/supabase';
+import { AlertCircle, BellRing, CheckCircle2, Loader2, Mail, Smartphone } from 'lucide-react';
+import { getSupabaseAccessToken, supabase } from '../lib/supabase';
 import {
   fetchActivePushDeviceCount,
   getNotificationPermissionState,
@@ -9,13 +9,6 @@ import {
   registerPushSubscription,
   unsubscribeBrowserFromPush,
 } from '../lib/pushNotifications';
-import { usePermissionRequest } from '../hooks/usePermissionRequest';
-import { PermissionExplanationModal } from './PermissionExplanationModal';
-import {
-  getPermissionBlockedMessage,
-  normalizePermissionStatus,
-  requestNotificationAccess,
-} from '../utils/permissions';
 
 interface NotificationPreferencesState {
   peer_requests_push: boolean;
@@ -39,22 +32,11 @@ export function NotificationSettingsCard() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
-  const notificationPermission = usePermissionRequest({
-    readStatus: () => normalizePermissionStatus(getNotificationPermissionState()),
-    request: requestNotificationAccess,
-    explainer: {
-      title: 'Turn on push alerts?',
-      description:
-        'My Scholar can notify you about direct messages, course unlocks and payment receipts. In-app alerts in the bell keep working either way.',
-      bullets: [
-        'You can turn this off again any time from this screen.',
-        'Android shows its own permission dialog after you confirm here.',
-      ],
-      confirmLabel: 'Enable Alerts',
-      cancelLabel: 'Not now',
-    },
-  });
-  const permission = notificationPermission.status;
+  const [permission, setPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    getNotificationPermissionState()
+  );
+  const [emailRemindersEnabled, setEmailRemindersEnabled] = useState(true);
+  const [savingEmailPref, setSavingEmailPref] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -67,12 +49,17 @@ export function NotificationSettingsCard() {
         setLoading(false);
         return;
       }
-      const [res, count] = await Promise.all([
+      const [res, count, userRes] = await Promise.all([
         fetch('/api/notifications/preferences', {
           headers: { Authorization: `Bearer ${token}` },
         }),
         fetchActivePushDeviceCount(token),
+        supabase.auth.getUser(),
       ]);
+      const metaPref = userRes.data?.user?.user_metadata?.email_reminders_opt_in;
+      if (typeof metaPref === 'boolean') {
+        setEmailRemindersEnabled(metaPref);
+      }
       setActiveDeviceCount(count);
       if (!res.ok) throw new Error('Unable to load notification preferences.');
       const data = (await res.json()) as {
@@ -138,6 +125,29 @@ export function NotificationSettingsCard() {
     }
   };
 
+  const handleToggleEmailReminders = async (enabled: boolean) => {
+    setEmailRemindersEnabled(enabled);
+    setSavingEmailPref(true);
+    setStatusMsg(null);
+    setErrorMsg(null);
+    try {
+      const { error } = await supabase.auth.updateUser({
+        data: { email_reminders_opt_in: enabled },
+      });
+      if (error) throw new Error(error.message);
+      setStatusMsg(
+        enabled
+          ? 'Email reminders enabled for study alerts and renewals.'
+          : 'Study email reminders paused. Essential receipts and account notices will still be sent.'
+      );
+    } catch (err) {
+      setEmailRemindersEnabled(!enabled);
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to save email reminder setting.');
+    } finally {
+      setSavingEmailPref(false);
+    }
+  };
+
   const handleEnableOrMutePush = async () => {
     setPushBusy(true);
     setStatusMsg(null);
@@ -146,19 +156,11 @@ export function NotificationSettingsCard() {
       const token = await getSupabaseAccessToken();
       if (permission === 'granted') {
         await unsubscribeBrowserFromPush(token);
+        setPermission(getNotificationPermissionState());
         setStatusMsg('Push alerts muted on this device.');
       } else {
-        const granted = await notificationPermission.requestPermission();
-        if (granted !== 'granted') {
-          setErrorMsg(
-            granted === 'denied'
-              ? `${getPermissionBlockedMessage('notifications')} In-app alerts still appear in the bell.`
-              : 'Notification permission was not granted.'
-          );
-          return;
-        }
         const res = await registerPushSubscription({ accessToken: token });
-        await notificationPermission.refresh();
+        setPermission(res.permission);
         if (res.ok) setStatusMsg(res.message);
         else setErrorMsg(res.message);
       }
@@ -260,8 +262,7 @@ export function NotificationSettingsCard() {
         >
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
           <span>
-            {getPermissionBlockedMessage('notifications')} In-app alerts still appear in the bell —
-            see <strong>Settings → Permissions &amp; Privacy</strong> for the full guide.
+            Notifications are currently blocked in your browser or device settings. Open site or app settings to allow them — in-app alerts still appear in the bell.
           </span>
         </div>
       )}
@@ -285,6 +286,24 @@ export function NotificationSettingsCard() {
         </div>
       ) : (
         <div className="divide-y divide-slate-100">
+          <label className="flex min-h-[52px] cursor-pointer items-center justify-between gap-4 py-3">
+            <div className="min-w-0">
+              <p className="flex items-center gap-1.5 text-sm font-medium text-slate-900">
+                <Mail className="h-4 w-4 shrink-0 text-[#1E3A5F]" aria-hidden="true" />
+                <span>Email Reminders</span>
+              </p>
+              <p className="text-xs text-slate-500">
+                Receive scheduled exam alerts, study reminders, and renewal notices by email.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={emailRemindersEnabled}
+              disabled={savingEmailPref}
+              onChange={(e) => void handleToggleEmailReminders(e.target.checked)}
+              className="h-5 w-5 shrink-0 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F]"
+            />
+          </label>
           {toggleItems.map((item) => (
             <label
               key={item.key}
@@ -308,14 +327,6 @@ export function NotificationSettingsCard() {
           ))}
         </div>
       )}
-
-      <PermissionExplanationModal
-        open={notificationPermission.explanationOpen}
-        explainer={notificationPermission.explainer}
-        pending={notificationPermission.pending}
-        onConfirm={() => void notificationPermission.confirmExplanation()}
-        onCancel={notificationPermission.cancelExplanation}
-      />
     </section>
   );
 }

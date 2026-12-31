@@ -191,26 +191,22 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         ],
       },
       {
-        heading: '8. Pricing, Payments & Store Purchases (ZMW)',
+        heading: '8. Pricing, Payments & Entitlements (ZMW)',
         paragraphs: [
           'All My Scholar prices are published in Zambian Kwacha (ZMW). The Unlimited Subscription is ZMW 30 per 30-day period (entitlement item key "subscription:30d"). Short courses are individually priced on their published course listing, and only courses with a published status and a valid database identifier can be purchased.',
         ],
         bullets: [
           {
-            label: 'Web Checkout',
-            text: 'On the My Scholar website you pay by mobile money / local payment gateway, then submit the transaction reference for verification. We record the payment request, verification status, and the entitlement granted to your account.',
+            label: 'Payment Verification',
+            text: 'You pay by mobile money / local payment gateway and submit the transaction reference for verification. We record the payment request, verification status, and the entitlement granted to your account.',
           },
           {
             label: 'What We Store',
             text: 'Payment amount, currency, payment method, reference code, verification status, and the entitlement ledger entry. We never store your mobile-money PIN, full card number, or bank credentials.',
           },
           {
-            label: 'Store Purchases (Google Play Billing / Apple StoreKit)',
-            text: 'When you buy a digital unlock inside the Android or iOS app, the transaction is processed by Google Play or the App Store. We receive a purchase token or receipt and the resulting entitlement status, not your card details. The store’s own privacy policy and payment terms apply to that transaction.',
-          },
-          {
-            label: 'Cross-Platform Access',
-            text: 'Entitlements belong to your My Scholar account, not to a device or store. A subscription or short course bought on the web applies in the app when you sign in with the same account, and store purchases can be recovered with Restore Purchases.',
+            label: 'Account-Level Access',
+            text: 'Entitlements belong to your My Scholar account, so your active subscription or unlocked short courses remain available whenever you sign in with the same account.',
           },
         ],
       },
@@ -424,7 +420,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         bullets: [
           {
             label: 'Unlimited Subscription — subscription:30d — ZMW 30',
-            text: 'One 30-day period of unlimited access to the File Hub, Video Hub, Kuzipa AI tutoring, Quizlets, Practice Exams, and AI marking. Access starts when the payment is verified (web) or confirmed by the store (Android/iOS) and expires at the end of the paid period unless renewed.',
+            text: 'One 30-day period of unlimited access to the File Hub, Video Hub, Kuzipa AI tutoring, Quizlets, Practice Exams, and AI marking. Access starts when the payment is verified and expires at the end of the paid period unless renewed.',
           },
           {
             label: 'Short Courses — published listings only',
@@ -441,30 +437,18 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         ],
       },
       {
-        heading: '4. Store Purchases (Google Play / Apple) vs Web Mobile Money',
+        heading: '4. Mobile Money Payment & Account Access',
         paragraphs: [
-          'Where you buy changes who processes the payment and who handles refunds:',
+          'Payments on My Scholar are completed in Zambian Kwacha (ZMW) via mobile money or local gateway and linked directly to your account:',
         ],
         bullets: [
           {
-            label: 'Android app — Google Play Billing',
-            text: 'Digital unlocks bought inside the Android app are sold and processed by Google Play. Prices, taxes and currency are shown by Google Play at confirmation. Billing disputes, cancellations and refunds for those purchases are handled by Google Play support under Google Play’s policies; use Restore Purchases in the app to recover purchases on a new device.',
+            label: 'ZMW Mobile Money / Local Gateway',
+            text: 'You pay in ZMW by mobile money or local gateway and submit the transaction reference for verification. Airtel Money and other provider transaction fees charged by your provider are outside our control.',
           },
           {
-            label: 'iOS app — Apple StoreKit',
-            text: 'Digital unlocks bought inside the iOS app are sold and processed by Apple through In-App Purchase. Apple’s Media Services terms apply, and refunds are requested from Apple (reportaproblem.apple.com). Use Restore Purchases in the app to recover purchases after reinstalling.',
-          },
-          {
-            label: 'Web — ZMW mobile money / local gateway',
-            text: 'On the My Scholar website you pay in ZMW by mobile money or local gateway and submit the transaction reference. Airtel Money and other provider transaction fees charged by your provider are outside our control. Web purchases are refunded under this policy.',
-          },
-          {
-            label: 'No External Checkout Inside Store Apps',
-            text: 'The Android and iOS builds do not offer external mobile-money checkout for digital unlocks. If a web checkout page is opened inside a store build, the request is rejected and you are pointed to the store purchase options.',
-          },
-          {
-            label: 'One Account, All Platforms',
-            text: 'Entitlements follow your account. A subscription or short course bought on the web is available in the app with the same sign-in, and store purchases are available on the web once the store confirms them.',
+            label: 'One Account Across Devices',
+            text: 'Entitlements follow your My Scholar account. Any verified subscription or short course is available across web and installed app sessions when signed in with the same account.',
           },
         ],
       },
@@ -485,10 +469,6 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
           'Because My Scholar provides immediate access to digital study materials, AI tutoring, and downloadable/viewable course content:',
         ],
         bullets: [
-          {
-            label: 'Store Purchases',
-            text: 'Refunds for Google Play or Apple in-app purchases are requested from the store that processed the payment. If the store approves a refund, the matching entitlement is removed from your account.',
-          },
           {
             label: 'Short Courses',
             text: 'A short course fee is refundable only where you were charged twice for the same course, were charged without being enrolled, or the course could not be delivered. Once course modules have been accessed, the fee for that course is non-refundable except where Zambian consumer protection law requires otherwise.',

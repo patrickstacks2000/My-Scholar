@@ -7,6 +7,9 @@ app = 'my-scholar'
 primary_region = 'iad'
 
 [build]
+  [build.args]
+    VITE_SUPABASE_URL = "https://vppnkktmckbnjehzpnbq.supabase.co"
+    VITE_SUPABASE_ANON_KEY = "sb_publishable_H6276gzvVlT9h9usoyk4sA_iv4weIPd"
 [http_service]
   internal_port = 3000
   force_https = true

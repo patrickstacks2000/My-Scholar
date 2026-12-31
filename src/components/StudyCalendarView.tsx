@@ -7,10 +7,9 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  Copy,
   Edit3,
   Loader2,
-  MessageSquare,
+  Mail,
   Plus,
   Trash2,
 } from 'lucide-react';
@@ -25,13 +24,12 @@ import {
   fetchReminderQueue,
   fetchWeeklyStudyTopics,
   updateExamCountdown,
-  updateProfilePhoneNumber,
   updateWeeklyStudyTopic,
 } from '../lib/supabase';
 import type { Profile } from '../utils/academic';
+import { normalizeEmail } from '../utils/credentialNormalization';
 import {
   buildDefaultExamAlertScheduleIso,
-  buildWhatsAppReminderLink,
   computeExamCountdown,
   formatWeekRangeLabel,
   getWeekStartIso,
@@ -93,23 +91,20 @@ export function StudyCalendarView({
   const [channelPreference, setChannelPreference] = useState<ReminderChannel>(() => {
     try {
       const saved = window.localStorage.getItem(channelPrefKey);
-      if (saved === 'push' || saved === 'whatsapp' || saved === 'both') return saved;
+      if (saved === 'email' || saved === 'in_app' || saved === 'both') return saved;
     } catch {
       // ignore storage errors
     }
-    return 'whatsapp';
+    return 'both';
   });
 
-  const [editingPhone, setEditingPhone] = useState(false);
-  const [phoneInput, setPhoneInput] = useState(profile.phone_number ?? '');
-  const [savingPhone, setSavingPhone] = useState(false);
+  const reminderEmail = normalizeEmail(profile.correspondence_email || profile.email);
 
   const [reminderType, setReminderType] = useState<ReminderType>('custom');
   const [reminderChannel, setReminderChannel] = useState<ReminderChannel>(channelPreference);
   const [reminderScheduledFor, setReminderScheduledFor] = useState('');
   const [reminderMessage, setReminderMessage] = useState('');
   const [savingReminder, setSavingReminder] = useState(false);
-  const [copiedReminderId, setCopiedReminderId] = useState<string | null>(null);
 
   const loadAll = async (targetWeek: string) => {
     setLoading(true);
@@ -135,10 +130,6 @@ export function StudyCalendarView({
   useEffect(() => {
     loadAll(weekStartIso);
   }, [profile.id]);
-
-  useEffect(() => {
-    setPhoneInput(profile.phone_number ?? '');
-  }, [profile.phone_number]);
 
   const handleWeekChange = async (nextWeekIso: string) => {
     setWeekStartIso(nextWeekIso);
@@ -249,19 +240,18 @@ export function StudyCalendarView({
     }
   };
 
-  const handleScheduleExamWhatsAppAlert = async (exam: ExamCountdown) => {
+  const handleScheduleExamEmailAlert = async (exam: ExamCountdown) => {
     setErrorMessage(null);
     setStatusNotice(null);
-    const phone = (profile.phone_number ?? '').trim();
-    if (!phone) {
+    if ((channelPreference === 'email' || channelPreference === 'both') && !reminderEmail) {
       setErrorMessage(
-        'Add your WhatsApp phone number in the Reminders section below before scheduling WhatsApp alerts.'
+        'Add a valid email address in your Profile Settings before scheduling email reminders.'
       );
       return;
     }
 
     const countdown = computeExamCountdown(exam.exam_date);
-    const messageBody = `MyScholar Exam Alert: ${exam.course_code} (${exam.exam_title}) on ${new Date(
+    const messageBody = `My Scholar Exam Alert: ${exam.course_code} (${exam.exam_title}) on ${new Date(
       exam.exam_date
     ).toLocaleString()}${exam.venue_or_notes ? ` · ${exam.venue_or_notes}` : ''} (${countdown.label}).`;
 
@@ -269,18 +259,19 @@ export function StudyCalendarView({
       const queued = await createReminderQueueItem({
         userId: profile.id,
         reminderType: 'exam_countdown',
-        channel: channelPreference === 'push' ? 'whatsapp' : channelPreference,
+        channel: channelPreference,
         scheduledForIso: buildDefaultExamAlertScheduleIso(exam.exam_date),
         messageBody,
-        recipientPhone: phone,
+        recipientEmail: reminderEmail || null,
+        recipientName: profile.full_name || profile.username,
       });
       setReminders((prev) =>
         [...prev, queued].sort((a, b) => a.scheduled_for.localeCompare(b.scheduled_for))
       );
-      setStatusNotice(`WhatsApp alert queued for ${exam.course_code}.`);
+      setStatusNotice(`Email reminder scheduled for ${exam.course_code}.`);
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : 'Unable to schedule WhatsApp alert.'
+        err instanceof Error ? err.message : 'Unable to schedule exam reminder.'
       );
     }
   };
@@ -370,28 +361,6 @@ export function StudyCalendarView({
     }
   };
 
-  const handleSavePhone = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!phoneInput.trim()) {
-      setErrorMessage('Enter a phone number with country code (e.g. +260971234567).');
-      return;
-    }
-    setSavingPhone(true);
-    setErrorMessage(null);
-    try {
-      const updated = await updateProfilePhoneNumber(profile.id, phoneInput);
-      onProfileUpdated(updated);
-      setEditingPhone(false);
-      setStatusNotice('WhatsApp phone number updated.');
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : 'Unable to update phone number.'
-      );
-    } finally {
-      setSavingPhone(false);
-    }
-  };
-
   const handleCreateReminder = async (event: React.FormEvent) => {
     event.preventDefault();
     setErrorMessage(null);
@@ -401,7 +370,7 @@ export function StudyCalendarView({
       scheduledFor: reminderScheduledFor,
       messageBody: reminderMessage,
       channel: reminderChannel,
-      phoneNumber: profile.phone_number,
+      email: reminderEmail,
     });
     if (validationError) {
       setErrorMessage(validationError);
@@ -416,65 +385,24 @@ export function StudyCalendarView({
         channel: reminderChannel,
         scheduledForIso: new Date(reminderScheduledFor).toISOString(),
         messageBody: reminderMessage,
-        recipientPhone:
-          reminderChannel === 'whatsapp' || reminderChannel === 'both'
-            ? profile.phone_number ?? null
+        recipientEmail:
+          reminderChannel === 'email' || reminderChannel === 'both'
+            ? reminderEmail || null
             : null,
+        recipientName: profile.full_name || profile.username,
       });
       setReminders((prev) =>
         [...prev, created].sort((a, b) => a.scheduled_for.localeCompare(b.scheduled_for))
       );
       setReminderScheduledFor('');
       setReminderMessage('');
-      setStatusNotice('Study reminder queued.');
+      setStatusNotice('Study reminder scheduled.');
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to schedule study reminder.'
       );
     } finally {
       setSavingReminder(false);
-    }
-  };
-
-  const handleCopyWhatsAppLink = async (item: ReminderQueueItem) => {
-    const link = buildWhatsAppReminderLink(
-      item.recipient_phone || profile.phone_number,
-      item.message_body
-    );
-    let copied = false;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(link);
-        copied = true;
-      }
-    } catch {
-      copied = false;
-    }
-
-    if (!copied) {
-      try {
-        const el = document.createElement('textarea');
-        el.value = link;
-        el.setAttribute('readonly', '');
-        el.style.position = 'fixed';
-        el.style.opacity = '0';
-        document.body.appendChild(el);
-        el.select();
-        copied = document.execCommand('copy');
-        document.body.removeChild(el);
-      } catch {
-        copied = false;
-      }
-    }
-
-    if (copied) {
-      setCopiedReminderId(item.id);
-      setStatusNotice('WhatsApp reminder link copied to clipboard.');
-      window.setTimeout(() => {
-        setCopiedReminderId((curr) => (curr === item.id ? null : curr));
-      }, 2500);
-    } else {
-      setStatusNotice(`WhatsApp reminder link ready: ${link}`);
     }
   };
 
@@ -499,7 +427,7 @@ export function StudyCalendarView({
           Study Calendar
         </h1>
         <p className="mt-1.5 text-sm text-slate-600">
-          Track live exam countdowns, manage weekly topic goals, and queue Push or WhatsApp study reminders.
+          Track live exam countdowns, manage weekly topic goals, and schedule Email or In-App study reminders.
         </p>
       </section>
 
@@ -707,11 +635,11 @@ export function StudyCalendarView({
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80">
                         <button
                           type="button"
-                          onClick={() => handleScheduleExamWhatsAppAlert(exam)}
+                          onClick={() => handleScheduleExamEmailAlert(exam)}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49] whitespace-nowrap"
                         >
-                          <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Schedule WhatsApp Alert</span>
+                          <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Schedule Email Reminder</span>
                         </button>
 
                         <div className="flex items-center gap-1.5">
@@ -954,7 +882,7 @@ export function StudyCalendarView({
             )}
           </section>
 
-          {/* Section C: Push & WhatsApp Reminders */}
+          {/* Section C: Email & In-App Reminders */}
           <section
             aria-labelledby="reminders-heading"
             className="bg-white border border-slate-200 rounded-xl p-6 space-y-6"
@@ -967,29 +895,29 @@ export function StudyCalendarView({
                     id="reminders-heading"
                     className="font-display text-lg font-semibold text-slate-900"
                   >
-                    Push &amp; WhatsApp Reminders
+                    Email &amp; In-App Reminders
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Queue reminders and generate direct WhatsApp links for your phone number.
+                    Schedule transactional email reminders and in-app study alerts delivered automatically.
                   </p>
                 </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-medium text-slate-600">Default Channel:</span>
-                {(['push', 'whatsapp', 'both'] as ReminderChannel[]).map((ch) => (
+                {(['email', 'in_app', 'both'] as ReminderChannel[]).map((ch) => (
                   <button
                     key={ch}
                     type="button"
                     aria-pressed={channelPreference === ch}
                     onClick={() => handleChannelPreferenceChange(ch)}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize transition-colors whitespace-nowrap ${
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
                       channelPreference === ch
                         ? 'bg-[#1E3A5F] text-white'
                         : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                     }`}
                   >
-                    {ch === 'whatsapp' ? 'WhatsApp' : ch}
+                    {ch === 'email' ? 'Email' : ch === 'in_app' ? 'In-App' : 'Both'}
                   </button>
                 ))}
               </div>
@@ -997,58 +925,18 @@ export function StudyCalendarView({
 
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div>
-                <p className="text-xs font-medium text-slate-500">Registered WhatsApp Phone</p>
-                <p className="mt-0.5 text-sm font-mono font-medium text-slate-900">
-                  {profile.phone_number?.trim() || 'Not set'}
+                <p className="text-xs font-medium text-slate-500">Registered Reminder Email</p>
+                <p className="mt-0.5 text-sm font-medium text-slate-900">
+                  {reminderEmail || 'Not set'}
                 </p>
               </div>
-
-              {editingPhone ? (
-                <form onSubmit={handleSavePhone} className="flex flex-wrap items-center gap-2">
-                  <label htmlFor="reminder-phone-input" className="sr-only">
-                    WhatsApp Phone Number
-                  </label>
-                  <input
-                    id="reminder-phone-input"
-                    type="tel"
-                    value={phoneInput}
-                    onChange={(e) => setPhoneInput(e.target.value)}
-                    placeholder="+260971234567"
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900"
-                  />
-                  <button
-                    type="submit"
-                    disabled={savingPhone}
-                    className="rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49] whitespace-nowrap"
-                  >
-                    {savingPhone ? 'Saving…' : 'Save Phone'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditingPhone(false)}
-                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
-                  >
-                    Cancel
-                  </button>
-                </form>
-              ) : (
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setEditingPhone(true)}
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 whitespace-nowrap"
-                  >
-                    {profile.phone_number ? 'Update Phone' : 'Add Phone Number'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('profile')}
-                    className="text-xs font-medium text-[#1E3A5F] hover:underline whitespace-nowrap"
-                  >
-                    Academic Profile
-                  </button>
-                </div>
-              )}
+              <button
+                type="button"
+                onClick={() => onNavigate('profile')}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+              >
+                Manage Email Preferences
+              </button>
             </div>
 
             <form
@@ -1088,9 +976,9 @@ export function StudyCalendarView({
                   onChange={(e) => setReminderChannel(e.target.value as ReminderChannel)}
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                 >
-                  <option value="whatsapp">WhatsApp</option>
-                  <option value="push">Push Notification</option>
-                  <option value="both">Both (Push + WhatsApp)</option>
+                  <option value="both">Both (Email + In-App)</option>
+                  <option value="email">Email Only</option>
+                  <option value="in_app">In-App Only</option>
                 </select>
               </div>
 
@@ -1131,7 +1019,7 @@ export function StudyCalendarView({
                     disabled={savingReminder}
                     className="inline-flex items-center justify-center rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49] disabled:opacity-60 whitespace-nowrap shrink-0"
                   >
-                    Queue
+                    Schedule
                   </button>
                 </div>
               </div>
@@ -1139,61 +1027,70 @@ export function StudyCalendarView({
 
             {reminders.length === 0 ? (
               <p className="text-sm text-slate-600 py-2">
-                No queued reminders yet. Schedule a custom reminder above or click &ldquo;Schedule
-                WhatsApp Alert&rdquo; on an Exam Countdown card.
+                No scheduled reminders yet. Schedule a custom reminder above or click &ldquo;Schedule
+                Email Reminder&rdquo; on an Exam Countdown card.
               </p>
             ) : (
               <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden">
-                {reminders.map((item) => (
-                  <div
-                    key={item.id}
-                    className="px-4 py-3.5 flex flex-col md:flex-row md:items-center md:justify-between gap-3 bg-white"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium capitalize text-slate-800">
-                          {item.channel === 'whatsapp' ? 'WhatsApp' : item.channel}
-                        </span>
-                        <span className="inline-flex items-center rounded-md border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium capitalize text-slate-600">
-                          {item.delivery_status || 'queued'}
-                        </span>
-                        <span className="text-xs text-slate-500 tabular-nums">
-                          {new Date(item.scheduled_for).toLocaleString()}
-                        </span>
-                      </div>
-                      <p className="mt-1.5 text-sm text-slate-900">{item.message_body}</p>
-                    </div>
+                {reminders.map((item) => {
+                  const statusLabel = item.delivery_status || 'pending';
+                  const statusClass =
+                    statusLabel === 'sent'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : statusLabel === 'failed'
+                      ? 'border-red-200 bg-red-50 text-red-700'
+                      : statusLabel === 'processing'
+                      ? 'border-blue-200 bg-blue-50 text-blue-800'
+                      : 'border-slate-200 bg-white text-slate-600';
 
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleCopyWhatsAppLink(item)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
-                      >
-                        {copiedReminderId === item.id ? (
-                          <>
-                            <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-                            <span>Copied Link</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Copy WhatsApp Reminder Link</span>
-                          </>
+                  return (
+                    <div
+                      key={item.id}
+                      className="px-4 py-3.5 flex flex-col md:flex-row md:items-center md:justify-between gap-3 bg-white"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-800">
+                            {item.channel === 'email'
+                              ? 'Email'
+                              : item.channel === 'in_app'
+                              ? 'In-App'
+                              : 'Email + In-App'}
+                          </span>
+                          <span
+                            className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium capitalize ${statusClass}`}
+                          >
+                            {statusLabel}
+                          </span>
+                          <span className="text-xs text-slate-500 tabular-nums">
+                            {new Date(item.scheduled_for).toLocaleString()}
+                          </span>
+                        </div>
+                        {item.subject && (
+                          <p className="mt-1.5 text-xs font-semibold text-slate-700">
+                            {item.subject}
+                          </p>
                         )}
-                      </button>
+                        <p className="mt-0.5 text-sm text-slate-900">{item.message_body}</p>
+                        {item.last_error && (
+                          <p className="mt-1 text-xs text-red-600">{item.last_error}</p>
+                        )}
+                      </div>
 
-                      <button
-                        type="button"
-                        aria-label={`Delete reminder ${item.message_body}`}
-                        onClick={() => handleDeleteReminder(item.id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 whitespace-nowrap"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          aria-label={`Delete reminder ${item.message_body}`}
+                          onClick={() => handleDeleteReminder(item.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 whitespace-nowrap"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Remove</span>
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>

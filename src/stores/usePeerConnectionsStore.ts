@@ -84,7 +84,7 @@ interface PeerActions {
 const MAX_RETRIES = 3;
 export const DISCOVERABLE_LIMIT = 50;
 const PROFILE_EXTENDED_SELECT =
-  'id, username, full_name, avatar_url, role, is_admin, institution_name, program_name, qualifications, lecturer_verified, is_marketplace_player';
+  'id, username, full_name, avatar_url, role, institution_name, program_name, qualifications, lecturer_verified, is_marketplace_player';
 const PROFILE_BASE_SELECT =
   'id, username, full_name, avatar_url, role, institution_name, program_name, qualifications, lecturer_verified';
 const PROFILE_MINIMAL_SELECT = 'id, username, avatar_url, role';
@@ -558,9 +558,6 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
     const targetId = peerId.trim();
     if (!userId || !isQueryableUserUuid(userId) || !isQueryableUserUuid(targetId)) return;
 
-    const userA = userId < targetId ? userId : targetId;
-    const userB = userId < targetId ? targetId : userId;
-
     await Promise.allSettled([
       supabase
         .from('peer_connections')
@@ -574,7 +571,6 @@ export const usePeerConnectionsStore = create<PeerState & PeerActions>((set, get
         .or(
           `and(sender_id.eq.${userId},receiver_id.eq.${targetId}),and(sender_id.eq.${targetId},receiver_id.eq.${userId})`
         ),
-      supabase.from('friendships').delete().eq('user_a', userA).eq('user_b', userB),
     ]);
 
     if (get().currentUserId === userId) {

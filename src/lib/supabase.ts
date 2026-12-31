@@ -1,5 +1,4 @@
 import { createClient } from '@supabase/supabase-js';
-import { getClientPlatform, getClientPlatformHeaders } from './platform';
 import {
   buildLecturerCredentialPath,
   buildScholarStoragePath,
@@ -19,7 +18,7 @@ import {
   type ResourceSourceType,
   type UserRole,
 } from '../utils/academic';
-import { mergeCatalogShortCourses } from '../utils/shortCourseCatalog25.ts';
+import { enrichWithCatalogMetadata } from '../utils/shortCourseCatalog25.ts';
 import {
   getPlanOption,
   type GeneralPaymentRequest,
@@ -83,12 +82,14 @@ import {
   type Quizlet,
   type ShortAnswerAiFeedback,
 } from '../utils/examFolder';
-import type {
-  ExamCountdown,
-  ReminderChannel,
-  ReminderQueueItem,
-  ReminderType,
-  WeeklyStudyTopic,
+import {
+  buildEmailReminderHtml,
+  buildEmailReminderSubject,
+  type ExamCountdown,
+  type ReminderChannel,
+  type ReminderQueueItem,
+  type ReminderType,
+  type WeeklyStudyTopic,
 } from '../utils/studyCalendar';
 import type {
   ShortCourse,
@@ -124,21 +125,27 @@ import {
   invalidateClientCache,
 } from '../utils/clientCache';
 
+import {
+  getAuthRedirectUrl,
+  mapAuthErrorToUserMessage,
+  NON_ENUMERATING_SIGNUP_COLLISION_MESSAGE,
+  normalizeEmail,
+  normalizePhoneToE164,
+} from '../utils/credentialNormalization';
+
 const ENV_SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL?.trim() || '';
 const ENV_SUPABASE_KEY =
   import.meta.env.VITE_SUPABASE_ANON_KEY?.trim() ||
   import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
   '';
 
-if (!ENV_SUPABASE_URL || !ENV_SUPABASE_KEY) {
-  console.warn(
-    '[Supabase Config] VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY not provided at build time; using configured live project endpoint.'
-  );
-}
-
 const SUPABASE_URL = ENV_SUPABASE_URL || 'https://vppnkktmckbnjehzpnbq.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY =
   ENV_SUPABASE_KEY || 'sb_publishable_H6276gzvVlT9h9usoyk4sA_iv4weIPd';
+
+if (!SUPABASE_URL || !SUPABASE_PUBLISHABLE_KEY) {
+  console.warn('[Supabase Config] Missing Supabase URL or public key.');
+}
 
 export function logSupabaseError(
   table: string,
@@ -442,7 +449,7 @@ export async function signUpWithAccount(params: {
   marketingOptIn?: boolean;
 }): Promise<SignUpAccountResult> {
   const cleanUsername = normalizeUsername(params.username);
-  const cleanEmail = params.email.trim().toLowerCase();
+  const cleanEmail = normalizeEmail(params.email);
   const cleanFullName = params.fullName.trim();
   const cleanInstitutionName = params.isSelfEmployed
     ? 'Self-Employed'
@@ -468,41 +475,23 @@ export async function signUpWithAccount(params: {
     email: cleanEmail,
     password: params.password,
     options: {
-      emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+      emailRedirectTo: getAuthRedirectUrl('/'),
       data: {
         role: params.role,
         username: cleanUsername,
         full_name: cleanFullName,
         institution_name: cleanInstitutionName,
+        marketing_opt_in: marketingOptIn,
+        ...(cleanDegreeLevel ? { degree_level: cleanDegreeLevel } : {}),
+        ...(params.role === 'lecturer'
+          ? { teachable_courses: cleanTeachableCourses }
+          : { enrolled_courses: cleanEnrolledCourses }),
       },
     },
   });
 
   if (error) {
-    const msg = error.message.toLowerCase();
-    if (msg.includes('already registered') || msg.includes('already been registered')) {
-      throw new Error(
-        'An account with this email address already exists. Please sign in or reset your password.'
-      );
-    }
-    if (msg.includes('rate limit')) {
-      throw new Error(
-        'Sign-up rate limit reached on the authentication server. Please wait a moment and try again.'
-      );
-    }
-    if (msg.includes('invalid') && msg.includes('email')) {
-      throw new Error('Please enter a valid email address.');
-    }
-    if (
-      msg.includes('database error saving new user') ||
-      (msg.includes('null value') && msg.includes('role')) ||
-      msg.includes('23502')
-    ) {
-      throw new Error(
-        'Sign-up is temporarily blocked by a database profile-trigger error. Please ask the administrator to check System Readiness in the Admin Portal.'
-      );
-    }
-    throw new Error(error.message);
+    throw new Error(mapAuthErrorToUserMessage(error.message, 'signup'));
   }
 
   const user = data.user;
@@ -512,9 +501,7 @@ export async function signUpWithAccount(params: {
 
   // Supabase returns an empty identities array when email already exists and confirmation is enabled
   if (Array.isArray(user.identities) && user.identities.length === 0) {
-    throw new Error(
-      'An account with this email address already exists. Please sign in or reset your password.'
-    );
+    throw new Error(NON_ENUMERATING_SIGNUP_COLLISION_MESSAGE);
   }
 
   setStoredMarketingOptIn(user.id, marketingOptIn);
@@ -563,29 +550,11 @@ export async function signUpWithAccount(params: {
     is_suspended: false,
   };
 
-  const extendedProfileFields: Record<string, unknown> = {
-    marketing_opt_in: marketingOptIn,
-    ...(cleanDegreeLevel ? { degree_level: cleanDegreeLevel } : {}),
-    ...(params.role === 'lecturer'
-      ? { teachable_courses: cleanTeachableCourses }
-      : { enrolled_courses: cleanEnrolledCourses }),
-  };
-
   let { data: insertedProfile, error: insertError } = await supabase
     .from('profiles')
-    .insert({ ...baseProfilePayload, ...extendedProfileFields })
+    .insert(baseProfilePayload)
     .select('*')
     .single();
-
-  if (insertError && isMissingMarketingColumnError(insertError)) {
-    const retry = await supabase
-      .from('profiles')
-      .insert(baseProfilePayload)
-      .select('*')
-      .single();
-    insertedProfile = retry.data;
-    insertError = retry.error;
-  }
 
   if (insertError) {
     if (insertError.code === '23505') {
@@ -603,23 +572,12 @@ export async function signUpWithAccount(params: {
           role: params.role,
           verification_status: verificationStatus,
         };
-        let { data: updatedProfile, error: updateError } = await supabase
+        const { data: updatedProfile, error: updateError } = await supabase
           .from('profiles')
-          .update({ ...baseUpdate, ...extendedProfileFields })
+          .update(baseUpdate)
           .eq('id', user.id)
           .select('*')
           .single();
-
-        if (updateError && isMissingMarketingColumnError(updateError)) {
-          const retryUpdate = await supabase
-            .from('profiles')
-            .update(baseUpdate)
-            .eq('id', user.id)
-            .select('*')
-            .single();
-          updatedProfile = retryUpdate.data;
-          updateError = retryUpdate.error;
-        }
 
         if (updateError || !updatedProfile) {
           throw new Error(updateError?.message || insertError.message);
@@ -689,7 +647,7 @@ export async function signInWithIdentifier(params: {
   let fallbackUsername: string;
 
   if (cleanIdentifier.includes('@')) {
-    emailToUse = cleanIdentifier.toLowerCase();
+    emailToUse = normalizeEmail(cleanIdentifier);
     fallbackUsername = normalizeUsername(emailToUse.split('@')[0] || 'scholar');
   } else {
     fallbackUsername = normalizeUsername(cleanIdentifier);
@@ -708,21 +666,7 @@ export async function signInWithIdentifier(params: {
   });
 
   if (error) {
-    const msg = error.message.toLowerCase();
-    if (msg.includes('email not confirmed')) {
-      throw new Error(
-        'Please confirm your email address first. Check your inbox for the verification link from MyScholar.'
-      );
-    }
-    if (msg.includes('invalid login credentials')) {
-      throw new Error('Incorrect username/email or password.');
-    }
-    if (isNetworkFetchError(error) || msg.includes('failed to fetch') || msg.includes('network')) {
-      throw new Error(
-        'Connection error while signing in. Please check your internet connection and try again.'
-      );
-    }
-    throw new Error(sanitizeHttpErrorMessage(error.message, 'Unable to sign in right now.'));
+    throw new Error(mapAuthErrorToUserMessage(error.message, 'signin'));
   }
 
   if (!data.user) {
@@ -741,6 +685,36 @@ export async function signInWithIdentifier(params: {
   return { kind: 'user', userId: data.user.id, profile };
 }
 
+export async function signInWithGoogleOAuth(): Promise<void> {
+  const { error } = await supabase.auth.signInWithOAuth({
+    provider: 'google',
+    options: {
+      redirectTo: getAuthRedirectUrl('/'),
+    },
+  });
+  if (error) {
+    throw new Error(mapAuthErrorToUserMessage(error.message, 'oauth'));
+  }
+}
+
+export async function resendEmailVerification(email: string): Promise<string> {
+  const cleanEmail = normalizeEmail(email);
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Enter a valid email address to resend the verification link.');
+  }
+  const { error } = await supabase.auth.resend({
+    type: 'signup',
+    email: cleanEmail,
+    options: {
+      emailRedirectTo: getAuthRedirectUrl('/'),
+    },
+  });
+  if (error) {
+    throw new Error(mapAuthErrorToUserMessage(error.message, 'reset'));
+  }
+  return cleanEmail;
+}
+
 export async function sendPasswordRecoveryEmail(identifier: string): Promise<{ email: string }> {
   const cleanIdentifier = identifier.trim();
   if (!cleanIdentifier) {
@@ -749,7 +723,7 @@ export async function sendPasswordRecoveryEmail(identifier: string): Promise<{ e
 
   let targetEmail: string;
   if (cleanIdentifier.includes('@')) {
-    targetEmail = cleanIdentifier.toLowerCase();
+    targetEmail = normalizeEmail(cleanIdentifier);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
       throw new Error('Enter a valid email address.');
     }
@@ -766,21 +740,15 @@ export async function sendPasswordRecoveryEmail(identifier: string): Promise<{ e
         'This account does not have a real recovery email address registered.'
       );
     }
-    targetEmail = resolvedEmail;
+    targetEmail = normalizeEmail(resolvedEmail);
   }
 
   const { error } = await supabase.auth.resetPasswordForEmail(targetEmail, {
-    redirectTo: 'https://my-scholar.fly.dev/reset-password',
+    redirectTo: getAuthRedirectUrl('/reset-password'),
   });
 
   if (error) {
-    const msg = error.message.toLowerCase();
-    if (msg.includes('rate limit')) {
-      throw new Error(
-        'Too many password reset requests right now. Please wait a minute before trying again.'
-      );
-    }
-    throw new Error(error.message);
+    throw new Error(mapAuthErrorToUserMessage(error.message, 'reset'));
   }
 
   return { email: targetEmail };
@@ -1224,19 +1192,6 @@ export async function uploadLecturerCredentialDoc(params: {
   };
 }
 
-function isMissingMarketingColumnError(err: { code?: string; message?: string } | null): boolean {
-  if (!err) return false;
-  if (err.code === '42703' || err.code === 'PGRST204') return true;
-  const msg = (err.message ?? '').toLowerCase();
-  return (
-    msg.includes('marketing_opt_in') ||
-    msg.includes('enrolled_courses') ||
-    msg.includes('teachable_courses') ||
-    msg.includes('degree_level') ||
-    msg.includes('schema cache')
-  );
-}
-
 export async function saveOnboardingProfile(params: {
   userId: string;
   role: UserRole;
@@ -1257,12 +1212,14 @@ export async function saveOnboardingProfile(params: {
   qualificationDocUrl?: string | null;
   qualificationDocName?: string | null;
   marketingOptIn?: boolean;
-  whatsappOptIn?: boolean;
+  emailRemindersOptIn?: boolean;
 }): Promise<Profile> {
+  const cleanEmail = normalizeEmail(params.correspondenceEmail);
+  const normalizedPhone = normalizePhoneToE164(params.phoneNumber) || params.phoneNumber.trim();
   const basePayload: Record<string, unknown> = {
     full_name: params.fullName.trim(),
-    correspondence_email: params.correspondenceEmail.trim(),
-    phone_number: params.phoneNumber.trim(),
+    correspondence_email: cleanEmail,
+    phone_number: normalizedPhone,
     institution_id: params.isSelfEmployed ? null : params.institutionId || null,
     institution_name: params.isSelfEmployed
       ? 'Self-Employed'
@@ -1286,59 +1243,61 @@ export async function saveOnboardingProfile(params: {
     }
   }
 
-  const updatePayload: Record<string, unknown> = { ...basePayload };
+  // Keep optional fields absent from the live profiles schema in auth user_metadata so PATCH avoids 400s
+  const metaUpdates: Record<string, unknown> = {};
   if (params.degreeLevel !== undefined) {
-    updatePayload.degree_level = params.degreeLevel?.trim() || null;
+    metaUpdates.degree_level = params.degreeLevel?.trim() || null;
   }
   if (params.enrolledCourses !== undefined) {
-    updatePayload.enrolled_courses = normalizeCourseEntries(params.enrolledCourses);
+    metaUpdates.enrolled_courses = normalizeCourseEntries(params.enrolledCourses);
   }
   if (params.teachableCourses !== undefined) {
-    updatePayload.teachable_courses = normalizeCourseEntries(params.teachableCourses);
+    metaUpdates.teachable_courses = normalizeCourseEntries(params.teachableCourses);
   }
   if (typeof params.marketingOptIn === 'boolean') {
-    updatePayload.marketing_opt_in = params.marketingOptIn;
+    metaUpdates.marketing_opt_in = params.marketingOptIn;
     setStoredMarketingOptIn(params.userId, params.marketingOptIn);
-    if (params.correspondenceEmail.trim()) {
-      setStoredMarketingOptIn(params.correspondenceEmail.trim(), params.marketingOptIn);
+    if (cleanEmail) {
+      setStoredMarketingOptIn(cleanEmail, params.marketingOptIn);
     }
+  }
+  if (typeof params.emailRemindersOptIn === 'boolean') {
+    metaUpdates.email_reminders_opt_in = params.emailRemindersOptIn;
+  }
+  if (Object.keys(metaUpdates).length > 0) {
     try {
-      await supabase.auth.updateUser({
-        data: { marketing_opt_in: params.marketingOptIn },
-      });
+      await supabase.auth.updateUser({ data: metaUpdates });
     } catch {
       // Non-fatal metadata update
     }
   }
-  if (typeof params.whatsappOptIn === 'boolean') {
-    updatePayload.whatsapp_reminders_opt_in = params.whatsappOptIn;
-  }
 
-  let { data, error } = await supabase
+  const { data, error } = await supabase
     .from('profiles')
-    .update(updatePayload)
+    .update(basePayload)
     .eq('id', params.userId)
     .select('*')
     .single();
-
-  if (error && isMissingMarketingColumnError(error)) {
-    const retry = await supabase
-      .from('profiles')
-      .update(basePayload)
-      .eq('id', params.userId)
-      .select('*')
-      .single();
-    data = retry.data;
-    error = retry.error;
-  }
 
   if (error || !data) {
     throw new Error(error?.message || 'Failed to save onboarding details.');
   }
 
   const updated = data as Profile;
-  if (typeof params.marketingOptIn === 'boolean' && updated.marketing_opt_in === undefined) {
+  if (typeof params.marketingOptIn === 'boolean') {
     updated.marketing_opt_in = params.marketingOptIn;
+  }
+  if (typeof params.emailRemindersOptIn === 'boolean') {
+    updated.email_reminders_opt_in = params.emailRemindersOptIn;
+  }
+  if (params.degreeLevel !== undefined) {
+    updated.degree_level = params.degreeLevel?.trim() || null;
+  }
+  if (params.enrolledCourses !== undefined) {
+    updated.enrolled_courses = normalizeCourseEntries(params.enrolledCourses);
+  }
+  if (params.teachableCourses !== undefined) {
+    updated.teachable_courses = normalizeCourseEntries(params.teachableCourses);
   }
   return updated;
 }
@@ -1435,16 +1394,16 @@ export async function persistTourDismissed(
 }
 
 const RESOURCE_SELECT_MINIMAL =
-  'id, title, hub_type, category, course_code, academic_year, media_url, video_url, duration_seconds, external_url, attachments_json, approval_status, program_id, institution_id, created_at';
+  'id, hub_type, category, institution_id, program_id, course_code, academic_year, title, media_url, duration_seconds, external_url, attachments_json, approval_status, created_at';
 
 const RESOURCE_SELECT_LEGACY =
-  'id, title, hub_type, category, course_code, academic_year, media_url, video_url, playlist_items_json, thumbnail_url, duration_seconds, extracted_text, attachments_json, external_url, institution_tag, uploaded_by, contributor_id, origin_scope, approval_status, is_demo, program_id, institution_id, created_at';
+  'id, hub_type, category, institution_id, program_id, course_code, academic_year, title, media_url, thumbnail_url, duration_seconds, extracted_text, created_at, attachments_json, external_url, uploaded_by, is_demo, origin_scope, approval_status, contributor_id, video_url, playlist_items_json, institution_tag, external_pdf_url';
 
 const RESOURCE_SELECT_FULL =
-  `${RESOURCE_SELECT_LEGACY}, submitted_by_user_id, submitted_by_role, reward_granted, upload_mode, bundle_id, file_count, file_sha256, source_type, file_size_bytes, is_paid, price_zmw`;
+  'id, hub_type, category, institution_id, program_id, course_code, academic_year, title, media_url, thumbnail_url, duration_seconds, extracted_text, created_at, attachments_json, external_url, uploaded_by, is_demo, origin_scope, approval_status, contributor_id, video_url, playlist_items_json, institution_tag, external_pdf_url, submitted_by_user_id, submitted_by_role, reward_granted, file_sha256, upload_mode, bundle_id, file_count, reward_days_granted';
 
 const RESOURCE_SELECT_DASHBOARD_LEGACY =
-  'id, title, hub_type, category, course_code, academic_year, media_url, video_url, external_url, attachments_json, duration_seconds, origin_scope, approval_status, program_id, institution_id, created_at';
+  'id, hub_type, category, institution_id, program_id, course_code, academic_year, title, media_url, video_url, external_url, attachments_json, duration_seconds, origin_scope, approval_status, created_at';
 
 function isMissingResourceTrackingColumnError(err: { code?: string; message?: string } | null): boolean {
   if (!err) return false;
@@ -2314,7 +2273,13 @@ export interface KuzipaStatusResponse {
 }
 
 export async function checkKuzipaStatus(): Promise<KuzipaStatusResponse> {
-  const response = await fetch('/api/kuzipa/status');
+  const token = await getSupabaseAccessToken().catch(() => null);
+  if (!token) {
+    return { configured: true };
+  }
+  const response = await fetch('/api/kuzipa/status', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
   if (!response.ok) {
     return { configured: true };
   }
@@ -2768,12 +2733,7 @@ export interface TypedCheckoutCatalog {
 }
 
 export async function fetchTypedCheckoutTargets(): Promise<TypedCheckoutCatalog> {
-  const [coursesRes, lecturerCoursesRes, shortCoursesRes, resourcesRes] = await Promise.all([
-    supabase
-      .from('courses')
-      .select('id, title, code, price_zmw')
-      .order('title', { ascending: true })
-      .limit(100),
+  const [lecturerCoursesRes, shortCoursesRes, resourcesRes] = await Promise.all([
     supabase
       .from('lecturer_courses')
       .select('id, course_code, course_title')
@@ -2781,35 +2741,18 @@ export async function fetchTypedCheckoutTargets(): Promise<TypedCheckoutCatalog>
       .limit(100),
     supabase
       .from('short_courses')
-      .select('id, title, course_code, price_zmw')
+      .select('id, title, slug, price_zmw, is_published')
       .eq('is_published', true)
       .order('title', { ascending: true })
       .limit(100),
     supabase
       .from('resources')
-      .select('id, title, course_code, category, price_zmw, is_paid')
+      .select('id, title, course_code, category')
       .order('created_at', { ascending: false })
       .limit(120),
   ]);
 
   const coursesMap = new Map<string, TypedCheckoutTargetItem>();
-  if (!coursesRes.error && Array.isArray(coursesRes.data)) {
-    for (const row of coursesRes.data as Array<{
-      id?: string;
-      title?: string | null;
-      code?: string | null;
-      price_zmw?: number | null;
-    }>) {
-      if (row.id && isStrictUuid(row.id)) {
-        coursesMap.set(row.id, {
-          id: row.id,
-          title: (row.title || row.code || 'Course').trim(),
-          subtitle: row.code ? String(row.code).trim() : null,
-          priceZmw: Number(row.price_zmw) > 0 ? Number(row.price_zmw) : 30,
-        });
-      }
-    }
-  }
   if (!lecturerCoursesRes.error && Array.isArray(lecturerCoursesRes.data)) {
     for (const row of lecturerCoursesRes.data as Array<{
       id?: string;
@@ -2832,14 +2775,15 @@ export async function fetchTypedCheckoutTargets(): Promise<TypedCheckoutCatalog>
     for (const row of shortCoursesRes.data as Array<{
       id?: string;
       title?: string | null;
-      course_code?: string | null;
+      slug?: string | null;
       price_zmw?: number | null;
+      is_published?: boolean | null;
     }>) {
-      if (row.id && isStrictUuid(row.id)) {
+      if (row.id && isStrictUuid(row.id) && row.is_published === true) {
         shortCourses.push({
           id: row.id,
-          title: (row.title || row.course_code || 'Short Course').trim(),
-          subtitle: row.course_code ? String(row.course_code).trim() : null,
+          title: (row.title || 'Short Course').trim(),
+          subtitle: row.slug ? String(row.slug).trim() : null,
           priceZmw: Number(row.price_zmw) > 0 ? Number(row.price_zmw) : 45,
         });
       }
@@ -2853,21 +2797,15 @@ export async function fetchTypedCheckoutTargets(): Promise<TypedCheckoutCatalog>
       title?: string | null;
       course_code?: string | null;
       category?: string | null;
-      price_zmw?: number | null;
-      is_paid?: boolean | null;
     }>;
-    const paidFirst = [
-      ...rawPapers.filter((r) => r.is_paid === true || (Number(r.price_zmw) || 0) > 0),
-      ...rawPapers.filter((r) => r.is_paid !== true && !(Number(r.price_zmw) > 0)),
-    ];
-    for (const row of paidFirst) {
+    for (const row of rawPapers) {
       if (row.id && isStrictUuid(row.id)) {
         papers.push({
           id: row.id,
           title: (row.title || 'Past Paper / Material').trim(),
           subtitle:
             [row.course_code, row.category].filter(Boolean).join(' · ') || null,
-          priceZmw: Number(row.price_zmw) > 0 ? Number(row.price_zmw) : 15,
+          priceZmw: 15,
         });
       }
     }
@@ -3001,10 +2939,8 @@ export async function submitGeneralPaymentRequest(params: {
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
-      ...getClientPlatformHeaders(),
     },
     body: JSON.stringify({
-      client_platform: getClientPlatform(),
       amount_zmw: Number(params.amountZmw),
       payment_purpose: params.paymentPurpose.trim(),
       payment_category: resolvedCategory,
@@ -3091,7 +3027,11 @@ export async function fetchLecturerDirectoryData(): Promise<{
       /permission denied for function is_admin/i.test(String(lectResult.error.message ?? ''));
     if (isPermissionDenied) {
       try {
-        const res = await fetch('/api/tuition/lecturers');
+        const token = await getSupabaseAccessToken().catch(() => null);
+        if (!token) throw new Error('Sign in to load verified lecturers.');
+        const res = await fetch('/api/tuition/lecturers', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         if (res.ok) {
           const payload = (await res.json()) as { lecturers?: Array<Record<string, unknown>> };
           const mappedLecturers = (payload.lecturers ?? []).map(
@@ -3580,68 +3520,20 @@ export async function generatePracticeExam(params: {
   return sanitizeAndValidatePracticeExam(data.exam);
 }
 
-const PRACTICE_EXAM_SELECT_FULL =
-  'id, title, course_code, academic_year, duration_mins, difficulty, program_id, institution_id, questions_json, created_at';
-const PRACTICE_EXAM_SELECT_NO_DIFF =
-  'id, title, course_code, academic_year, duration_mins, program_id, institution_id, questions_json, created_at';
-const PRACTICE_EXAM_SELECT_BASE =
-  'id, title, course_code, academic_year, duration_mins, questions_json, created_at';
-
-let practiceExamSchemaTier: 0 | 1 | 2 = 0;
+const PRACTICE_EXAM_SELECT =
+  'id, institution_id, program_id, course_code, academic_year, title, duration_mins, questions_json, created_at';
 
 export async function fetchPracticeExams(): Promise<PracticeExam[]> {
-  const tiers: Array<{ tier: 0 | 1 | 2; select: string }> = [
-    { tier: 0, select: PRACTICE_EXAM_SELECT_FULL },
-    { tier: 1, select: PRACTICE_EXAM_SELECT_NO_DIFF },
-    { tier: 2, select: PRACTICE_EXAM_SELECT_BASE },
-  ];
+  const { data, error } = await supabase
+    .from('practice_exams')
+    .select(PRACTICE_EXAM_SELECT)
+    .order('created_at', { ascending: false });
 
-  let examRows: PracticeExam[] = [];
-  let examError: { code?: string; message?: string } | null = null;
-
-  for (const candidate of tiers) {
-    if (candidate.tier < practiceExamSchemaTier) continue;
-    const res = await supabase
-      .from('practice_exams')
-      .select(candidate.select)
-      .order('created_at', { ascending: false });
-
-    if (!res.error) {
-      practiceExamSchemaTier = candidate.tier;
-      examError = null;
-      examRows = (res.data ?? []).map((row) => ({
-        ...(row as unknown as PracticeExam),
-        difficulty:
-          candidate.tier === 0
-            ? (row as unknown as PracticeExam).difficulty ?? null
-            : null,
-        program_id:
-          candidate.tier < 2
-            ? (row as unknown as PracticeExam).program_id ?? null
-            : null,
-        institution_id:
-          candidate.tier < 2
-            ? (row as unknown as PracticeExam).institution_id ?? null
-            : null,
-      }));
-      break;
-    }
-
-    examError = res.error;
-    const isMissingColumn =
-      res.error.code === '42703' ||
-      res.error.code === 'PGRST204' ||
-      /difficulty|program_id|institution_id|schema cache/i.test(res.error.message || '');
-    if (!isMissingColumn) {
-      break;
-    }
+  if (error) {
+    logSupabaseError('practice_exams', 'select', error);
+    throw new Error(`Failed to load practice exams: ${error.message}`);
   }
-
-  if (examError) {
-    logSupabaseError('practice_exams', 'select', examError);
-    throw new Error(`Failed to load practice exams: ${examError.message}`);
-  }
-  return examRows.map((row) => sanitizeAndValidatePracticeExam(row));
+  return (data ?? []).map((row) => sanitizeAndValidatePracticeExam(row as unknown as PracticeExam));
 }
 
 export async function fetchPracticeAttempts(userId: string): Promise<PracticeAttempt[]> {
@@ -3935,20 +3827,42 @@ export async function deleteWeeklyStudyTopic(id: string): Promise<void> {
   }
 }
 
+function mapEmailReminderRow(row: Record<string, unknown>): ReminderQueueItem {
+  return {
+    id: String(row.id ?? ''),
+    user_id: String(row.user_id ?? ''),
+    dedupe_key: typeof row.dedupe_key === 'string' ? row.dedupe_key : undefined,
+    subject: typeof row.subject === 'string' ? row.subject : undefined,
+    reminder_type: String(row.reminder_type ?? 'custom'),
+    channel: String(row.channel ?? 'email'),
+    scheduled_for: String(row.scheduled_for ?? new Date().toISOString()),
+    message_body: String(row.text_body ?? row.subject ?? ''),
+    delivery_status: typeof row.status === 'string' ? row.status : 'pending',
+    recipient_email: typeof row.recipient_email === 'string' ? row.recipient_email : null,
+    attempts: typeof row.attempts === 'number' ? row.attempts : 0,
+    last_error: typeof row.last_error === 'string' ? row.last_error : null,
+    sent_at: typeof row.sent_at === 'string' ? row.sent_at : null,
+    created_at: typeof row.created_at === 'string' ? row.created_at : undefined,
+  };
+}
+
 export async function fetchReminderQueue(userId: string): Promise<ReminderQueueItem[]> {
   const { data, error } = await supabase
-    .from('reminder_queue')
+    .from('email_reminders')
     .select(
-      'id, user_id, reminder_type, channel, scheduled_for, message_body, delivery_status, recipient_phone, created_at'
+      'id, user_id, dedupe_key, recipient_email, reminder_type, channel, subject, text_body, scheduled_for, status, attempts, last_error, sent_at, created_at'
     )
     .eq('user_id', userId)
     .order('scheduled_for', { ascending: true });
 
   if (error) {
-    logSupabaseError('reminder_queue', 'select', error);
-    throw new Error(`Failed to load reminder queue: ${error.message}`);
+    if (error.code === '42P01' || error.code === 'PGRST205') {
+      return [];
+    }
+    logSupabaseError('email_reminders', 'select', error);
+    throw new Error(`Failed to load email reminders: ${error.message}`);
   }
-  return (data ?? []) as ReminderQueueItem[];
+  return ((data ?? []) as Array<Record<string, unknown>>).map(mapEmailReminderRow);
 }
 
 export async function createReminderQueueItem(params: {
@@ -3957,32 +3871,54 @@ export async function createReminderQueueItem(params: {
   channel: ReminderChannel;
   scheduledForIso: string;
   messageBody: string;
-  recipientPhone: string | null;
+  recipientEmail: string | null;
+  recipientName?: string | null;
 }): Promise<ReminderQueueItem> {
+  const cleanBody = params.messageBody.trim();
+  const cleanEmail = params.recipientEmail ? normalizeEmail(params.recipientEmail) : null;
+  const subject = buildEmailReminderSubject(params.reminderType, cleanBody);
+  const htmlBody = buildEmailReminderHtml({
+    subject,
+    messageBody: cleanBody,
+    recipientName: params.recipientName,
+  });
+  const uniqueSuffix =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const dedupeKey = `study_${params.reminderType}_${params.userId}_${uniqueSuffix}`;
+
   const { data, error } = await supabase
-    .from('reminder_queue')
+    .from('email_reminders')
     .insert({
       user_id: params.userId,
+      dedupe_key: dedupeKey,
+      recipient_email: cleanEmail,
       reminder_type: params.reminderType,
       channel: params.channel,
+      subject,
+      html_body: htmlBody,
+      text_body: cleanBody,
       scheduled_for: params.scheduledForIso,
-      message_body: params.messageBody.trim(),
-      delivery_status: 'queued',
-      recipient_phone: params.recipientPhone?.trim() || null,
+      status: 'pending',
     })
     .select(
-      'id, user_id, reminder_type, channel, scheduled_for, message_body, delivery_status, recipient_phone, created_at'
+      'id, user_id, dedupe_key, recipient_email, reminder_type, channel, subject, text_body, scheduled_for, status, attempts, last_error, sent_at, created_at'
     )
     .single();
 
   if (error || !data) {
-    throw new Error(error?.message || 'Unable to queue reminder.');
+    throw new Error(
+      error?.code === '42P01' || error?.code === 'PGRST205'
+        ? 'Email reminders table is not yet installed in Supabase. Run migration 20261231050000_email_reminders_brevo.sql first.'
+        : error?.message || 'Unable to schedule email reminder.'
+    );
   }
-  return data as ReminderQueueItem;
+  return mapEmailReminderRow(data as Record<string, unknown>);
 }
 
 export async function deleteReminderQueueItem(id: string): Promise<void> {
-  const { error } = await supabase.from('reminder_queue').delete().eq('id', id);
+  const { error } = await supabase.from('email_reminders').delete().eq('id', id);
   if (error) {
     throw new Error(error.message);
   }
@@ -3992,10 +3928,11 @@ export async function updateProfilePhoneNumber(
   userId: string,
   phoneNumber: string
 ): Promise<Profile> {
+  const normalizedPhone = normalizePhoneToE164(phoneNumber) || phoneNumber.trim();
   const { data, error } = await supabase
     .from('profiles')
     .update({
-      phone_number: phoneNumber.trim(),
+      phone_number: normalizedPhone,
     })
     .eq('id', userId)
     .select('*')
@@ -4007,58 +3944,164 @@ export async function updateProfilePhoneNumber(
   return data as Profile;
 }
 
-// Phase 3A Short Courses — aligned strictly to live schema columns (no slug / status)
+// Live short_courses select columns matching live public schema
 const SHORT_COURSE_SELECT =
-  'id, title, summary, category, instructor_type, instructor_display_name, lecturer_id, price_zmw, modules_json, created_at';
+  'id, slug, title, category, instructor_type, instructor_display_name, price_zmw, summary, modules_json, institution_code, preview_slide_limit, is_published';
 
 const SHORT_ENROLLMENT_SELECT =
   'id, user_id, course_id, amount_paid_zmw, completed_modules, completed_at, enrolled_at';
 
 export async function fetchShortCourses(options?: {
   forceRefresh?: boolean;
-}): Promise<ShortCourse[]> {
+}): Promise<ShortCourse[] & { count: number }> {
   return cachedAsync(
     'short_courses:catalog',
-    2 * 60_000,
+    20_000,
     async () => {
       let dbCourses: ShortCourse[] = [];
-      const { data, error } = await supabase
+      let exactCount = 0;
+
+      // Primary live query with count: 'exact' and is_published = true
+      const { data, count, error } = await supabase
         .from('short_courses')
-        .select(SHORT_COURSE_SELECT)
+        .select(SHORT_COURSE_SELECT, { count: 'exact' })
+        .eq('is_published', true)
         .order('created_at', { ascending: false });
 
       if (!error && Array.isArray(data)) {
-        dbCourses = data as unknown as ShortCourse[];
-      }
+        dbCourses = data.map((row) =>
+          enrichWithCatalogMetadata(row as unknown as ShortCourse)
+        );
+        exactCount = typeof count === 'number' ? count : dbCourses.length;
+      } else if (error) {
+        // Fallback if created_at order is not supported on some view/column variation
+        const retryRes = await supabase
+          .from('short_courses')
+          .select(SHORT_COURSE_SELECT, { count: 'exact' })
+          .eq('is_published', true);
 
-      // Fallback to authenticated server route when direct query fails or returns empty
-      try {
-        const rawToken = await getSupabaseAccessToken().catch(() => null);
-        const jwt = rawToken && rawToken.split('.').length === 3 ? rawToken : null;
-        if (jwt) {
-          const res = await fetch('/api/short-courses', {
-            headers: { Authorization: `Bearer ${jwt}` },
-          });
-          if (res.ok) {
-            const payload = (await res.json()) as { courses?: ShortCourse[] };
-            if (Array.isArray(payload.courses) && payload.courses.length > dbCourses.length) {
-              dbCourses = payload.courses;
+        if (!retryRes.error && Array.isArray(retryRes.data)) {
+          dbCourses = retryRes.data.map((row) =>
+            enrichWithCatalogMetadata(row as unknown as ShortCourse)
+          );
+          exactCount = typeof retryRes.count === 'number' ? retryRes.count : dbCourses.length;
+        } else {
+          // If direct client query failed (e.g. RLS), fall back to server proxy
+          try {
+            const rawToken = await getSupabaseAccessToken().catch(() => null);
+            const jwt = rawToken && rawToken.split('.').length === 3 ? rawToken : null;
+            if (jwt) {
+              const res = await fetch('/api/short-courses', {
+                headers: { Authorization: `Bearer ${jwt}` },
+              });
+              if (res.ok) {
+                const payload = (await res.json()) as { courses?: ShortCourse[]; count?: number };
+                if (Array.isArray(payload.courses)) {
+                  dbCourses = payload.courses.map((row) =>
+                    enrichWithCatalogMetadata(row as unknown as ShortCourse)
+                  );
+                  exactCount = typeof payload.count === 'number' ? payload.count : dbCourses.length;
+                }
+              }
             }
+          } catch {
+            // ignore
+          }
+
+          if (dbCourses.length === 0 && error) {
+            logSupabaseError('short_courses', 'select', error);
+            throw new Error(`Failed to load short courses: ${error.message}`);
           }
         }
-      } catch {
-        // Fall through
       }
 
-      if (error && dbCourses.length === 0) {
-        logSupabaseError('short_courses', 'select', error);
-        throw new Error(`Failed to load short courses: ${error.message}`);
-      }
+      // Filter out any unbacked/invalid items: must have valid UUID and is_published === true
+      const validCourses = dbCourses.filter(
+        (c) => isStrictUuid(c.id) && c.is_published === true
+      );
 
-      return mergeCatalogShortCourses(dbCourses);
+      const result = Object.assign(validCourses, {
+        count: Math.max(exactCount, validCourses.length),
+      });
+
+      return result;
     },
     options
   );
+}
+
+/**
+ * Subscribe to Realtime changes on public.short_courses (insert, update, delete)
+ * with a short debounce to automatically re-fetch when courses are added or modified.
+ */
+export function subscribeToShortCourses(
+  onChanged: () => void
+): () => void {
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  const debouncedChange = () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      invalidateClientCache('short_courses:catalog');
+      onChanged();
+    }, 250);
+  };
+
+  const channel = supabase
+    .channel('realtime:public:short_courses')
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'short_courses',
+      },
+      () => {
+        debouncedChange();
+      }
+    )
+    .subscribe();
+
+  return () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    void supabase.removeChannel(channel);
+  };
+}
+
+/**
+ * Optionally fetch short_courses_meta or short_courses_catalog_stats for dashboard summary badges
+ */
+export async function fetchShortCoursesCatalogStats(): Promise<{
+  total_courses: number;
+  published_courses: number;
+} | null> {
+  try {
+    const { data: statsData, error: statsErr } = await supabase
+      .from('short_courses_catalog_stats')
+      .select('*')
+      .maybeSingle();
+
+    if (!statsErr && statsData) {
+      return {
+        total_courses: Number(statsData.total_courses ?? statsData.count ?? 0),
+        published_courses: Number(statsData.published_courses ?? statsData.total_published ?? 0),
+      };
+    }
+
+    const { data: metaData, error: metaErr } = await supabase
+      .from('short_courses_meta')
+      .select('*')
+      .maybeSingle();
+
+    if (!metaErr && metaData) {
+      return {
+        total_courses: Number(metaData.total_courses ?? metaData.count ?? 0),
+        published_courses: Number(metaData.published_courses ?? metaData.total_published ?? 0),
+      };
+    }
+  } catch {
+    // Non-fatal if views not defined
+  }
+  return null;
 }
 
 export async function fetchMyShortCourseEnrollments(
@@ -4097,6 +4140,17 @@ export async function ensurePendingShortCourseEnrollment(params: {
   const cleanUserId = String(params.userId ?? '').trim();
   const cleanCourseId = String(params.courseId ?? '').trim();
   if (!isQueryableUserUuid(cleanUserId) || !isValidUuid(cleanCourseId)) return null;
+
+  // Gate on is_published === true in public.short_courses
+  const { data: dbCourse, error: courseCheckErr } = await supabase
+    .from('short_courses')
+    .select('id, is_published')
+    .eq('id', cleanCourseId)
+    .maybeSingle();
+
+  if (courseCheckErr || !dbCourse || dbCourse.is_published === false) {
+    throw new Error('This short course is not published or available for purchase.');
+  }
 
   const { data: existing, error: existingErr } = await supabase
     .from('short_course_enrollments')
@@ -6425,8 +6479,11 @@ export function subscribeToAccessStateChanges(
 function isMissingTableError(err: { code?: string; message?: string } | null | undefined): boolean {
   if (!err) return false;
   if (err.code === '42P01' || err.code === 'PGRST205') return true;
+  if (err.code === '42703' || err.code === 'PGRST204') return false;
   const msg = (err.message ?? '').toLowerCase();
-  return msg.includes('does not exist') || msg.includes('could not find the table');
+  if (/\bcolumn\b.*does not exist/i.test(msg)) return false;
+  if (msg.includes('could not find the table')) return true;
+  return /^(?:error:\s*)?relation\s+["']?[^"']+["']?\s+does not exist/i.test(msg.trim());
 }
 
 export interface DirectoryProfile extends Profile {
@@ -6439,12 +6496,10 @@ let directorySupportsExtendedFlags: boolean | null = null;
 export async function fetchDirectoryProfiles(currentUserId: string): Promise<DirectoryProfile[]> {
   const baseCols =
     'id, username, full_name, role, institution_id, institution_name, program_id, program_name, year_of_study, qualifications, lecturer_verified, verification_status, avatar_url';
+  const extendedCols = `${baseCols}, is_marketplace_player`;
   const legacyBaseCols =
     'id, username, full_name, role, institution_id, institution_name, program_id, program_name, year_of_study, qualifications, lecturer_verified, verification_status';
-  const selectCols =
-    directorySupportsExtendedFlags === false
-      ? baseCols
-      : `${baseCols}, is_admin, is_marketplace_player`;
+  const selectCols = directorySupportsExtendedFlags === false ? baseCols : extendedCols;
 
   const buildQuery = (cols: string) => {
     let q = supabase.from('profiles').select(cols).order('full_name', { ascending: true });
@@ -6461,7 +6516,7 @@ export async function fetchDirectoryProfiles(currentUserId: string): Promise<Dir
     selectCols !== baseCols &&
     (error.code === '42703' ||
       error.code === 'PGRST204' ||
-      /is_admin|is_marketplace_player/i.test(error.message ?? ''))
+      /is_marketplace_player/i.test(error.message ?? ''))
   ) {
     directorySupportsExtendedFlags = false;
     const fallback = await buildQuery(baseCols);
@@ -6616,18 +6671,12 @@ export async function fetchPeerConnections(userId: string): Promise<PeerConnecti
     }
   }
 
-  // 2. Also read friend_requests & friendships (if deployed) so both tables stay unified
-  const [frRes, fsRes] = await Promise.all([
-    supabase
-      .from('friend_requests')
-      .select('id, sender_id, receiver_id, status, created_at, updated_at')
-      .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
-      .order('updated_at', { ascending: false }),
-    supabase
-      .from('friendships')
-      .select('id, user_a, user_b, created_at')
-      .or(`user_a.eq.${userId},user_b.eq.${userId}`),
-  ]);
+  // 2. Also read friend_requests (if deployed) and fall back to friendships only when peer_connections failed
+  const frRes = await supabase
+    .from('friend_requests')
+    .select('id, sender_id, receiver_id, status, created_at, updated_at')
+    .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
+    .order('updated_at', { ascending: false });
 
   if (!frRes.error && Array.isArray(frRes.data)) {
     for (const r of frRes.data as Array<{
@@ -6652,24 +6701,32 @@ export async function fetchPeerConnections(userId: string): Promise<PeerConnecti
     }
   }
 
-  if (!fsRes.error && Array.isArray(fsRes.data)) {
-    for (const f of fsRes.data as Array<{
-      id: string;
-      user_a: string;
-      user_b: string;
-      created_at: string;
-    }>) {
-      const key = pairKey(f.user_a, f.user_b);
-      const existing = merged.get(key);
-      if (!existing || existing.status !== 'accepted') {
-        merged.set(key, {
-          id: existing?.id ?? f.id,
-          requester_id: f.user_a,
-          addressee_id: f.user_b,
-          status: 'accepted',
-          created_at: f.created_at,
-          updated_at: f.created_at,
-        });
+  if (pcError) {
+    const fsRes = await supabase
+      .from('friendships')
+      .select('id, requester_id, addressee_id, status, created_at')
+      .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`);
+
+    if (!fsRes.error && Array.isArray(fsRes.data)) {
+      for (const f of fsRes.data as Array<{
+        id: string;
+        requester_id: string;
+        addressee_id: string;
+        status?: PeerConnectionStatus;
+        created_at: string;
+      }>) {
+        const key = pairKey(f.requester_id, f.addressee_id);
+        const existing = merged.get(key);
+        if (!existing || existing.status !== 'accepted') {
+          merged.set(key, {
+            id: existing?.id ?? f.id,
+            requester_id: f.requester_id,
+            addressee_id: f.addressee_id,
+            status: f.status ?? 'accepted',
+            created_at: f.created_at,
+            updated_at: f.created_at,
+          });
+        }
       }
     }
   }
@@ -6677,96 +6734,250 @@ export async function fetchPeerConnections(userId: string): Promise<PeerConnecti
   return Array.from(merged.values());
 }
 
+async function upsertFriendRequestSafe(
+  requesterId: string,
+  addresseeId: string,
+  options: { skipIfAlreadyPending?: boolean } = {}
+): Promise<{ data: PeerConnection | null; error: { code?: string; message?: string } | null }> {
+  const nowIso = new Date().toISOString();
+
+  const mapFrRow = (row: any): PeerConnection => ({
+    id: String(row.id),
+    requester_id: String(row.sender_id ?? requesterId),
+    addressee_id: String(row.receiver_id ?? addresseeId),
+    status: (row.status as PeerConnectionStatus) ?? 'pending',
+    created_at: String(row.created_at ?? nowIso),
+    updated_at: String(row.updated_at ?? row.created_at ?? nowIso),
+  });
+
+  // 1. Check existing row without relying on ON CONFLICT (works on both tables and views)
+  let existingRes = await supabase
+    .from('friend_requests')
+    .select('id, sender_id, receiver_id, status, created_at, updated_at')
+    .eq('sender_id', requesterId)
+    .eq('receiver_id', addresseeId)
+    .maybeSingle();
+
+  if (existingRes.error && isMissingColumnSimple(existingRes.error)) {
+    existingRes = await supabase
+      .from('friend_requests')
+      .select('id, sender_id, receiver_id, status, created_at')
+      .eq('sender_id', requesterId)
+      .eq('receiver_id', addresseeId)
+      .maybeSingle() as typeof existingRes;
+  }
+
+  if (existingRes.error) {
+    return { data: null, error: existingRes.error };
+  }
+
+  if (existingRes.data) {
+    const existingRow = existingRes.data as any;
+    if (options.skipIfAlreadyPending && existingRow.status === 'pending') {
+      return { data: mapFrRow(existingRow), error: null };
+    }
+    if (existingRow.status === 'pending') {
+      return { data: mapFrRow(existingRow), error: null };
+    }
+
+    let updateRes = await supabase
+      .from('friend_requests')
+      .update({ status: 'pending', updated_at: nowIso })
+      .eq('id', existingRow.id)
+      .select('id, sender_id, receiver_id, status, created_at, updated_at')
+      .maybeSingle();
+
+    if (
+      updateRes.error &&
+      isMissingColumnSimple(updateRes.error) &&
+      String(updateRes.error.message ?? '').toLowerCase().includes('updated_at')
+    ) {
+      updateRes = await supabase
+        .from('friend_requests')
+        .update({ status: 'pending' })
+        .eq('id', existingRow.id)
+        .select('id, sender_id, receiver_id, status, created_at')
+        .maybeSingle() as typeof updateRes;
+    }
+
+    if (updateRes.error) {
+      return { data: null, error: updateRes.error };
+    }
+    return { data: mapFrRow(updateRes.data ?? { ...existingRow, status: 'pending', updated_at: nowIso }), error: null };
+  }
+
+  // 2. Insert new row without ON CONFLICT
+  let insertRes = await supabase
+    .from('friend_requests')
+    .insert({
+      sender_id: requesterId,
+      receiver_id: addresseeId,
+      status: 'pending',
+    })
+    .select('id, sender_id, receiver_id, status, created_at, updated_at')
+    .single();
+
+  if (
+    insertRes.error &&
+    isMissingColumnSimple(insertRes.error) &&
+    String(insertRes.error.message ?? '').toLowerCase().includes('updated_at')
+  ) {
+    insertRes = await supabase
+      .from('friend_requests')
+      .insert({
+        sender_id: requesterId,
+        receiver_id: addresseeId,
+        status: 'pending',
+      })
+      .select('id, sender_id, receiver_id, status, created_at')
+      .single() as typeof insertRes;
+  }
+
+  if (insertRes.error?.code === '23505') {
+    const retryExisting = await supabase
+      .from('friend_requests')
+      .select('id, sender_id, receiver_id, status, created_at')
+      .eq('sender_id', requesterId)
+      .eq('receiver_id', addresseeId)
+      .maybeSingle();
+    if (!retryExisting.error && retryExisting.data) {
+      return { data: mapFrRow(retryExisting.data), error: null };
+    }
+  }
+
+  if (insertRes.error) {
+    return { data: null, error: insertRes.error };
+  }
+
+  return { data: mapFrRow(insertRes.data), error: null };
+}
+
 export async function sendPeerRequest(
   requesterId: string,
   addresseeId: string
 ): Promise<PeerConnection> {
-  // Best-effort mirror to friend_requests when available
+  // Best-effort mirror to friend_requests when available (conflict-safe for tables & views)
   const syncFriendRequest = async () => {
     try {
-      await supabase.from('friend_requests').upsert(
-        {
-          sender_id: requesterId,
-          receiver_id: addresseeId,
-          status: 'pending',
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'sender_id,receiver_id' }
-      );
+      await upsertFriendRequestSafe(requesterId, addresseeId, { skipIfAlreadyPending: true });
     } catch {
       // Non-fatal if friend_requests is not yet created
     }
   };
 
-  let { data, error } = await supabase
-    .from('peer_connections')
-    .insert({
-      requester_id: requesterId,
-      addressee_id: addresseeId,
-      status: 'pending',
-    })
-    .select('id, requester_id, addressee_id, status, created_at, updated_at')
-    .single();
+  const nowIso = new Date().toISOString();
+  let useLegacyRecipient = false;
+  let omitUpdatedAt = false;
 
-  if (error && isMissingColumnSimple(error)) {
-    const legacyRes = await supabase
+  const insertPeerConnection = async () => {
+    const col = useLegacyRecipient ? 'recipient_id' : 'addressee_id';
+    const selectCols = omitUpdatedAt
+      ? `id, requester_id, ${col}, status, created_at`
+      : `id, requester_id, ${col}, status, created_at, updated_at`;
+
+    const res = await supabase
       .from('peer_connections')
       .insert({
         requester_id: requesterId,
-        recipient_id: addresseeId,
+        [col]: addresseeId,
         status: 'pending',
       })
-      .select('id, requester_id, recipient_id, status, created_at, updated_at')
+      .select(selectCols)
       .single();
-    error = legacyRes.error;
-    data = legacyRes.data
+
+    const mapped = res.data
       ? ({
-          id: (legacyRes.data as any).id,
-          requester_id: (legacyRes.data as any).requester_id,
-          addressee_id: (legacyRes.data as any).recipient_id,
-          status: (legacyRes.data as any).status,
-          created_at: (legacyRes.data as any).created_at,
-          updated_at: (legacyRes.data as any).updated_at,
-        } as any)
+          id: (res.data as any).id,
+          requester_id: (res.data as any).requester_id,
+          addressee_id: (res.data as any).addressee_id ?? (res.data as any).recipient_id ?? addresseeId,
+          status: (res.data as any).status,
+          created_at: (res.data as any).created_at,
+          updated_at: (res.data as any).updated_at ?? (res.data as any).created_at ?? nowIso,
+        } as PeerConnection)
       : null;
+
+    return { data: mapped, error: res.error };
+  };
+
+  let { data, error } = await insertPeerConnection();
+
+  for (let attempt = 0; attempt < 2 && error && isMissingColumnSimple(error); attempt++) {
+    const msg = String(error.message ?? '').toLowerCase();
+    if (!omitUpdatedAt && msg.includes('updated_at')) {
+      omitUpdatedAt = true;
+    } else if (!useLegacyRecipient && msg.includes('addressee_id')) {
+      useLegacyRecipient = true;
+    } else {
+      break;
+    }
+    const retry = await insertPeerConnection();
+    data = retry.data;
+    error = retry.error;
+  }
+
+  // Handle duplicate row cleanly without failing
+  if (error?.code === '23505') {
+    const col = useLegacyRecipient ? 'recipient_id' : 'addressee_id';
+    const selectCols = omitUpdatedAt
+      ? `id, requester_id, ${col}, status, created_at`
+      : `id, requester_id, ${col}, status, created_at, updated_at`;
+    const existingPc = await supabase
+      .from('peer_connections')
+      .select(selectCols)
+      .eq('requester_id', requesterId)
+      .eq(col, addresseeId)
+      .maybeSingle();
+
+    if (!existingPc.error && existingPc.data) {
+      const existingRow = existingPc.data as any;
+      if (existingRow.status === 'declined') {
+        const upd = await supabase
+          .from('peer_connections')
+          .update(omitUpdatedAt ? { status: 'pending' } : { status: 'pending', updated_at: nowIso })
+          .eq('id', existingRow.id)
+          .select(selectCols)
+          .maybeSingle();
+        if (!upd.error && upd.data) {
+          const u = upd.data as any;
+          await syncFriendRequest();
+          return {
+            id: u.id,
+            requester_id: u.requester_id,
+            addressee_id: u.addressee_id ?? u.recipient_id ?? addresseeId,
+            status: u.status,
+            created_at: u.created_at,
+            updated_at: u.updated_at ?? u.created_at ?? nowIso,
+          };
+        }
+      }
+      await syncFriendRequest();
+      return {
+        id: existingRow.id,
+        requester_id: existingRow.requester_id,
+        addressee_id: existingRow.addressee_id ?? existingRow.recipient_id ?? addresseeId,
+        status: existingRow.status,
+        created_at: existingRow.created_at,
+        updated_at: existingRow.updated_at ?? existingRow.created_at ?? nowIso,
+      };
+    }
   }
 
   if (error && isMissingTableError(error)) {
-    const frRes = await supabase
-      .from('friend_requests')
-      .upsert(
-        {
-          sender_id: requesterId,
-          receiver_id: addresseeId,
-          status: 'pending',
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'sender_id,receiver_id' }
-      )
-      .select('id, sender_id, receiver_id, status, created_at, updated_at')
-      .single();
-    if (frRes.error) {
+    const frRes = await upsertFriendRequestSafe(requesterId, addresseeId);
+    if (frRes.error || !frRes.data) {
       logSupabaseError('friend_requests', 'insert', frRes.error);
-      throw new Error(frRes.error.message || 'Unable to send friend request.');
+      throw new Error(frRes.error?.message || 'Unable to send friend request.');
     }
-    const row = frRes.data as any;
-    return {
-      id: row.id,
-      requester_id: row.sender_id,
-      addressee_id: row.receiver_id,
-      status: row.status,
-      created_at: row.created_at,
-      updated_at: row.updated_at,
-    };
+    return frRes.data;
   }
 
-  if (error) {
+  if (error || !data) {
     logSupabaseError('peer_connections', 'insert', error);
-    throw new Error(error.message || 'Unable to send peer request.');
+    throw new Error(error?.message || 'Unable to send peer request.');
   }
 
   await syncFriendRequest();
-  return data as PeerConnection;
+  return data;
 }
 
 export async function respondToPeerRequest(
@@ -6783,7 +6994,11 @@ export async function respondToPeerRequest(
     .select('id, requester_id, status, created_at, updated_at, addressee_id')
     .maybeSingle();
 
-  if (pcRes.error && isMissingColumnSimple(pcRes.error)) {
+  if (
+    pcRes.error &&
+    isMissingColumnSimple(pcRes.error) &&
+    String(pcRes.error.message ?? '').toLowerCase().includes('addressee_id')
+  ) {
     const legacyPc = await supabase
       .from('peer_connections')
       .update({ status, updated_at: nowIso })
@@ -6834,20 +7049,14 @@ export async function respondToPeerRequest(
   }
 
   if (saved && status === 'accepted') {
-    const userA = saved.requester_id < saved.addressee_id ? saved.requester_id : saved.addressee_id;
-    const userB = saved.requester_id < saved.addressee_id ? saved.addressee_id : saved.requester_id;
     try {
-      await supabase.from('friendships').upsert(
-        { user_a: userA, user_b: userB },
-        { onConflict: 'user_a,user_b' }
-      );
       await supabase
         .from('friend_requests')
         .update({ status: 'accepted', updated_at: nowIso })
         .eq('sender_id', saved.requester_id)
         .eq('receiver_id', saved.addressee_id);
     } catch {
-      // Non-fatal if friendships/friend_requests isn't deployed yet
+      // Non-fatal if friend_requests view/table isn't deployed yet
     }
   }
 

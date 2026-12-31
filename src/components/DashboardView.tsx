@@ -26,6 +26,7 @@ import {
   fetchMyShortCourseEnrollments,
   fetchPracticeAttempts,
   fetchShortCourses,
+  subscribeToShortCourses,
   fetchWeeklyStudyTopics,
 } from '../lib/supabase';
 import {
@@ -85,6 +86,7 @@ export function DashboardView({
   const [program, setProgram] = useState<Program | null>(null);
   const [practiceAttempts, setPracticeAttempts] = useState<PracticeAttempt[]>([]);
   const [shortCourses, setShortCourses] = useState<ShortCourse[]>([]);
+  const [shortCourseTotalCount, setShortCourseTotalCount] = useState<number>(0);
   const [shortCourseEnrollments, setShortCourseEnrollments] = useState<ShortCourseEnrollment[]>([]);
   const [weeklyTopics, setWeeklyTopics] = useState<WeeklyStudyTopic[]>([]);
   const [examCountdowns, setExamCountdowns] = useState<ExamCountdown[]>([]);
@@ -158,9 +160,12 @@ export function DashboardView({
           }
 
           if (coursesRes.status === 'fulfilled') {
-            setShortCourses(coursesRes.value);
+            const rows = coursesRes.value;
+            setShortCourses(rows);
+            setShortCourseTotalCount((rows as unknown as { count?: number }).count ?? rows.length);
           } else {
             setShortCourses([]);
+            setShortCourseTotalCount(0);
             secondaryFailures.push('short courses');
           }
 
@@ -215,6 +220,20 @@ export function DashboardView({
       loadEpochRef.current += 1;
     };
   }, [profile.id, profile.institution_id, profile.program_id]);
+
+  useEffect(() => {
+    const unsub = subscribeToShortCourses(() => {
+      void fetchShortCourses({ forceRefresh: true })
+        .then((rows) => {
+          setShortCourses(rows);
+          setShortCourseTotalCount((rows as unknown as { count?: number }).count ?? rows.length);
+        })
+        .catch(() => {});
+    });
+    return () => {
+      unsub();
+    };
+  }, []);
 
   const savedCourses = useMemo(() => getSavedCoursesForProfile(profile), [profile]);
 
@@ -563,8 +582,8 @@ export function DashboardView({
             </p>
             <p className="mt-1 text-xs text-slate-600 tabular-nums">
               {analytics.enrolledCoursesCount === 0
-                ? 'No active short course enrollments'
-                : `${analytics.enrolledCoursesCount} active · ${analytics.completedCoursesCount} completed`}
+                ? `${shortCourseTotalCount} published ${shortCourseTotalCount === 1 ? 'course' : 'courses'} available`
+                : `${analytics.enrolledCoursesCount} active · ${analytics.completedCoursesCount} completed (${shortCourseTotalCount} published)`}
             </p>
           </div>
 

@@ -29,6 +29,10 @@ import {
   type ProfileCourseEntry,
   type Program,
 } from '../utils/academic';
+import {
+  normalizeEmail,
+  normalizePhoneToE164,
+} from '../utils/credentialNormalization';
 import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
 import { BrandLogo } from './BrandLogo';
 import { CourseProfileSelector } from './CourseProfileSelector';
@@ -217,12 +221,16 @@ export function OnboardingWizard({
         qualificationDocName = uploaded.docName;
       }
 
+      const normalizedEmail = normalizeEmail(values.correspondenceEmail);
+      const normalizedPhone =
+        normalizePhoneToE164(values.phoneNumber) || values.phoneNumber.trim();
+
       const updated = await saveOnboardingProfile({
         userId: profile.id,
         role: profile.role,
-        fullName: values.fullName,
-        correspondenceEmail: values.correspondenceEmail,
-        phoneNumber: values.phoneNumber,
+        fullName: values.fullName.trim(),
+        correspondenceEmail: normalizedEmail,
+        phoneNumber: normalizedPhone,
         institutionId: values.isSelfEmployed ? null : values.institutionId || null,
         institutionName: values.isSelfEmployed ? 'Self-Employed' : values.institutionName,
         isSelfEmployed: values.isSelfEmployed,
