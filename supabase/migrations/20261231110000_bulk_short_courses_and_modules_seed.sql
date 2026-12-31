@@ -16,6 +16,129 @@ UPDATE public.short_courses
 SET modules_json = '[]'::jsonb
 WHERE modules_json IS NULL;
 
+ALTER TABLE public.short_courses
+  ADD COLUMN IF NOT EXISTS course_code text;
+
+UPDATE public.short_courses
+SET course_code = COALESCE(track_code, course_number, slug)
+WHERE course_code IS NULL;
+
+-- Compatibility view public.courses
+CREATE OR REPLACE VIEW public.courses AS
+SELECT
+  id,
+  title,
+  COALESCE(course_code, track_code, course_number, slug) AS code,
+  price_zmw,
+  summary,
+  category,
+  instructor_type,
+  instructor_display_name,
+  is_published,
+  created_at
+FROM public.short_courses;
+GRANT SELECT ON public.courses TO anon, authenticated, service_role;
+
+-- Compatibility columns on public.resources
+ALTER TABLE public.resources
+  ADD COLUMN IF NOT EXISTS price_zmw numeric(10,2) NOT NULL DEFAULT 0.00,
+  ADD COLUMN IF NOT EXISTS is_paid boolean NOT NULL DEFAULT false;
+
+-- Compatibility column on public.practice_exams
+ALTER TABLE public.practice_exams
+  ADD COLUMN IF NOT EXISTS topic text;
+
+-- Compatibility support on public.friendships (handles both when friendships is a VIEW or a TABLE)
+DO $$
+DECLARE
+  v_relkind "char";
+BEGIN
+  SELECT c.relkind INTO v_relkind
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public' AND c.relname = 'friendships';
+
+  IF v_relkind = 'v' OR v_relkind IS NULL THEN
+    DROP VIEW IF EXISTS public.friendships CASCADE;
+    CREATE OR REPLACE VIEW public.friendships AS
+    SELECT
+      id,
+      requester_id,
+      addressee_id,
+      LEAST(requester_id, addressee_id) AS user_a,
+      GREATEST(requester_id, addressee_id) AS user_b,
+      status,
+      created_at
+    FROM public.peer_connections;
+
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.friendships TO authenticated;
+    GRANT SELECT ON public.friendships TO anon, service_role;
+  ELSIF v_relkind = 'r' THEN
+    ALTER TABLE public.friendships
+      ADD COLUMN IF NOT EXISTS user_a uuid REFERENCES public.profiles(id) ON DELETE CASCADE,
+      ADD COLUMN IF NOT EXISTS user_b uuid REFERENCES public.profiles(id) ON DELETE CASCADE,
+      ADD COLUMN IF NOT EXISTS requester_id uuid REFERENCES public.profiles(id) ON DELETE CASCADE,
+      ADD COLUMN IF NOT EXISTS addressee_id uuid REFERENCES public.profiles(id) ON DELETE CASCADE;
+
+    UPDATE public.friendships
+    SET user_a = LEAST(requester_id, addressee_id),
+        user_b = GREATEST(requester_id, addressee_id)
+    WHERE user_a IS NULL AND requester_id IS NOT NULL AND addressee_id IS NOT NULL;
+  END IF;
+END $$;
+
+-- Fix is_admin permissions so profiles select never throws 42501
+CREATE OR REPLACE FUNCTION public.is_admin()
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RETURN false;
+  END IF;
+  RETURN EXISTS (
+    SELECT 1 FROM public.profiles
+    WHERE id = auth.uid() AND role = 'admin' AND is_suspended IS NOT TRUE
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.is_admin() TO anon, authenticated, service_role;
+
+DO $$
+DECLARE
+  fn RECORD;
+BEGIN
+  FOR fn IN
+    SELECT
+      n.nspname AS schema_name,
+      p.proname AS func_name,
+      pg_get_function_identity_arguments(p.oid) AS arg_sig
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname = 'is_admin'
+  LOOP
+    EXECUTE format(
+      'GRANT EXECUTE ON FUNCTION %I.%I(%s) TO anon, authenticated, service_role',
+      fn.schema_name,
+      fn.func_name,
+      fn.arg_sig
+    );
+  END LOOP;
+END;
+$$;
+
+ALTER TABLE IF EXISTS public.profiles ENABLE ROW LEVEL SECURITY;
+GRANT SELECT ON public.profiles TO anon, authenticated, service_role;
+
+DROP POLICY IF EXISTS "profiles_select_directory_anon" ON public.profiles;
+CREATE POLICY "profiles_select_directory_anon" ON public.profiles
+  FOR SELECT TO anon
+  USING (true);
+
 DO $$
 BEGIN
   IF NOT EXISTS (
