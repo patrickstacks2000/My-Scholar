@@ -143,9 +143,8 @@ BEGIN
   END LOOP;
 END $$;
 
--- 3) Helper function (temp inside transaction? Use pg_temp to avoid schema clutter)
--- Generates a bulky structured unit JSONB with 7 sub-unit slides tailored to each course and unit focus.
-CREATE OR REPLACE FUNCTION pg_temp.build_bulky_course_modules(
+-- 3) Helper function to generate bulky structured unit JSONB with 7 sub-unit slides per unit
+CREATE OR REPLACE FUNCTION public._seed_build_bulky_course_modules(
   p_course_id uuid,
   p_course_title text,
   p_category text,
@@ -393,7 +392,7 @@ END;
 $$;
 
 -- 4) Helper to insert rich deterministic questions into public.assessment_questions
-CREATE OR REPLACE FUNCTION pg_temp.populate_assessment_questions(
+CREATE OR REPLACE FUNCTION public._seed_populate_assessment_questions(
   p_assessment_id uuid,
   p_course_title text,
   p_category text,
@@ -552,7 +551,7 @@ BEGIN
     );
 
     IF v_needs_rebuild THEN
-      v_modules := pg_temp.build_bulky_course_modules(
+      v_modules := public._seed_build_bulky_course_modules(
         r.id, r.title, r.category, r.track_code, r.summary, v_target_units
       );
 
@@ -683,7 +682,7 @@ BEGIN
         )
         ON CONFLICT (id) DO NOTHING;
 
-        PERFORM pg_temp.populate_assessment_questions(
+        PERFORM public._seed_populate_assessment_questions(
           v_quiz_id, r.title, r.category, r.track_code, 'quiz', 3, 'Unit ' || v_q
         );
       END LOOP;
@@ -711,7 +710,7 @@ BEGIN
       )
       ON CONFLICT (id) DO NOTHING;
 
-      PERFORM pg_temp.populate_assessment_questions(
+      PERFORM public._seed_populate_assessment_questions(
         v_test_id, r.title, r.category, r.track_code, 'test', 5, 'Checkpoint Units 1-4'
       );
     END IF;
@@ -757,11 +756,15 @@ BEGIN
     WHERE q.assessment_id = v_exam_id;
 
     IF COALESCE(v_q_count, 0) < 8 THEN
-      PERFORM pg_temp.populate_assessment_questions(
+      PERFORM public._seed_populate_assessment_questions(
         v_exam_id, r.title, r.category, r.track_code, 'exam', 10, 'Comprehensive Final Exam'
       );
     END IF;
   END LOOP;
+
+  -- Clean up temporary helper functions
+  DROP FUNCTION IF EXISTS public._seed_build_bulky_course_modules(uuid, text, text, text, text, integer);
+  DROP FUNCTION IF EXISTS public._seed_populate_assessment_questions(uuid, text, text, text, text, integer, text);
 END $$;
 
 -- 6) Keep RLS policies & live aggregate stats view intact
