@@ -1495,7 +1495,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           </div>
         </div>
 
-        {(activeCourse.track_code || (activeCourse.assessments_config && activeCourse.assessments_config.length > 0)) && (
+        {(activeCourse.track_code || (activeCourse.assessments_config && activeCourse.assessments_config.length > 0) || isStrictUuid(activeCourse.id)) && (
           <CatalogAssessmentsPanel
             courseId={activeCourse.id}
             trackCode={activeCourse.track_code}

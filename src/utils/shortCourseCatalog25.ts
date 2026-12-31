@@ -11,6 +11,7 @@ import type {
 import {
   FINAL_EXAM_MAX_ATTEMPTS,
   FINAL_EXAM_PASS_MARK_PERCENT,
+  normalizeShortCourseModules,
 } from './shortCourses.ts';
 
 export const CATALOG_25_SHORT_COURSES: ShortCourse[] = [
@@ -64,8 +65,10 @@ export function enrichWithCatalogMetadata(course: ShortCourse): ShortCourse {
     };
   }
 
+  const dbModules = normalizeShortCourseModules(course.modules_json);
   return {
     ...course,
+    modules_json: dbModules.length > 0 ? course.modules_json : match.modules_json,
     course_number: course.course_number ?? match.course_number,
     track_code: course.track_code ?? match.track_code,
     difficulty: course.difficulty ?? match.difficulty,

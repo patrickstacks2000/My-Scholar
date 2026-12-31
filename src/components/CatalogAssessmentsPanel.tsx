@@ -155,6 +155,10 @@ export function CatalogAssessmentsPanel({
   const finalExams = (data?.assessments ?? []).filter((a) => a.assessment_type === 'final_exam');
   const canTake = Boolean(data?.enrolled || hasAccess);
 
+  if (!loading && data && data.assessments.length === 0) {
+    return null;
+  }
+
   return (
     <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">

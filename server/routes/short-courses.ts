@@ -22,6 +22,8 @@ import {
   FINAL_EXAM_MAX_ATTEMPTS,
   FINAL_EXAM_PASS_MARK_PERCENT,
   FINAL_EXAM_POLICY_BADGE,
+  type CatalogAssessment,
+  type CatalogAssessmentQuestion,
   type ShortCourse,
 } from '../../src/utils/shortCourses.ts';
 
@@ -1228,16 +1230,104 @@ router.post('/api/course-assessments/:assessmentId/attempts/:attemptId/submit', 
   });
 });
 
+async function buildDbAssessmentsForCourse(courseId: string): Promise<CatalogAssessment[]> {
+  const { data: rows, error } = await supabaseAdmin
+    .from('assessments')
+    .select('id, course_id, title, assessment_type, time_limit_seconds, pass_score_pct, max_attempts, is_published')
+    .eq('course_id', courseId)
+    .eq('is_published', true)
+    .order('created_at', { ascending: true });
+
+  if (error || !rows || rows.length === 0) return [];
+
+  const assessmentIds = rows.map((r) => String(r.id));
+  const { data: qRows } = await supabaseAdmin
+    .from('assessment_questions')
+    .select('id, assessment_id, question_type, prompt, options_json, correct_answer_json, points, explanation, position')
+    .in('assessment_id', assessmentIds)
+    .order('position', { ascending: true });
+
+  const qByAssessment = new Map<string, CatalogAssessmentQuestion[]>();
+  for (const q of qRows ?? []) {
+    const qType = q.question_type === 'true_false' ? 'true_false' : q.question_type === 'mcq' ? 'mcq' : null;
+    if (!qType) continue;
+    const rawOpts = Array.isArray(q.options_json) ? q.options_json.map((o) => String(o)) : [];
+    const options = qType === 'true_false' && rawOpts.length === 0 ? ['True', 'False'] : rawOpts;
+    let correct: number | boolean = qType === 'true_false' ? true : 0;
+    if (qType === 'true_false') {
+      correct =
+        typeof q.correct_answer_json === 'boolean'
+          ? q.correct_answer_json
+          : String(q.correct_answer_json ?? '').toLowerCase() === 'true' ||
+            Number(q.correct_answer_json) === 0;
+    } else {
+      const idx = Number(q.correct_answer_json);
+      correct = Number.isInteger(idx) && idx >= 0 && idx < options.length ? idx : 0;
+    }
+    const list = qByAssessment.get(String(q.assessment_id)) ?? [];
+    list.push({
+      id: String(q.id),
+      question_type: qType,
+      prompt: String(q.prompt ?? ''),
+      options,
+      correct_answer: correct,
+      points: Number(q.points) > 0 ? Number(q.points) : 1,
+      explanation: String(q.explanation ?? ''),
+    });
+    qByAssessment.set(String(q.assessment_id), list);
+  }
+
+  return rows
+    .map((a): CatalogAssessment => {
+      const dbType = String(a.assessment_type ?? 'quiz');
+      const assessmentType: CatalogAssessment['assessment_type'] =
+        dbType === 'exam' ? 'final_exam' : dbType === 'test' ? 'checkpoint' : 'module_quiz';
+      const isFinal = assessmentType === 'final_exam';
+      const rawMax = Number(a.max_attempts ?? 1);
+      return {
+        id: String(a.id),
+        course_id: courseId,
+        title: String(a.title ?? 'Assessment'),
+        assessment_type: assessmentType,
+        time_limit_seconds:
+          Number(a.time_limit_seconds) >= 0 ? Number(a.time_limit_seconds) : isFinal ? 2400 : 600,
+        pass_mark_percent: isFinal
+          ? FINAL_EXAM_PASS_MARK_PERCENT
+          : Math.max(1, Math.min(100, Number(a.pass_score_pct ?? 60))),
+        max_attempts: isFinal
+          ? FINAL_EXAM_MAX_ATTEMPTS
+          : rawMax >= 100
+          ? null
+          : Math.max(1, rawMax),
+        is_graded: dbType === 'exam' || dbType === 'test',
+        questions: qByAssessment.get(String(a.id)) ?? [],
+      };
+    })
+    .filter((a) => a.questions.length > 0);
+}
+
 async function findLiveCatalogCourse(courseIdOrSlug: string) {
   const clean = String(courseIdOrSlug ?? '').trim();
   if (!clean) return null;
   const isUuid = /^[0-9a-f-]{36}$/i.test(clean);
-  const query = supabaseAdmin.from('short_courses').select('id, slug');
+  const query = supabaseAdmin
+    .from('short_courses')
+    .select('id, slug, track_code, title, category, instructor_type, instructor_display_name, lecturer_id, price_zmw, summary, modules_json, is_published');
   const { data: liveRow, error } = isUuid
     ? await query.eq('id', clean).maybeSingle()
     : await query.eq('slug', clean.toLowerCase()).maybeSingle();
   if (error || !liveRow) return null;
-  return getCatalogCourseById(String(liveRow.id)) ?? getCatalogCourseById(clean) ?? null;
+
+  const catalogMatch = getCatalogCourseById(String(liveRow.id)) ?? getCatalogCourseById(clean);
+  if (catalogMatch) return catalogMatch;
+
+  const dbAssessments = await buildDbAssessmentsForCourse(String(liveRow.id));
+  if (dbAssessments.length === 0) return null;
+
+  return {
+    ...(liveRow as unknown as ShortCourse),
+    assessments_config: dbAssessments,
+  };
 }
 
 // Catalog Short Course Assessments & Strict 1-Attempt Final Exam Engine
@@ -1302,7 +1392,9 @@ router.post('/api/short-courses/:courseId/assessments/:assessmentId/start', asyn
   if (!user) return fail(res, 401, 'Sign in to start this assessment.');
   const course = await findLiveCatalogCourse(req.params.courseId);
   if (!course) return fail(res, 404, 'Course not found.');
-  const assessment = getCatalogAssessmentById(course.id, req.params.assessmentId);
+  const assessment =
+    (course.assessments_config ?? []).find((a) => a.id === req.params.assessmentId) ??
+    getCatalogAssessmentById(course.id, req.params.assessmentId);
   if (!assessment) return fail(res, 404, 'Assessment not found.');
 
   const enrolled = await isEnrolledInCourse(course.id, user);
@@ -1377,7 +1469,9 @@ router.post('/api/short-courses/:courseId/assessments/:assessmentId/submit', asy
   if (!user) return fail(res, 401, 'Sign in to submit this assessment.');
   const course = await findLiveCatalogCourse(req.params.courseId);
   if (!course) return fail(res, 404, 'Course not found.');
-  const assessment = getCatalogAssessmentById(course.id, req.params.assessmentId);
+  const assessment =
+    (course.assessments_config ?? []).find((a) => a.id === req.params.assessmentId) ??
+    getCatalogAssessmentById(course.id, req.params.assessmentId);
   if (!assessment) return fail(res, 404, 'Assessment not found.');
 
   const enrolled = await isEnrolledInCourse(course.id, user);
