@@ -19,14 +19,15 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const rootDir = import.meta.dirname ?? path.dirname(new URL(import.meta.url).pathname);
+          const distDir = path.resolve(rootDir, 'dist');
+          const srcAssets = path.resolve(rootDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
           // Guarantee Digital Asset Links & PWA files are never stripped from dist/
-          const publicDir = path.resolve(__dirname, 'public');
+          const publicDir = path.resolve(rootDir, 'public');
           const requiredPublicFiles = [
             path.join('.well-known', 'assetlinks.json'),
             '_redirects',
@@ -57,7 +58,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname ?? path.dirname(new URL(import.meta.url).pathname), '.'),
       },
     },
     build: {
@@ -79,11 +80,11 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
+      // HMR is disabled in AI Studio via DISABLE_HMR env var (or CONTROL_PLANE_PORT).
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
+      hmr: process.env.DISABLE_HMR !== 'true' && !process.env.CONTROL_PLANE_PORT,
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      watch: (process.env.DISABLE_HMR === 'true' || Boolean(process.env.CONTROL_PLANE_PORT)) ? null : {},
     },
   };
 });

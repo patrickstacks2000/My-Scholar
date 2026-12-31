@@ -286,7 +286,33 @@ const SUPABASE_PUBLISHABLE_KEY =
   process.env.VITE_SUPABASE_ANON_KEY?.trim() ||
   process.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
   'sb_publishable_H6276gzvVlT9h9usoyk4sA_iv4weIPd';
-const PORT = Number(process.env.PORT) || 3000;
+function resolveServerPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--port' && args[i + 1]) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  if (
+    process.env.NODE_ENV !== 'production' &&
+    Number.isInteger(envPort) &&
+    envPort > 0 &&
+    Number.isInteger(nginxPort) &&
+    envPort === nginxPort
+  ) {
+    return Number(process.env.DEFAULT_APP_PORT) || 3000;
+  }
+  return Number.isInteger(envPort) && envPort > 0 ? envPort : 3000;
+}
+
+const PORT = resolveServerPort();
 const KUZIPA_MODEL = PRIMARY_SHORT_COURSE_MODEL;
 
 // Salted scrypt verification material for default Admin portal credential
@@ -7437,6 +7463,9 @@ async function startServer() {
   const server = http.createServer(app);
 
   const wss = new WebSocketServer({ server, path: '/api/kuzipa/live' });
+  wss.on('error', (err) => {
+    logServerError('kuzipa.liveWss', err);
+  });
   wss.on('connection', async (clientWs, req) => {
     const reqUrl = new URL(req.url || '/api/kuzipa/live', `http://${req.headers.host || 'localhost'}`);
     const token = reqUrl.searchParams.get('token')?.trim() ?? '';
@@ -10294,8 +10323,13 @@ async function startServer() {
     let viteMiddleware: express.RequestHandler | null = null;
     const viteReadyPromise = (async () => {
       const { createServer } = await import('vite');
+      const disableHmr =
+        process.env.DISABLE_HMR === 'true' || Boolean(process.env.CONTROL_PLANE_PORT);
       const vite = await createServer({
-        server: { middlewareMode: true },
+        server: {
+          middlewareMode: true,
+          ...(disableHmr ? { hmr: false, ws: false, watch: null } : { hmr: { server } }),
+        },
         appType: 'spa',
       });
       viteMiddleware = vite.middlewares;
@@ -10336,6 +10370,10 @@ async function startServer() {
     });
   }
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection in server:', reason);
+});
 
 startServer().catch((err) => {
   console.error('Failed to start server:', err);
