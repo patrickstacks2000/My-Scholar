@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   AlertCircle,
+  Bell,
   BookOpenCheck,
   Briefcase,
   CalendarDays,
@@ -15,6 +16,7 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  Microscope,
   PlaySquare,
   ShieldCheck,
   Sparkles,
@@ -42,9 +44,11 @@ import {
 import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
 import { BrandLogo } from './BrandLogo';
 import { InitialsAvatar } from './InitialsAvatar';
+import { LanguageSwitcher } from './LanguageSwitcher';
 import { LegalFooterBar } from './LegalFooterBar';
 import { NotificationsBellDrawer } from './NotificationsBellDrawer';
 import { OfflineBanner } from './OfflineBanner';
+import { useLocale } from '../contexts/LocaleContext';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
 export type WorkspaceSection =
@@ -58,6 +62,8 @@ export type WorkspaceSection =
   | 'exams'
   | 'practice_exams'
   | 'calendar'
+  | 'reminders'
+  | 'research'
   | 'lecturers'
   | 'teaching'
   | 'upload'
@@ -103,6 +109,8 @@ const SECTION_TITLES: Record<WorkspaceSection, string> = {
   exams: 'Exam Folder & Quizlets',
   practice_exams: 'Practice Exams',
   calendar: 'Study Calendar',
+  reminders: 'Reminders',
+  research: 'Research',
   lecturers: 'Lecturer Marketplace',
   teaching: 'Teaching & Ledger',
   upload: 'Upload Study Material',
@@ -136,6 +144,7 @@ export function AppShell({
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const { isInstallable, isInstalled, install } = usePWAInstall();
+  const { t } = useLocale();
   const subState = computeSubscriptionState(profile, Date.now(), entitlements, accessState);
   const allowUpload = canUploadResources(profile);
   const showTeachingTab = isApprovedLecturer(profile);
@@ -157,39 +166,41 @@ export function AppShell({
     icon: React.ComponentType<{ className?: string }>;
     badgeDot?: boolean;
   }> = [
-    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'social', label: 'Social Hub', icon: Users },
-    { id: 'lecturers', label: 'Lecturer Marketplace', icon: GraduationCap },
-    { id: 'files', label: 'File Hub', icon: FileText },
-    { id: 'videos', label: 'Video Hub', icon: PlaySquare },
-    { id: 'kuzipa', label: 'Kuzipa AI', icon: Sparkles },
-    { id: 'exams', label: 'Exam Folder & Quizlets', icon: BookOpenCheck },
-    { id: 'practice_exams', label: 'Practice Exams', icon: ClipboardCheck },
-    { id: 'calendar', label: 'Study Calendar', icon: CalendarDays },
-    { id: 'courses', label: 'Short Courses', icon: Layers },
+    { id: 'dashboard', label: t('nav.dashboard'), icon: LayoutDashboard },
+    { id: 'social', label: t('nav.social'), icon: Users },
+    { id: 'lecturers', label: t('nav.lecturers'), icon: GraduationCap },
+    { id: 'files', label: t('nav.files'), icon: FileText },
+    { id: 'videos', label: t('nav.videos'), icon: PlaySquare },
+    { id: 'kuzipa', label: t('nav.kuzipa'), icon: Sparkles },
+    { id: 'exams', label: t('nav.exams'), icon: BookOpenCheck },
+    { id: 'practice_exams', label: t('nav.practice_exams'), icon: ClipboardCheck },
+    { id: 'calendar', label: t('nav.calendar'), icon: CalendarDays },
+    { id: 'reminders', label: t('nav.reminders'), icon: Bell },
+    { id: 'research', label: t('nav.research'), icon: Microscope },
+    { id: 'courses', label: t('nav.courses'), icon: Layers },
     ...(showTeachingTab
-      ? [{ id: 'studio' as const, label: 'Course Studio', icon: BookOpenCheck }]
+      ? [{ id: 'studio' as const, label: t('nav.studio'), icon: BookOpenCheck }]
       : []),
     ...(showTeachingTab
-      ? [{ id: 'teaching' as const, label: 'Teaching & Ledger', icon: Briefcase }]
+      ? [{ id: 'teaching' as const, label: t('nav.teaching'), icon: Briefcase }]
       : []),
     ...(allowUpload
-      ? [{ id: 'upload' as const, label: 'Upload Resource', icon: Upload }]
+      ? [{ id: 'upload' as const, label: t('nav.upload'), icon: Upload }]
       : []),
-    { id: 'payments', label: 'Payments & Receipts', icon: CreditCard },
+    { id: 'payments', label: t('nav.payments'), icon: CreditCard },
     ...(isLecturerRole
       ? [
           {
             id: 'lecturer_profile' as const,
-            label: 'Lecturer Profile',
+            label: t('nav.lecturer_profile'),
             icon: UserCheck,
             badgeDot: isUnverifiedLecturer,
           },
         ]
       : []),
-    { id: 'profile', label: 'Academic Profile', icon: UserCircle },
+    { id: 'profile', label: t('nav.profile'), icon: UserCircle },
     ...(isAdmin
-      ? [{ id: 'admin' as const, label: 'Admin Portal', icon: ShieldCheck }]
+      ? [{ id: 'admin' as const, label: t('nav.admin'), icon: ShieldCheck }]
       : []),
   ];
 
@@ -212,10 +223,32 @@ export function AppShell({
 
   const roleLabel =
     profile.role === 'admin'
-      ? 'Admin'
+      ? t('role.admin')
       : profile.role === 'lecturer'
-      ? 'Lecturer'
-      : 'Student';
+      ? t('role.lecturer')
+      : t('role.student');
+
+  const sectionTitleMap: Record<WorkspaceSection, string> = {
+    dashboard: t('nav.dashboard'),
+    social: t('nav.social'),
+    kuzipa: t('nav.kuzipa'),
+    files: t('nav.files'),
+    videos: t('nav.videos'),
+    courses: t('nav.courses'),
+    studio: t('nav.studio'),
+    exams: t('nav.exams'),
+    practice_exams: t('nav.practice_exams'),
+    calendar: t('nav.calendar'),
+    reminders: t('nav.reminders'),
+    research: t('nav.research'),
+    lecturers: t('nav.lecturers'),
+    teaching: t('nav.teaching'),
+    upload: t('nav.upload'),
+    payments: t('nav.payments'),
+    lecturer_profile: t('nav.lecturer_profile'),
+    profile: t('nav.profile'),
+    admin: t('nav.admin'),
+  };
 
   const isKuzipaMobileFull = activeSection === 'kuzipa';
 
@@ -296,7 +329,7 @@ export function AppShell({
               className="w-full flex items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] px-3 py-2 text-sm font-semibold text-white hover:bg-[#162C49] transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
             >
               <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>Install App</span>
+              <span>{t('header.install_app')}</span>
             </button>
           )}
           {onReplayTour && (
@@ -306,7 +339,7 @@ export function AppShell({
               className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
             >
               <Compass className="h-4 w-4 shrink-0 text-[#1E3A5F]" aria-hidden="true" />
-              <span>Replay Tour</span>
+              <span>{t('header.replay_tour')}</span>
             </button>
           )}
           <button
@@ -315,7 +348,7 @@ export function AppShell({
             className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
           >
             <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>Sign Out</span>
+            <span>{t('header.sign_out')}</span>
           </button>
         </div>
       </aside>
@@ -403,7 +436,7 @@ export function AppShell({
                   className="w-full flex items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] px-3 py-2 text-sm font-semibold text-white hover:bg-[#162C49]"
                 >
                   <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Install App</span>
+                  <span>{t('header.install_app')}</span>
                 </button>
               )}
               {onReplayTour && (
@@ -416,7 +449,7 @@ export function AppShell({
                   className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
                 >
                   <Compass className="h-4 w-4 shrink-0 text-[#1E3A5F]" aria-hidden="true" />
-                  <span>Replay Tour</span>
+                  <span>{t('header.replay_tour')}</span>
                 </button>
               )}
               <button
@@ -425,7 +458,7 @@ export function AppShell({
                 className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
               >
                 <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>Sign Out</span>
+                <span>{t('header.sign_out')}</span>
               </button>
             </div>
           </aside>
@@ -441,46 +474,47 @@ export function AppShell({
         <OfflineBanner
           onOpenOfflineLibrary={() => handleNavClick('files')}
         />
-        <header className="shrink-0 sticky top-0 z-20 bg-white/95 backdrop-blur-xs border-b border-slate-200 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 sm:py-3.5 pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] sm:px-8">
-          <div className="max-w-6xl mx-auto flex items-center justify-between gap-1.5 sm:gap-6 min-w-0">
-            <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1">
+        <header className="shrink-0 sticky top-0 z-20 bg-white/95 backdrop-blur-xs border-b border-slate-200 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 sm:py-3 pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] sm:px-6 lg:px-8">
+          <div className="max-w-6xl mx-auto flex items-center justify-between gap-2 sm:gap-3 min-w-0">
+            <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0 flex-1 overflow-hidden">
               <button
                 type="button"
                 aria-label="Open navigation menu"
                 onClick={() => setMobileMenuOpen(true)}
-                className="lg:hidden min-h-[44px] min-w-[44px] shrink-0 inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+                className="lg:hidden min-h-[40px] min-w-[40px] shrink-0 inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
               >
                 <Menu className="h-5 w-5" />
               </button>
-              <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm min-w-0">
-                <span className="text-slate-500 whitespace-nowrap hidden sm:inline">
+              <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 sm:gap-2 text-sm min-w-0 overflow-hidden">
+                <span className="text-slate-500 whitespace-nowrap hidden md:inline shrink-0" data-no-translate="true">
                   MyScholar
                 </span>
-                <span className="text-slate-400 hidden sm:inline" aria-hidden="true">
+                <span className="text-slate-400 hidden md:inline shrink-0" aria-hidden="true">
                   /
                 </span>
                 <span className="font-display font-semibold text-slate-900 truncate text-[13px] sm:text-sm">
-                  {SECTION_TITLES[activeSection]}
+                  {sectionTitleMap[activeSection] || SECTION_TITLES[activeSection]}
                 </span>
               </nav>
             </div>
 
-            <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               {subState.isTrialActive && (
                 <>
                   <span
                     data-testid="subscription-status-badge"
-                    className="hidden xs:inline-flex sm:inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-2 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-medium text-amber-900 whitespace-nowrap shrink-0 max-w-[110px] sm:max-w-none truncate"
+                    title={subState.topBarBadgeLabel}
+                    className="hidden sm:inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] sm:text-xs font-medium text-amber-900 whitespace-nowrap shrink-0 max-w-[140px] xl:max-w-none truncate"
                   >
                     {subState.topBarBadgeLabel}
                   </span>
                   <button
                     type="button"
                     onClick={() => onOpenUpgrade('tier_2')}
-                    className="rounded-lg bg-[#1E3A5F] px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+                    className="rounded-lg bg-[#1E3A5F] px-2.5 sm:px-3 min-h-[38px] inline-flex items-center text-[11px] sm:text-xs font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
                   >
-                    <span className="sm:hidden">Subscribe</span>
-                    <span className="hidden sm:inline">Subscribe · ZMW 30/mo</span>
+                    <span className="xl:hidden">{t('header.subscribe')}</span>
+                    <span className="hidden xl:inline">{t('header.subscribe')} · ZMW 30/mo</span>
                   </button>
                 </>
               )}
@@ -489,17 +523,18 @@ export function AppShell({
                 <span
                   data-testid="subscription-status-badge"
                   title={subState.detailLabel}
-                  className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-medium text-emerald-900 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 sm:px-2.5 min-h-[34px] text-[11px] sm:text-xs font-medium text-emerald-900 whitespace-nowrap shrink-0"
                 >
                   {isAdmin ? (
                     <>
-                      <span className="sm:hidden">Admin</span>
-                      <span className="hidden sm:inline">Admin · Unlimited</span>
+                      <span className="xl:hidden">{t('role.admin')}</span>
+                      <span className="hidden xl:inline">{t('header.admin_unlimited')}</span>
                     </>
                   ) : (
                     <>
-                      <span className="sm:hidden">Active</span>
-                      <span className="hidden sm:inline">Subscribed · ZMW 30/mo</span>
+                      <span className="sm:hidden">{t('header.active')}</span>
+                      <span className="hidden sm:inline xl:hidden">{t('header.subscribed')}</span>
+                      <span className="hidden xl:inline">{t('header.subscribed')} · ZMW 30/mo</span>
                     </>
                   )}
                 </span>
@@ -509,20 +544,25 @@ export function AppShell({
                 <>
                   <span
                     data-testid="subscription-status-badge"
-                    className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-medium text-red-800 whitespace-nowrap shrink-0 max-w-[104px] sm:max-w-none truncate"
+                    title={subState.topBarBadgeLabel}
+                    className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2 sm:px-2.5 min-h-[34px] text-[11px] sm:text-xs font-medium text-red-800 whitespace-nowrap shrink-0 max-w-[96px] xl:max-w-none truncate"
                   >
                     <AlertCircle className="h-3 w-3 sm:h-3.5 sm:w-3.5 shrink-0" aria-hidden="true" />
-                    <span className="sm:hidden">Expired</span>
-                    <span className="hidden sm:inline">{subState.topBarBadgeLabel}</span>
+                    <span className="xl:hidden">{t('header.expired')}</span>
+                    <span className="hidden xl:inline">{subState.topBarBadgeLabel}</span>
                   </span>
                   <button
                     type="button"
                     onClick={() => onOpenUpgrade('tier_2')}
-                    className="rounded-lg bg-[#1E3A5F] px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+                    className="rounded-lg bg-[#1E3A5F] px-2.5 sm:px-3 min-h-[38px] inline-flex items-center text-[11px] sm:text-xs font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
                   >
-                    <span className="sm:hidden">{subState.hasExpiredSubscription ? 'Renew' : 'Pay'}</span>
-                    <span className="hidden sm:inline">
-                      {subState.hasExpiredSubscription ? 'Renew · ZMW 30/mo' : 'Subscribe · ZMW 30/mo'}
+                    <span className="xl:hidden">
+                      {subState.hasExpiredSubscription ? t('header.renew') : t('header.pay')}
+                    </span>
+                    <span className="hidden xl:inline">
+                      {subState.hasExpiredSubscription
+                        ? `${t('header.renew')} · ZMW 30/mo`
+                        : `${t('header.subscribe')} · ZMW 30/mo`}
                     </span>
                   </button>
                 </>
@@ -533,10 +573,12 @@ export function AppShell({
                 onClick={() =>
                   handleNavClick(activeSection === 'files' ? 'videos' : 'files')
                 }
-                className="hidden md:inline-flex rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+                className="hidden xl:inline-flex min-h-[38px] items-center rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
               >
-                {activeSection === 'files' ? 'Browse Video Hub' : 'Browse File Hub'}
+                {activeSection === 'files' ? t('header.browse_videos') : t('header.browse_files')}
               </button>
+
+              <LanguageSwitcher />
 
               <NotificationsBellDrawer
                 userId={profile.id}
@@ -548,12 +590,12 @@ export function AppShell({
               <button
                 type="button"
                 onClick={onSignOut}
-                title="One-tap sign out"
-                aria-label="Sign out"
-                className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-0 sm:h-auto sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white sm:px-2.5 sm:py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
+                title={t('header.sign_out')}
+                aria-label={t('header.sign_out')}
+                className="inline-flex min-h-[38px] min-w-[38px] xl:w-auto items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white xl:px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
               >
                 <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="hidden sm:inline">Sign Out</span>
+                <span className="hidden xl:inline">{t('header.sign_out')}</span>
               </button>
             </div>
           </div>

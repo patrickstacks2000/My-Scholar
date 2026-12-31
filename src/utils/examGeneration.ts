@@ -83,7 +83,7 @@ export interface MarkExamInput {
 }
 
 const DEFAULT_GROQ_MODEL = 'llama-3.1-8b-instant';
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const PROVIDER_TIMEOUT_MS = 9000;
 const EXAM_PROVIDER_TIMEOUT_MS = 25000;
 

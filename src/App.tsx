@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { AppShell, type WorkspaceSection } from './components/AppShell';
 import { AuthView } from './components/AuthView';
+import { LocaleProvider } from './contexts/LocaleContext';
 import {
   FirstTimeTourModal,
   isForcedTourPreview,
@@ -89,6 +90,9 @@ const PaymentsView = lazyWithRetry(() =>
 );
 const ProfileView = lazyWithRetry(() =>
   import('./components/ProfileView').then((m) => ({ default: m.ProfileView }))
+);
+const ResearchHubView = lazyWithRetry(() =>
+  import('./components/ResearchHubView').then((m) => ({ default: m.ResearchHubView }))
 );
 const ResetPasswordView = lazyWithRetry(() =>
   import('./components/ResetPasswordView').then((m) => ({ default: m.ResetPasswordView }))
@@ -1003,7 +1007,7 @@ export default function App() {
 
   if (!profile) {
     return (
-      <>
+      <LocaleProvider>
         <AuthView
           onAuthenticated={(loadedProfile) => {
             setAuthRedirectError(null);
@@ -1031,13 +1035,13 @@ export default function App() {
         />
         {renderAdminSignInModal()}
         {renderLegalModal()}
-      </>
+      </LocaleProvider>
     );
   }
 
   if (isAccountSuspended(profile)) {
     return (
-      <>
+      <LocaleProvider userId={profile.id} profileLocale={profile.preferred_locale}>
         <Suspense fallback={<SectionSuspenseFallback />}>
           <AccountStatusLockout
             profile={profile}
@@ -1050,13 +1054,13 @@ export default function App() {
         </Suspense>
         {renderAdminSignInModal()}
         {renderLegalModal()}
-      </>
+      </LocaleProvider>
     );
   }
 
   if (!profile.onboarding_completed && profile.role !== 'admin') {
     return (
-      <>
+      <LocaleProvider userId={profile.id} profileLocale={profile.preferred_locale}>
         <Suspense fallback={<SectionSuspenseFallback />}>
           <OnboardingWizard
             profile={profile}
@@ -1078,7 +1082,7 @@ export default function App() {
         </Suspense>
         {renderAdminSignInModal()}
         {renderLegalModal()}
-      </>
+      </LocaleProvider>
     );
   }
 
@@ -1131,7 +1135,15 @@ export default function App() {
   };
 
   return (
-    <>
+    <LocaleProvider
+      userId={profile.id}
+      profileLocale={profile.preferred_locale}
+      onLocaleSynced={(syncedLocale) => {
+        setProfile((current) =>
+          current ? { ...current, preferred_locale: syncedLocale } : current
+        );
+      }}
+    >
       <AppShell
         activeSection={effectiveSection}
         onSelectSection={(nextSection) => {
@@ -1241,13 +1253,15 @@ export default function App() {
           {effectiveSection === 'practice_exams' && (
             <ExamFolderView profile={profile} initialTab="practice_exams" />
           )}
-          {effectiveSection === 'calendar' && (
+          {(effectiveSection === 'calendar' || effectiveSection === 'reminders') && (
             <StudyCalendarView
               profile={profile}
+              initialTab={effectiveSection === 'reminders' ? 'reminders' : 'all'}
               onProfileUpdated={(updated) => setProfile(normalizeProfileForSession(updated))}
               onNavigate={setSection}
             />
           )}
+          {effectiveSection === 'research' && <ResearchHubView profile={profile} />}
           {effectiveSection === 'lecturers' && <LecturerHubView profile={profile} />}
           {effectiveSection === 'teaching' && isApprovedLecturer(profile) && (
             <TeachingLedgerView
@@ -1357,6 +1371,6 @@ export default function App() {
 
       {renderAdminSignInModal()}
       {renderLegalModal()}
-    </>
+    </LocaleProvider>
   );
 }

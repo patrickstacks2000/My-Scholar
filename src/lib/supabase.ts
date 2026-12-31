@@ -3827,14 +3827,43 @@ export async function deleteWeeklyStudyTopic(id: string): Promise<void> {
   }
 }
 
+function parseReminderMetaFromDedupeKey(dedupeKey: string): {
+  channel: ReminderChannel;
+  reminderType: ReminderType | string;
+} {
+  if (dedupeKey.startsWith('renewal_3d_') || dedupeKey.startsWith('manual_renewal_')) {
+    return { channel: 'both', reminderType: 'renewal_reminder_3d' };
+  }
+  if (dedupeKey.startsWith('grace_period_')) {
+    return { channel: 'both', reminderType: 'grace_period' };
+  }
+  const match = dedupeKey.match(/^study_(email|in_app|both)_(exam_countdown|weekly_topic|custom)_/);
+  if (match) {
+    return {
+      channel: match[1] as ReminderChannel,
+      reminderType: match[2],
+    };
+  }
+  if (dedupeKey.includes('exam_countdown')) {
+    return { channel: 'email', reminderType: 'exam_countdown' };
+  }
+  if (dedupeKey.includes('weekly_topic')) {
+    return { channel: 'email', reminderType: 'weekly_topic' };
+  }
+  return { channel: 'email', reminderType: 'custom' };
+}
+
 function mapEmailReminderRow(row: Record<string, unknown>): ReminderQueueItem {
+  const dedupeKey = typeof row.dedupe_key === 'string' ? row.dedupe_key : '';
+  const inferred = parseReminderMetaFromDedupeKey(dedupeKey);
   return {
     id: String(row.id ?? ''),
     user_id: String(row.user_id ?? ''),
-    dedupe_key: typeof row.dedupe_key === 'string' ? row.dedupe_key : undefined,
+    dedupe_key: dedupeKey || undefined,
     subject: typeof row.subject === 'string' ? row.subject : undefined,
-    reminder_type: String(row.reminder_type ?? 'custom'),
-    channel: String(row.channel ?? 'email'),
+    reminder_type:
+      typeof row.reminder_type === 'string' ? row.reminder_type : inferred.reminderType,
+    channel: typeof row.channel === 'string' ? row.channel : inferred.channel,
     scheduled_for: String(row.scheduled_for ?? new Date().toISOString()),
     message_body: String(row.text_body ?? row.subject ?? ''),
     delivery_status: typeof row.status === 'string' ? row.status : 'pending',
@@ -3846,12 +3875,13 @@ function mapEmailReminderRow(row: Record<string, unknown>): ReminderQueueItem {
   };
 }
 
+const CORE_EMAIL_REMINDERS_SELECT =
+  'id, user_id, dedupe_key, subject, text_body, scheduled_for, status, attempts, last_error, sent_at, created_at';
+
 export async function fetchReminderQueue(userId: string): Promise<ReminderQueueItem[]> {
   const { data, error } = await supabase
     .from('email_reminders')
-    .select(
-      'id, user_id, dedupe_key, recipient_email, reminder_type, channel, subject, text_body, scheduled_for, status, attempts, last_error, sent_at, created_at'
-    )
+    .select(CORE_EMAIL_REMINDERS_SELECT)
     .eq('user_id', userId)
     .order('scheduled_for', { ascending: true });
 
@@ -3886,25 +3916,20 @@ export async function createReminderQueueItem(params: {
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
       : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  const dedupeKey = `study_${params.reminderType}_${params.userId}_${uniqueSuffix}`;
+  const dedupeKey = `study_${params.channel}_${params.reminderType}_${params.userId}_${uniqueSuffix}`;
 
   const { data, error } = await supabase
     .from('email_reminders')
     .insert({
       user_id: params.userId,
       dedupe_key: dedupeKey,
-      recipient_email: cleanEmail,
-      reminder_type: params.reminderType,
-      channel: params.channel,
       subject,
       html_body: htmlBody,
       text_body: cleanBody,
       scheduled_for: params.scheduledForIso,
       status: 'pending',
     })
-    .select(
-      'id, user_id, dedupe_key, recipient_email, reminder_type, channel, subject, text_body, scheduled_for, status, attempts, last_error, sent_at, created_at'
-    )
+    .select(CORE_EMAIL_REMINDERS_SELECT)
     .single();
 
   if (error || !data) {
@@ -3914,7 +3939,13 @@ export async function createReminderQueueItem(params: {
         : error?.message || 'Unable to schedule email reminder.'
     );
   }
-  return mapEmailReminderRow(data as Record<string, unknown>);
+  const mapped = mapEmailReminderRow(data as Record<string, unknown>);
+  return {
+    ...mapped,
+    channel: params.channel,
+    reminder_type: params.reminderType,
+    recipient_email: cleanEmail,
+  };
 }
 
 export async function deleteReminderQueueItem(id: string): Promise<void> {
@@ -4030,24 +4061,65 @@ export async function fetchShortCourses(options?: {
   );
 }
 
+export interface ShortCoursesCatalogStats {
+  published_count: number;
+  draft_count: number;
+  total_count: number;
+  latest_check_marker: string | null;
+}
+
+function buildShortCourseStatsSignature(stats: ShortCoursesCatalogStats): string {
+  return `${stats.published_count}:${stats.draft_count}:${stats.total_count}:${stats.latest_check_marker ?? ''}`;
+}
+
 /**
- * Subscribe to Realtime changes on public.short_courses (insert, update, delete)
- * with a short debounce to automatically re-fetch when courses are added or modified.
+ * Subscribe to live changes on public.short_courses (insert, update, delete, publish toggle)
+ * using Supabase Realtime plus lightweight stats drift detection on focus, visibility restore,
+ * and a 30s interval while the tab is visible.
  */
 export function subscribeToShortCourses(
   onChanged: () => void
 ): () => void {
+  let active = true;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  const debouncedChange = () => {
+  let lastStatsSignature: string | null = null;
+  let checkingStats = false;
+
+  const notifyChanged = () => {
+    if (!active) return;
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
+      if (!active) return;
       invalidateClientCache('short_courses:catalog');
       onChanged();
     }, 250);
   };
 
+  const checkForCatalogDrift = async (triggerOnFirstDiff: boolean) => {
+    if (!active || checkingStats) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    checkingStats = true;
+    try {
+      const stats = await fetchShortCoursesCatalogStats();
+      if (!active || !stats) return;
+      const nextSig = buildShortCourseStatsSignature(stats);
+      if (lastStatsSignature === null) {
+        lastStatsSignature = nextSig;
+        if (triggerOnFirstDiff) return;
+      } else if (nextSig !== lastStatsSignature) {
+        lastStatsSignature = nextSig;
+        notifyChanged();
+      }
+    } finally {
+      checkingStats = false;
+    }
+  };
+
+  // Seed baseline signature without firing an extra fetch on initial mount
+  void checkForCatalogDrift(true);
+
   const channel = supabase
-    .channel('realtime:public:short_courses')
+    .channel(`realtime:public:short_courses:${Math.random().toString(36).slice(2, 10)}`)
     .on(
       'postgres_changes',
       {
@@ -4056,34 +4128,64 @@ export function subscribeToShortCourses(
         table: 'short_courses',
       },
       () => {
-        debouncedChange();
+        void checkForCatalogDrift(false);
+        notifyChanged();
       }
     )
     .subscribe();
 
+  const onWindowFocus = () => {
+    void checkForCatalogDrift(false);
+  };
+  const onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      void checkForCatalogDrift(false);
+    }
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', onWindowFocus);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+
+  const pollTimer = setInterval(() => {
+    void checkForCatalogDrift(false);
+  }, 30_000);
+
   return () => {
+    active = false;
+    clearInterval(pollTimer);
     if (debounceTimer) clearTimeout(debounceTimer);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', onWindowFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
     void supabase.removeChannel(channel);
   };
 }
 
 /**
- * Optionally fetch short_courses_meta or short_courses_catalog_stats for dashboard summary badges
+ * Fetch live aggregate stats from short_courses_catalog_stats (or short_courses_meta fallback)
+ * to track additions, removals, and publish/unpublish changes without hardcoded counts.
  */
-export async function fetchShortCoursesCatalogStats(): Promise<{
-  total_courses: number;
-  published_courses: number;
-} | null> {
+export async function fetchShortCoursesCatalogStats(): Promise<ShortCoursesCatalogStats | null> {
   try {
     const { data: statsData, error: statsErr } = await supabase
       .from('short_courses_catalog_stats')
-      .select('*')
+      .select('published_count, draft_count, total_count, latest_check_marker')
       .maybeSingle();
 
     if (!statsErr && statsData) {
+      const row = statsData as Record<string, unknown>;
       return {
-        total_courses: Number(statsData.total_courses ?? statsData.count ?? 0),
-        published_courses: Number(statsData.published_courses ?? statsData.total_published ?? 0),
+        published_count: Number(row.published_count ?? row.published_courses ?? row.total_published ?? 0),
+        draft_count: Number(row.draft_count ?? 0),
+        total_count: Number(row.total_count ?? row.total_courses ?? row.count ?? 0),
+        latest_check_marker: row.latest_check_marker ? String(row.latest_check_marker) : null,
       };
     }
 
@@ -4093,9 +4195,12 @@ export async function fetchShortCoursesCatalogStats(): Promise<{
       .maybeSingle();
 
     if (!metaErr && metaData) {
+      const row = metaData as Record<string, unknown>;
       return {
-        total_courses: Number(metaData.total_courses ?? metaData.count ?? 0),
-        published_courses: Number(metaData.published_courses ?? metaData.total_published ?? 0),
+        published_count: Number(row.published_count ?? row.published_courses ?? row.total_published ?? 0),
+        draft_count: Number(row.draft_count ?? 0),
+        total_count: Number(row.total_count ?? row.total_courses ?? row.count ?? 0),
+        latest_check_marker: row.latest_check_marker ? String(row.latest_check_marker) : null,
       };
     }
   } catch {

@@ -123,6 +123,7 @@ import { createTuitionBookingsRouter } from './server/routes/tuition-bookings.ts
 import { compactLecturerAuthMetadata } from './server/lib/lecturerMetadata.ts';
 import notificationsRouter from './server/routes/notifications.ts';
 import telemetryRouter from './server/routes/telemetry.ts';
+import translateRouter from './server/routes/translate.ts';
 import { createAdminEmailsRouter } from './server/routes/admin-emails.ts';
 import { dispatchTransactionalNotificationAndPush } from './server/lib/notificationsHelper.ts';
 import {
@@ -1242,6 +1243,7 @@ async function startServer() {
   app.use(videoHubRouter);
   app.use(notificationsRouter);
   app.use(telemetryRouter);
+  app.use(translateRouter);
   app.use(createAdminEmailsRouter({ verifyAdmin: verifyAdminRequest }));
   app.get('/api/health', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true });
@@ -9923,10 +9925,7 @@ async function startServer() {
         .upsert(
           {
             user_id: targetUserId,
-            recipient_email: recipientEmail,
             dedupe_key: dedupeKey,
-            reminder_type: 'renewal_reminder_3d',
-            channel: 'email',
             subject,
             html_body: htmlBody,
             text_body: textBody,

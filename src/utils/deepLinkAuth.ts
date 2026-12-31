@@ -9,6 +9,8 @@ export type ParsedDeepLinkSection =
   | 'exams'
   | 'practice_exams'
   | 'calendar'
+  | 'reminders'
+  | 'research'
   | 'lecturers'
   | 'teaching'
   | 'upload'
@@ -28,6 +30,8 @@ const VALID_SECTIONS = new Set<ParsedDeepLinkSection>([
   'exams',
   'practice_exams',
   'calendar',
+  'reminders',
+  'research',
   'lecturers',
   'teaching',
   'upload',
@@ -94,6 +98,8 @@ export function parseAuthAndDeepLinkUrl(href: string): ParsedAuthAndDeepLink {
       targetSection = 'payments';
     } else if (pathname.startsWith('/lecturer/courses')) {
       targetSection = 'studio';
+    } else if (pathname === '/research' || pathname.startsWith('/research/')) {
+      targetSection = 'research';
     } else if (courseSlug) {
       targetSection = 'courses';
     }

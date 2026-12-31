@@ -61,10 +61,7 @@ async function queueEmailReminder(params: {
 }): Promise<{ ok: boolean; duplicate?: boolean; error?: string }> {
   const { error } = await supabaseAdmin.from('email_reminders').insert({
     user_id: params.userId,
-    recipient_email: params.email,
     dedupe_key: params.dedupeKey,
-    reminder_type: params.reminderType,
-    channel: 'both',
     subject: params.subject,
     html_body: params.htmlBody,
     text_body: params.textBody,

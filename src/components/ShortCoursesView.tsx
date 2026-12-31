@@ -180,8 +180,10 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
   const savedCourses = useMemo(() => getSavedCoursesForProfile(profile), [profile]);
   const { isCoolingDown, cooldownSeconds, startCooldown } = useAiCooldown(3000);
 
-  const loadData = useCallback(async (forceRefresh = false) => {
-    setLoading(true);
+  const loadData = useCallback(async (forceRefresh = false, silent = false) => {
+    if (!silent) {
+      setLoading(true);
+    }
     setErrorMessage(null);
     try {
       const [courseRows, enrollmentRows] = await Promise.all([
@@ -192,18 +194,22 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
       setTotalCount((courseRows as unknown as { count?: number }).count ?? courseRows.length);
       setEnrollments(enrollmentRows);
     } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : 'Unable to load Short Courses.'
-      );
+      if (!silent) {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Unable to load Short Courses.'
+        );
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, [profile.id]);
 
   useEffect(() => {
     void loadData();
     const unsubscribe = subscribeToShortCourses(() => {
-      void loadData(true);
+      void loadData(true, true);
     });
     return () => {
       unsubscribe();

@@ -195,7 +195,7 @@ export async function runLecturerAiPreScreening(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), SCREENING_TIMEOUT_MS);
     try {
-      const model = options?.geminiModel || 'gemini-2.5-flash';
+      const model = options?.geminiModel || 'gemini-3.5-flash-lite';
       const res = await fetchFn(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`,
         {

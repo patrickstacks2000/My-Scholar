@@ -321,7 +321,27 @@ async function ownsCourse(courseId: string, user: UserIdentity): Promise<boolean
 let catalogSynced = false;
 async function ensureCatalogSyncedToDb() {
   if (catalogSynced) return;
+  if (!SUPABASE_SERVICE_ROLE_KEY) {
+    // Do not attempt privileged catalog seeding with anon/publishable credentials.
+    return;
+  }
   try {
+    // Track live DB truth: never resurrect courses that an admin intentionally removed.
+    // Only seed starter courses if public.short_courses is completely empty.
+    const { count: existingCount, error: countErr } = await supabaseAdmin
+      .from('short_courses')
+      .select('id', { count: 'exact', head: true });
+
+    if (countErr) {
+      console.error('[short-courses] Failed to inspect live catalog count:', countErr.message);
+      return;
+    }
+
+    if (typeof existingCount === 'number' && existingCount > 0) {
+      catalogSynced = true;
+      return;
+    }
+
     const rows = CATALOG_25_SHORT_COURSES.map((c) => {
       const rec = c as unknown as Record<string, unknown>;
       return {
@@ -338,7 +358,14 @@ async function ensureCatalogSyncedToDb() {
         is_published: true,
       };
     });
-    await supabaseAdmin.from('short_courses').upsert(rows, { onConflict: 'id' });
+    const { error: upsertErr } = await supabaseAdmin
+      .from('short_courses')
+      .upsert(rows, { onConflict: 'id' });
+
+    if (upsertErr) {
+      console.error('[short-courses] Catalog seed upsert failed:', upsertErr.message);
+      return;
+    }
 
     const { count: modCount } = await supabaseAdmin
       .from('course_modules')
@@ -365,10 +392,9 @@ async function ensureCatalogSyncedToDb() {
       if (allModulesRows.length > 0) {
         for (let i = 0; i < allModulesRows.length; i += 100) {
           const batch = allModulesRows.slice(i, i + 100);
-          try {
-            await supabaseAdmin.from('course_modules').insert(batch);
-          } catch {
-            // ignore batch errors
+          const { error: modErr } = await supabaseAdmin.from('course_modules').insert(batch);
+          if (modErr) {
+            console.error('[short-courses] Module seed batch warning:', modErr.message);
           }
         }
       }
@@ -1539,7 +1565,7 @@ router.post('/api/lecturer/courses/ai-assist', async (req, res) => {
   if (geminiKey) {
     try {
       const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(geminiKey)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

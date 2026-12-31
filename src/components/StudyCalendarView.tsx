@@ -46,8 +46,11 @@ import {
 } from '../utils/studyCalendar';
 import type { WorkspaceSection } from './AppShell';
 
+export type StudyCalendarTab = 'all' | 'countdowns' | 'topics' | 'reminders';
+
 interface StudyCalendarViewProps {
   profile: Profile;
+  initialTab?: StudyCalendarTab;
   onProfileUpdated: (updated: Profile) => void;
   onNavigate: (section: WorkspaceSection) => void;
 }
@@ -63,9 +66,11 @@ function toLocalDateTimeInput(iso: string): string {
 
 export function StudyCalendarView({
   profile,
+  initialTab = 'all',
   onProfileUpdated,
   onNavigate,
 }: StudyCalendarViewProps) {
+  const [activeTab, setActiveTab] = useState<StudyCalendarTab>(initialTab);
   const [countdowns, setCountdowns] = useState<ExamCountdown[]>([]);
   const [weekStartIso, setWeekStartIso] = useState<string>(() => getWeekStartIso());
   const [topics, setTopics] = useState<WeeklyStudyTopic[]>([]);
@@ -126,6 +131,10 @@ export function StudyCalendarView({
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
 
   useEffect(() => {
     loadAll(weekStartIso);
@@ -422,13 +431,45 @@ export function StudyCalendarView({
 
   return (
     <div className="space-y-8">
-      <section className="border-b border-slate-200 pb-5">
-        <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">
-          Study Calendar
-        </h1>
-        <p className="mt-1.5 text-sm text-slate-600">
-          Track live exam countdowns, manage weekly topic goals, and schedule Email or In-App study reminders.
-        </p>
+      <section className="border-b border-slate-200 pb-4 space-y-4">
+        <div>
+          <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">
+            {activeTab === 'reminders' ? 'Email Reminders' : 'Study Calendar'}
+          </h1>
+          <p className="mt-1.5 text-sm text-slate-600">
+            {activeTab === 'reminders'
+              ? 'Schedule transactional email reminders and in-app study alerts. WhatsApp reminders have been replaced by email delivery.'
+              : 'Track live exam countdowns, manage weekly topic goals, and schedule Email or In-App study reminders.'}
+          </p>
+        </div>
+
+        <nav
+          aria-label="Study Calendar sections"
+          className="flex flex-wrap items-center gap-2"
+        >
+          {(
+            [
+              { id: 'all', label: 'All' },
+              { id: 'countdowns', label: `Exam Countdowns (${countdowns.length})` },
+              { id: 'topics', label: `Weekly Topics (${topics.length})` },
+              { id: 'reminders', label: `Reminders (${reminders.length})` },
+            ] as Array<{ id: StudyCalendarTab; label: string }>
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              aria-pressed={activeTab === tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                activeTab === tab.id
+                  ? 'bg-[#1E3A5F] text-white'
+                  : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </nav>
       </section>
 
       {errorMessage && (
@@ -468,6 +509,7 @@ export function StudyCalendarView({
       ) : (
         <>
           {/* Section A: Exam Countdowns */}
+          {(activeTab === 'all' || activeTab === 'countdowns') && (
           <section
             aria-labelledby="exam-countdowns-heading"
             className="bg-white border border-slate-200 rounded-xl p-6 space-y-6"
@@ -669,8 +711,10 @@ export function StudyCalendarView({
               </div>
             )}
           </section>
+          )}
 
           {/* Section B: Weekly Topic Calendar */}
+          {(activeTab === 'all' || activeTab === 'topics') && (
           <section
             aria-labelledby="weekly-topic-heading"
             className="bg-white border border-slate-200 rounded-xl p-6 space-y-6"
@@ -881,8 +925,10 @@ export function StudyCalendarView({
               </div>
             )}
           </section>
+          )}
 
           {/* Section C: Email & In-App Reminders */}
+          {(activeTab === 'all' || activeTab === 'reminders') && (
           <section
             aria-labelledby="reminders-heading"
             className="bg-white border border-slate-200 rounded-xl p-6 space-y-6"
@@ -1094,6 +1140,7 @@ export function StudyCalendarView({
               </div>
             )}
           </section>
+          )}
         </>
       )}
     </div>

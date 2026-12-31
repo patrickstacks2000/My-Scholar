@@ -90,6 +90,7 @@ export interface Profile {
   session_rate_zmw?: number | null;
   marketing_opt_in?: boolean | null;
   email_reminders_opt_in?: boolean | null;
+  preferred_locale?: string | null;
   tour_dismissed?: boolean | null;
   startup_tour_dismissed_at?: string | null;
   created_at?: string | null;

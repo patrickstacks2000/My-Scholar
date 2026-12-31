@@ -46,9 +46,9 @@ interface EmailReminderRow {
   id: string;
   user_id: string;
   dedupe_key: string;
-  recipient_email: string | null;
-  reminder_type: string;
-  channel: 'email' | 'in_app' | 'both';
+  recipient_email?: string | null;
+  reminder_type?: string | null;
+  channel?: 'email' | 'in_app' | 'both' | null;
   subject: string;
   html_body: string;
   text_body: string;
@@ -56,6 +56,47 @@ interface EmailReminderRow {
   status: 'pending' | 'processing' | 'sent' | 'failed';
   attempts: number;
   last_error: string | null;
+}
+
+function inferReminderMeta(row: EmailReminderRow): {
+  channel: 'email' | 'in_app' | 'both';
+  reminderType: string;
+} {
+  const key = String(row.dedupe_key ?? '');
+  let channel: 'email' | 'in_app' | 'both' =
+    row.channel === 'in_app' || row.channel === 'both' || row.channel === 'email'
+      ? row.channel
+      : 'email';
+  let reminderType = String(row.reminder_type ?? '').trim();
+
+  if (!row.channel) {
+    if (key.startsWith('study_in_app_')) channel = 'in_app';
+    else if (
+      key.startsWith('study_both_') ||
+      key.startsWith('renewal_3d_') ||
+      key.startsWith('grace_period_')
+    ) {
+      channel = 'both';
+    } else {
+      channel = 'email';
+    }
+  }
+
+  if (!reminderType) {
+    if (key.startsWith('renewal_3d_') || key.startsWith('manual_renewal_')) {
+      reminderType = 'renewal_reminder_3d';
+    } else if (key.startsWith('grace_period_')) {
+      reminderType = 'grace_period';
+    } else if (key.includes('exam_countdown')) {
+      reminderType = 'exam_countdown';
+    } else if (key.includes('weekly_topic')) {
+      reminderType = 'weekly_topic';
+    } else {
+      reminderType = 'custom';
+    }
+  }
+
+  return { channel, reminderType };
 }
 
 function timingSafeMatch(a: string, b: string): boolean {
@@ -172,7 +213,7 @@ async function insertInAppNotification(
     category: 'system',
     title: row.subject.slice(0, 140),
     body: row.text_body.slice(0, 300),
-    action_url: '/study-calendar',
+    action_url: '/reminders',
   };
   await adminClient.from('notifications').insert(payload).catch(() => undefined);
 }
@@ -246,13 +287,13 @@ Deno.serve(async (req: Request) => {
       const sentAt = new Date().toISOString();
       await adminClient
         .from('email_reminders')
-        .update({ status: 'sent', sent_at: sentAt, last_error: null, updated_at: sentAt })
+        .update({ status: 'sent', sent_at: sentAt, last_error: null })
         .eq('id', row.id);
       inAppDelivered += 1;
     }
   }
 
-  // 2. Claim due email / both reminders atomically
+  // 2. Claim due reminders atomically (RPC if installed, else conditional UPDATE on core columns)
   let claimedRows: EmailReminderRow[] = [];
   const rpcClaim = await adminClient.rpc('claim_due_email_reminders', {
     p_batch_size: requestedBatch,
@@ -261,11 +302,10 @@ Deno.serve(async (req: Request) => {
   if (!rpcClaim.error && Array.isArray(rpcClaim.data)) {
     claimedRows = rpcClaim.data as EmailReminderRow[];
   } else {
-    // Safe fallback if RPC hasn't been installed yet: select due pending rows and claim one by one
     const nowIso = new Date().toISOString();
     const { data: candidates, error: fetchErr } = await adminClient
       .from('email_reminders')
-      .select('*')
+      .select('id, user_id, dedupe_key, subject, html_body, text_body, scheduled_for, status, attempts, last_error')
       .eq('status', 'pending')
       .lte('scheduled_for', nowIso)
       .order('scheduled_for', { ascending: true })
@@ -285,11 +325,10 @@ Deno.serve(async (req: Request) => {
         .update({
           status: 'processing',
           attempts: nextAttempts,
-          updated_at: new Date().toISOString(),
         })
         .eq('id', cand.id)
         .eq('status', 'pending')
-        .select('*')
+        .select('id, user_id, dedupe_key, subject, html_body, text_body, scheduled_for, status, attempts, last_error')
         .maybeSingle();
       if (claimed) {
         claimedRows.push(claimed as EmailReminderRow);
@@ -320,7 +359,6 @@ Deno.serve(async (req: Request) => {
         .update({
           status: 'pending',
           last_error: 'BREVO_API_KEY is not configured.',
-          updated_at: new Date().toISOString(),
         })
         .eq('id', row.id);
     }
@@ -337,14 +375,29 @@ Deno.serve(async (req: Request) => {
 
   for (const row of claimedRows) {
     const doneIso = new Date().toISOString();
+    const { channel, reminderType } = inferReminderMeta(row);
 
-    if (row.channel === 'both') {
+    if (channel === 'in_app') {
+      await insertInAppNotification(adminClient, row);
+      await adminClient
+        .from('email_reminders')
+        .update({
+          status: 'sent',
+          sent_at: doneIso,
+          last_error: null,
+        })
+        .eq('id', row.id);
+      inAppDelivered += 1;
+      continue;
+    }
+
+    if (channel === 'both') {
       await insertInAppNotification(adminClient, row);
     }
 
     const { email, name, optedOut } = await resolveRecipient(adminClient, row);
     const isEssential =
-      row.reminder_type === 'renewal_reminder_3d' || row.reminder_type === 'grace_period';
+      reminderType === 'renewal_reminder_3d' || reminderType === 'grace_period';
 
     if (optedOut && !isEssential) {
       skipped += 1;
@@ -354,7 +407,6 @@ Deno.serve(async (req: Request) => {
           status: 'sent',
           sent_at: doneIso,
           last_error: 'Skipped email: user opted out of email reminders.',
-          updated_at: doneIso,
         })
         .eq('id', row.id);
       continue;
@@ -367,7 +419,6 @@ Deno.serve(async (req: Request) => {
         .update({
           status: 'failed',
           last_error: 'Missing valid recipient email address.',
-          updated_at: doneIso,
         })
         .eq('id', row.id);
       continue;
@@ -392,7 +443,7 @@ Deno.serve(async (req: Request) => {
         ...(includeIdempotencyHeader ? { 'Idempotency-Key': row.dedupe_key } : {}),
         'X-MyScholar-Dedupe-Key': row.dedupe_key,
       },
-      tags: ['email-reminder', row.reminder_type || 'custom'],
+      tags: ['email-reminder', reminderType || 'custom'],
     });
 
     try {
@@ -441,7 +492,6 @@ Deno.serve(async (req: Request) => {
             status: 'sent',
             sent_at: finishIso,
             last_error: null,
-            updated_at: finishIso,
           })
           .eq('id', row.id);
       } else {
@@ -454,7 +504,6 @@ Deno.serve(async (req: Request) => {
             .update({
               status: 'pending',
               last_error: errText,
-              updated_at: finishIso,
             })
             .eq('id', row.id);
         } else {
@@ -464,13 +513,11 @@ Deno.serve(async (req: Request) => {
             .update({
               status: 'failed',
               last_error: errText,
-              updated_at: finishIso,
             })
             .eq('id', row.id);
         }
       }
     } catch (err) {
-      const finishIso = new Date().toISOString();
       const errText = (err instanceof Error ? err.message : 'Network error calling Brevo.').slice(
         0,
         500
@@ -482,7 +529,6 @@ Deno.serve(async (req: Request) => {
           .update({
             status: 'pending',
             last_error: errText,
-            updated_at: finishIso,
           })
           .eq('id', row.id);
       } else {
@@ -492,7 +538,6 @@ Deno.serve(async (req: Request) => {
           .update({
             status: 'failed',
             last_error: errText,
-            updated_at: finishIso,
           })
           .eq('id', row.id);
       }
