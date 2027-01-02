@@ -149,6 +149,7 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
   // Expanded comments state: map of postId -> comments array
   const [expandedPostId, setExpandedPostId] = useState<string | null>(null);
   const [commentsMap, setCommentsMap] = useState<Record<string, SocialComment[]>>({});
+  const [loadingCommentsMap, setLoadingCommentsMap] = useState<Record<string, boolean>>({});
   const [commentBodies, setCommentBodies] = useState<Record<string, string>>({});
   const [submittingCommentId, setSubmittingCommentId] = useState<string | null>(null);
   const [reportedPostIds, setReportedPostIds] = useState<Record<string, boolean>>({});
@@ -828,11 +829,14 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
     }
     setExpandedPostId(postId);
     if (!commentsMap[postId]) {
+      setLoadingCommentsMap((prev) => ({ ...prev, [postId]: true }));
       try {
         const comments = await fetchSocialComments(postId);
         setCommentsMap((prev) => ({ ...prev, [postId]: comments }));
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : 'Unable to load comments for this post.');
+      } finally {
+        setLoadingCommentsMap((prev) => ({ ...prev, [postId]: false }));
       }
     }
   };
@@ -1290,10 +1294,20 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                       <button
                         type="button"
                         onClick={() => handleToggleComments(post.id)}
-                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 transition-colors"
                       >
-                        <MessageSquare className="h-4 w-4" aria-hidden="true" />
-                        <span>{comments.length} Comments</span>
+                        {loadingCommentsMap[post.id] ? (
+                          <Loader2 className="h-4 w-4 animate-spin text-[#1E3A5F]" aria-hidden="true" />
+                        ) : (
+                          <MessageSquare className="h-4 w-4" aria-hidden="true" />
+                        )}
+                        <span>
+                          {loadingCommentsMap[post.id]
+                            ? 'Loading comments...'
+                            : commentsMap[post.id] !== undefined
+                            ? `${commentsMap[post.id].length} Comments`
+                            : 'Comments'}
+                        </span>
                       </button>
 
                       <button
@@ -1319,11 +1333,17 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
 
                     {isExpanded && (
                       <div className="pt-3 space-y-3 bg-slate-50/70 border border-slate-200 rounded-xl p-4">
-                        <div className="space-y-2.5">
-                          {comments.length === 0 ? (
-                            <p className="text-xs text-slate-500">No comments yet. Be the first to reply!</p>
-                          ) : (
-                            comments.map((c) => {
+                        {loadingCommentsMap[post.id] ? (
+                          <div className="flex items-center justify-center gap-2 py-5 text-xs font-medium text-slate-500">
+                            <Loader2 className="h-4 w-4 animate-spin text-[#1E3A5F]" />
+                            <span>Loading discussion replies...</span>
+                          </div>
+                        ) : (
+                          <div className="space-y-2.5">
+                            {comments.length === 0 ? (
+                              <p className="text-xs text-slate-500">No comments yet. Be the first to reply!</p>
+                            ) : (
+                              comments.map((c) => {
                               const isCommentAuthor = c.user_id === profile.id;
                               return (
                                 <div key={c.id} className="bg-white border border-slate-200 rounded-lg p-3 space-y-1">
@@ -1364,7 +1384,8 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                               );
                             })
                           )}
-                        </div>
+                          </div>
+                        )}
 
                         <div className="flex items-center gap-2 pt-2">
                           <input

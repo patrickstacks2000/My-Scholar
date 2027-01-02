@@ -158,10 +158,18 @@ ALTER TABLE public.email_reminders
   ADD COLUMN IF NOT EXISTS updated_at timestamptz DEFAULT now();
 
 ALTER TABLE public.email_reminders
+  ALTER COLUMN recipient_email DROP NOT NULL,
+  ALTER COLUMN recipient_email SET DEFAULT NULL,
   ALTER COLUMN reminder_type SET DEFAULT 'custom',
   ALTER COLUMN channel SET DEFAULT 'email',
   ALTER COLUMN status SET DEFAULT 'pending',
   ALTER COLUMN attempts SET DEFAULT 0;
+
+-- Fast index for post comments retrieval
+CREATE INDEX IF NOT EXISTS idx_social_comments_post_created
+  ON public.social_comments (post_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_social_comments_author_id
+  ON public.social_comments (author_id);
 
 ALTER TABLE public.email_reminders ENABLE ROW LEVEL SECURITY;
 

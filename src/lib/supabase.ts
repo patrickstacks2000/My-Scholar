@@ -3905,7 +3905,19 @@ export async function createReminderQueueItem(params: {
   recipientName?: string | null;
 }): Promise<ReminderQueueItem> {
   const cleanBody = params.messageBody.trim();
-  const cleanEmail = params.recipientEmail ? normalizeEmail(params.recipientEmail) : null;
+  let cleanEmail = params.recipientEmail ? normalizeEmail(params.recipientEmail) : null;
+  if (!cleanEmail) {
+    try {
+      const authUser = (await supabase.auth.getUser()).data.user;
+      cleanEmail = normalizeEmail(authUser?.email);
+    } catch {
+      // ignore
+    }
+  }
+  if (!cleanEmail) {
+    // Deterministic safe fallback for in-app-only alerts and phone-only accounts
+    cleanEmail = `${params.userId}@inapp.myscholar.app`;
+  }
   const subject = buildEmailReminderSubject(params.reminderType, cleanBody);
   const htmlBody = buildEmailReminderHtml({
     subject,
@@ -5375,12 +5387,39 @@ export async function uploadSocialHubFile(
   };
 }
 
-export async function fetchSocialComments(postId: string): Promise<SocialComment[]> {
+// In-memory cache for social comment author profiles to avoid redundant DB round trips
+const socialAuthorProfileCache = new Map<
+  string,
+  { id: string; username: string; full_name?: string; role?: string }
+>();
+
+interface CachedSocialCommentsEntry {
+  comments: SocialComment[];
+  cachedAt: number;
+}
+const socialCommentsCache = new Map<string, CachedSocialCommentsEntry>();
+const SOCIAL_COMMENTS_CACHE_TTL_MS = 30_000;
+
+export async function fetchSocialComments(
+  postId: string,
+  options?: { forceRefresh?: boolean }
+): Promise<SocialComment[]> {
+  const cleanPostId = postId.trim();
+  if (!cleanPostId) return [];
+
+  if (!options?.forceRefresh) {
+    const cached = socialCommentsCache.get(cleanPostId);
+    if (cached && Date.now() - cached.cachedAt < SOCIAL_COMMENTS_CACHE_TTL_MS) {
+      return cached.comments;
+    }
+  }
+
   const { data, error } = await supabase
     .from('social_comments')
     .select('id, post_id, author_id, body, created_at')
-    .eq('post_id', postId)
-    .order('created_at', { ascending: true });
+    .eq('post_id', cleanPostId)
+    .order('created_at', { ascending: true })
+    .limit(100);
 
   if (error) {
     logSupabaseError('social_comments', 'select', error);
@@ -5400,21 +5439,38 @@ export async function fetchSocialComments(postId: string): Promise<SocialComment
     comments.map((c) => c.user_id),
     { uuidOnly: true }
   );
-  if (userIds.length === 0) return comments;
 
-  const { data: profiles } = await supabase
-    .from('profiles')
-    .select('id, username, full_name, role')
-    .in('id', userIds);
+  // Identify IDs not yet in author profile cache
+  const missingIds = userIds.filter((id) => !socialAuthorProfileCache.has(id));
 
-  const profileMap = new Map(
-    ((profiles ?? []) as Array<Record<string, unknown>>).map((p) => [String(p.id), p])
-  );
+  if (missingIds.length > 0) {
+    const { data: profiles } = await supabase
+      .from('profiles')
+      .select('id, username, full_name, role')
+      .in('id', missingIds);
 
-  return comments.map((comment) => ({
+    ((profiles ?? []) as Array<Record<string, unknown>>).forEach((p) => {
+      const pid = String(p.id);
+      socialAuthorProfileCache.set(pid, {
+        id: pid,
+        username: String(p.username || 'Scholar'),
+        full_name: p.full_name ? String(p.full_name) : undefined,
+        role: p.role ? String(p.role) : undefined,
+      });
+    });
+  }
+
+  const enriched = comments.map((comment) => ({
     ...comment,
-    author: (profileMap.get(comment.user_id) as SocialComment['author']) ?? null,
+    author: (socialAuthorProfileCache.get(comment.user_id) as SocialComment['author']) ?? null,
   }));
+
+  socialCommentsCache.set(cleanPostId, {
+    comments: enriched,
+    cachedAt: Date.now(),
+  });
+
+  return enriched;
 }
 
 export async function createSocialComment(params: {
@@ -5445,16 +5501,40 @@ export async function createSocialComment(params: {
     created_at: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
   };
 
-  const { data: authorProfile } = await supabase
-    .from('profiles')
-    .select('id, username, full_name, role')
-    .eq('id', params.userId)
-    .maybeSingle();
+  let authorProfile = socialAuthorProfileCache.get(params.userId);
+  if (!authorProfile) {
+    const { data: profileRow } = await supabase
+      .from('profiles')
+      .select('id, username, full_name, role')
+      .eq('id', params.userId)
+      .maybeSingle();
 
-  return {
+    if (profileRow) {
+      authorProfile = {
+        id: String(profileRow.id),
+        username: String(profileRow.username || 'Scholar'),
+        full_name: profileRow.full_name ? String(profileRow.full_name) : undefined,
+        role: profileRow.role ? String(profileRow.role) : undefined,
+      };
+      socialAuthorProfileCache.set(params.userId, authorProfile);
+    }
+  }
+
+  const finalizedComment: SocialComment = {
     ...comment,
     author: (authorProfile as SocialComment['author']) ?? null,
   };
+
+  // Invalidate cache for this post so subsequent fetches reflect new comment
+  const existingCached = socialCommentsCache.get(params.postId);
+  if (existingCached) {
+    socialCommentsCache.set(params.postId, {
+      comments: [...existingCached.comments, finalizedComment],
+      cachedAt: Date.now(),
+    });
+  }
+
+  return finalizedComment;
 }
 
 export async function deleteSocialComment(commentId: string, userId: string): Promise<void> {
@@ -5467,6 +5547,9 @@ export async function deleteSocialComment(commentId: string, userId: string): Pr
   if (error) {
     throw new Error(`Failed to delete comment: ${error.message}`);
   }
+
+  // Clear comment cache on deletion to prevent stale ghost comments
+  socialCommentsCache.clear();
 }
 
 export async function fetchStudyGroups(currentUserId: string): Promise<StudyGroup[]> {

@@ -5,6 +5,8 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardList,
   Clock,
   Compass,
@@ -15,6 +17,7 @@ import {
   GraduationCap,
   Heading2,
   Heading3,
+  Layers,
   List,
   ListOrdered,
   Loader2,
@@ -40,6 +43,7 @@ import {
 import {
   defaultServiceForDocType,
   EMPTY_DESIGN_NOTES,
+  extractTopicsAndSubtopics,
   filterApprovedGuides,
   formatBillingUnitLabel,
   formatOrcidOrProfileUrl,
@@ -155,6 +159,7 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
   const [newSectionTitle, setNewSectionTitle] = useState('');
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lastSavedSnapshotRef = useRef<string>('');
+  const [expandedTemplateId, setExpandedTemplateId] = useState<string | null>(null);
 
   // Methodology designer fields
   const [methodology, setMethodology] = useState<ResearchMethodology>('mixed_methods');
@@ -1462,44 +1467,124 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
               project.
             </div>
           )}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {templates.map((tpl) => (
-              <div
-                key={tpl.id}
-                className="flex flex-col rounded-xl border border-slate-200 bg-white p-5 space-y-3"
-              >
-                <div className="space-y-1">
-                  <span className="inline-block rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-slate-700">
-                    {tpl.category || 'general'}
-                  </span>
-                  <h3 className="font-display text-lg font-semibold text-slate-900">{tpl.title}</h3>
-                  {tpl.summary && <p className="text-sm text-slate-600">{tpl.summary}</p>}
-                </div>
-                <ul className="flex-1 space-y-1.5 border-t border-slate-100 pt-3 text-xs text-slate-700">
-                  {tpl.sections.map((sec) => (
-                    <li key={sec.section_key} className="flex items-start gap-2">
-                      <ClipboardList className="h-3.5 w-3.5 text-[#1E3A5F] shrink-0 mt-0.5" />
-                      <span>{sec.title}</span>
-                    </li>
-                  ))}
-                </ul>
-                <button
-                  type="button"
-                  disabled={!activeProject || busyAction === `tpl-${tpl.id}`}
-                  onClick={() => void handleInstantiateTemplate(tpl)}
-                  className="mt-2 inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] px-4 text-sm font-semibold text-white hover:bg-[#162C49] disabled:opacity-50"
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {templates.map((tpl) => {
+              const isExpanded = expandedTemplateId === tpl.id;
+              const totalSubtopics = tpl.sections.reduce(
+                (acc, sec) => acc + extractTopicsAndSubtopics(sec.starter_md || '').length,
+                0
+              );
+
+              return (
+                <div
+                  key={tpl.id}
+                  className="flex flex-col rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-sm space-y-4 hover:border-slate-300 transition-colors"
                 >
-                  {busyAction === `tpl-${tpl.id}` ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <FilePlus2 className="h-4 w-4" />
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="inline-block rounded-md bg-slate-100 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wide text-slate-700">
+                          {tpl.category || 'general'}
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded-md bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-[#1E3A5F]">
+                          <Layers className="h-3 w-3" />
+                          <span>{tpl.sections.length} Sections</span>
+                        </span>
+                        {totalSubtopics > 0 && (
+                          <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                            {totalSubtopics} Subtopics
+                          </span>
+                        )}
+                      </div>
+                      <h3 className="font-display text-lg font-bold text-slate-900">{tpl.title}</h3>
+                    </div>
+                  </div>
+
+                  {tpl.summary && (
+                    <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">{tpl.summary}</p>
                   )}
-                  <span>
-                    {activeProject ? 'Use Template in Project' : 'Create Project First'}
-                  </span>
-                </button>
-              </div>
-            ))}
+
+                  {/* Section & Subtopic Outline */}
+                  <div className="flex-1 space-y-2 border-t border-slate-100 pt-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                        Table of Contents & Outline
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setExpandedTemplateId(isExpanded ? null : tpl.id)}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#1E3A5F] hover:underline"
+                      >
+                        <span>{isExpanded ? 'Collapse Outline' : 'View Full Topics & Subtopics'}</span>
+                        {isExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                      </button>
+                    </div>
+
+                    {isExpanded ? (
+                      <div className="max-h-72 overflow-y-auto space-y-3 rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-xs text-slate-700">
+                        {tpl.sections.map((sec, secIdx) => {
+                          const subheadings = extractTopicsAndSubtopics(sec.starter_md || '');
+                          return (
+                            <div key={sec.section_key} className="space-y-1">
+                              <div className="flex items-start gap-2 font-semibold text-slate-900">
+                                <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[#1E3A5F] text-[10px] text-white">
+                                  {secIdx + 1}
+                                </span>
+                                <span>{sec.title}</span>
+                              </div>
+                              {subheadings.length > 0 && (
+                                <ul className="pl-6 space-y-0.5 text-[11px] text-slate-600">
+                                  {subheadings.map((h, hIdx) => (
+                                    <li key={hIdx} className="flex items-start gap-1.5">
+                                      <span className="text-slate-400 mt-0.5">↳</span>
+                                      <span className={h.level === 3 ? 'pl-2 text-slate-500' : 'font-medium'}>
+                                        {h.title}
+                                      </span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <ul className="space-y-1.5 text-xs text-slate-700">
+                        {tpl.sections.slice(0, 4).map((sec) => (
+                          <li key={sec.section_key} className="flex items-center gap-2 truncate">
+                            <ClipboardList className="h-3.5 w-3.5 text-[#1E3A5F] shrink-0" />
+                            <span className="truncate">{sec.title}</span>
+                          </li>
+                        ))}
+                        {tpl.sections.length > 4 && (
+                          <li className="text-[11px] text-slate-500 pl-5">
+                            + {tpl.sections.length - 4} more chapters, references, & appendices
+                          </li>
+                        )}
+                      </ul>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!activeProject || busyAction === `tpl-${tpl.id}`}
+                    onClick={() => void handleInstantiateTemplate(tpl)}
+                    className="mt-2 inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#1E3A5F] px-4 text-sm font-semibold text-white hover:bg-[#162C49] disabled:opacity-50 transition-colors shadow-sm"
+                  >
+                    {busyAction === `tpl-${tpl.id}` ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <FilePlus2 className="h-4 w-4" />
+                    )}
+                    <span>
+                      {activeProject
+                        ? `Use Template in Project (${tpl.sections.length} Chapters)`
+                        : 'Select or Create Project First'}
+                    </span>
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

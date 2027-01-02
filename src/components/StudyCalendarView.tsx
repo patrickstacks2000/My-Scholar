@@ -282,7 +282,7 @@ export function StudyCalendarView({
         channel: channelPreference,
         scheduledForIso: buildDefaultExamAlertScheduleIso(exam.exam_date, nowMs),
         messageBody,
-        recipientEmail: reminderEmail || null,
+        recipientEmail: reminderEmail || profile.email || null,
         recipientName: profile.full_name || profile.username,
       });
       setReminders((prev) =>
@@ -328,8 +328,8 @@ export function StudyCalendarView({
           messageBody: `Week ${s.weekNumber} Topic Review (${topic.course_code}): ${topic.topic_title} · Target ${topic.target_sessions} sessions (starting from Week ${weekNum}).`,
           recipientEmail:
             channelPreference === 'email' || channelPreference === 'both'
-              ? reminderEmail || null
-              : null,
+              ? reminderEmail || profile.email || null
+              : reminderEmail || profile.email || null,
           recipientName: profile.full_name || profile.username,
         });
         createdList.push(queued);
@@ -473,8 +473,8 @@ export function StudyCalendarView({
           messageBody: body,
           recipientEmail:
             reminderChannel === 'email' || reminderChannel === 'both'
-              ? reminderEmail || null
-              : null,
+              ? reminderEmail || profile.email || null
+              : reminderEmail || profile.email || null,
           recipientName: profile.full_name || profile.username,
         });
         createdRows.push(created);

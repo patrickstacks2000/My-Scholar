@@ -102,6 +102,7 @@ export interface ResearchTemplate {
   title: string;
   category: string | null;
   summary: string | null;
+  default_methodology?: ResearchMethodology | null;
   locale: string | null;
   sections: ResearchTemplateSection[];
   created_at?: string;
@@ -146,128 +147,11 @@ export const EMPTY_DESIGN_NOTES: ResearchDesignNotes = {
   analysis_plan: '',
 };
 
-export const STARTER_RESEARCH_TEMPLATES: ResearchTemplate[] = [
-  {
-    id: 'builtin-dissertation',
-    slug: 'standard-dissertation-5-chapter',
-    title: '5-Chapter Dissertation Structure',
-    category: 'dissertation',
-    summary:
-      'Classic undergraduate and postgraduate dissertation outline covering introduction through conclusions and recommendations.',
-    locale: 'en',
-    sections: [
-      {
-        section_key: 'ch1_introduction',
-        title: 'Chapter 1: Introduction & Problem Statement',
-        starter_md:
-          '## Background of the Study\n\n## Statement of the Problem\n\n## Research Objectives\n- Primary objective:\n- Specific objectives:\n\n## Research Questions\n\n## Significance of the Study\n',
-      },
-      {
-        section_key: 'ch2_literature_review',
-        title: 'Chapter 2: Literature Review',
-        starter_md:
-          '## Theoretical Framework\n\n## Empirical Review\n\n## Identified Research Gap\n\n## Conceptual Framework\n',
-      },
-      {
-        section_key: 'ch3_methodology',
-        title: 'Chapter 3: Research Methodology',
-        starter_md:
-          '## Research Design\n\n## Target Population & Sampling\n\n## Data Collection Instruments\n\n## Data Analysis Plan\n\n## Ethical Considerations\n',
-      },
-      {
-        section_key: 'ch4_findings',
-        title: 'Chapter 4: Presentation & Analysis of Findings',
-        starter_md:
-          '## Response Rate & Demographics\n\n## Findings by Research Objective\n\n## Discussion of Key Patterns\n',
-      },
-      {
-        section_key: 'ch5_conclusion',
-        title: 'Chapter 5: Conclusion & Recommendations',
-        starter_md:
-          '## Summary of Key Findings\n\n## Conclusions\n\n## Recommendations\n\n## Areas for Further Research\n',
-      },
-    ],
-  },
-  {
-    id: 'builtin-thesis',
-    slug: 'postgraduate-thesis-outline',
-    title: 'Postgraduate Thesis Outline',
-    category: 'thesis',
-    summary:
-      'Structured Master’s / PhD thesis blueprint with abstract, conceptual synthesis, rigor checks, and policy implications.',
-    locale: 'en',
-    sections: [
-      {
-        section_key: 'abstract',
-        title: 'Abstract',
-        starter_md:
-          '## Abstract\nSummarize context, research question, methodology, key results, and contribution in 250–350 words.\n',
-      },
-      {
-        section_key: 'ch1_overview',
-        title: 'Chapter 1: Study Overview & Scope',
-        starter_md: '## Context\n\n## Problem & Hypotheses\n\n## Scope & Limitations\n',
-      },
-      {
-        section_key: 'ch2_literature',
-        title: 'Chapter 2: Critical Literature Review',
-        starter_md: '## Key Debates\n\n## Comparative Synthesis\n\n## Research Gap\n',
-      },
-      {
-        section_key: 'ch3_methodology',
-        title: 'Chapter 3: Methodology & Rigor',
-        starter_md:
-          '## Philosophical Paradigm\n\n## Sampling Strategy\n\n## Validity / Reliability / Trustworthiness\n\n## Ethics Approval\n',
-      },
-      {
-        section_key: 'ch4_results_discussion',
-        title: 'Chapter 4: Results & Theoretical Discussion',
-        starter_md: '## Empirical Results\n\n## Triangulation & Literature Comparison\n',
-      },
-      {
-        section_key: 'ch5_implications',
-        title: 'Chapter 5: Contributions & Implications',
-        starter_md: '## Theoretical Contributions\n\n## Policy & Practice Recommendations\n',
-      },
-    ],
-  },
-  {
-    id: 'builtin-article',
-    slug: 'imrad-journal-article',
-    title: 'IMRaD Journal Article',
-    category: 'article',
-    summary:
-      'Concise peer-reviewed journal article template following Introduction, Methods, Results, and Discussion.',
-    locale: 'en',
-    sections: [
-      {
-        section_key: 'abstract_keywords',
-        title: 'Abstract & Keywords',
-        starter_md: '## Abstract\n\n**Keywords:** \n',
-      },
-      {
-        section_key: 'introduction',
-        title: 'Introduction',
-        starter_md: '## Introduction\nDefine the problem, prior literature, and contribution.\n',
-      },
-      {
-        section_key: 'methods',
-        title: 'Methods',
-        starter_md: '## Methods\nDescribe design, sample, instruments, ethics, and analysis.\n',
-      },
-      {
-        section_key: 'results',
-        title: 'Results',
-        starter_md: '## Results\nReport findings objectively with tables/themes referenced.\n',
-      },
-      {
-        section_key: 'discussion',
-        title: 'Discussion & Conclusion',
-        starter_md: '## Discussion\n\n## Limitations\n\n## Conclusion\n',
-      },
-    ],
-  },
-];
+export {
+  STARTER_RESEARCH_TEMPLATES,
+  extractTopicsAndSubtopics,
+  type OutlineHeading,
+} from './researchTemplatesData';
 
 export function normalizeSlugKey(raw: string): string {
   const clean = raw
