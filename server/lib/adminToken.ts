@@ -5,8 +5,32 @@ export const DEFAULT_ADMIN_SALT = '64f46b26eb95f3729226c72aae160865';
 export const DEFAULT_ADMIN_SCRYPT_HEX =
   'f167d4a104f54ceb048c5cbe3a8e95d6e0b41cc5f362d6d7181f3a104691d83e4aa90782c4c3d6e19aed30da576646c549a57820bb4f85da9b45553fbe599083';
 
-export const ADMIN_SESSION_SECRET =
-  process.env.ADMIN_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+export function deriveAdminSessionSecret(
+  env: Record<string, string | undefined> = process.env
+): string {
+  const explicit = env.ADMIN_SESSION_SECRET?.trim();
+  if (explicit) return explicit;
+
+  const configuredSecrets = [
+    env.SUPABASE_SERVICE_ROLE_KEY?.trim(),
+    env.ADMIN_PASSWORD?.trim(),
+    env.CRON_SECRET?.trim(),
+    env.GEMINI_API_KEY?.trim(),
+    env.RESEND_API_KEY?.trim(),
+    env.BREVO_API_KEY?.trim(),
+  ].filter((value): value is string => Boolean(value));
+
+  if (configuredSecrets.length > 0) {
+    return crypto
+      .createHmac('sha256', 'myscholar:admin_session_secret:v1')
+      .update(configuredSecrets.join('|'))
+      .digest('hex');
+  }
+
+  return crypto.randomBytes(32).toString('hex');
+}
+
+export const ADMIN_SESSION_SECRET = deriveAdminSessionSecret();
 
 export function verifyAdminCredentials(username: string, password: string): boolean {
   const expectedUsername = (process.env.ADMIN_USERNAME?.trim() || DEFAULT_ADMIN_USERNAME).toLowerCase();
@@ -33,7 +57,7 @@ export function issueAdminToken(username: string): string {
     JSON.stringify({
       sub: username,
       role: 'admin',
-      exp: Date.now() + 8 * 60 * 60 * 1000,
+      exp: Date.now() + 24 * 60 * 60 * 1000,
     }),
     'utf8'
   ).toString('base64url');

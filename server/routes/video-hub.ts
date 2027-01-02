@@ -2,45 +2,47 @@ import { Router, type Request, type Response } from 'express';
 import { createClient } from '@supabase/supabase-js';
 import {
   extractSupabaseJwtFromAuthHeader,
+  supabaseAdmin,
   SUPABASE_PUBLISHABLE_KEY,
   SUPABASE_URL,
 } from '../lib/supabaseAdmin.ts';
+import { resolveDmCaller } from '../lib/dmCaller.ts';
 
 const router = Router();
 
 router.get('/api/video-hub', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
+  const caller = await resolveDmCaller(req);
   const bearerToken = extractSupabaseJwtFromAuthHeader(req.headers.authorization);
+  const isAdmin = caller?.isAdmin === true;
 
-  const client = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-    },
-    ...(bearerToken
-      ? {
-          global: {
-            headers: {
-              Authorization: `Bearer ${bearerToken}`,
-            },
-          },
-        }
-      : {}),
-  });
+  const client = isAdmin
+    ? supabaseAdmin
+    : createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+        },
+        ...(bearerToken
+          ? {
+              global: {
+                headers: {
+                  Authorization: `Bearer ${bearerToken}`,
+                },
+              },
+            }
+          : {}),
+      });
 
   try {
-    let userId: string | null = null;
-    if (bearerToken) {
-      const { data: userData } = await client.auth.getUser(bearerToken);
-      userId = userData?.user?.id ?? null;
-    }
-
-    const { data, error } = await client
+    let itemsQuery = client
       .from('video_hub_items')
       .select('*')
-      .eq('item_type', 'video')
-      .eq('is_published', true)
-      .order('created_at', { ascending: false });
+      .eq('item_type', 'video');
+    if (!isAdmin) {
+      itemsQuery = itemsQuery.eq('is_published', true);
+    }
+    const { data, error } = await itemsQuery.order('created_at', { ascending: false });
 
     if (error) {
       const msg = `${error.message ?? ''} ${error.details ?? ''}`;
@@ -52,7 +54,7 @@ router.get('/api/video-hub', async (req: Request, res: Response) => {
           .order('created_at', { ascending: false });
         if (!fb.error) {
           const rows = (fb.data ?? [])
-            .filter((r) => (r as Record<string, unknown>).approval_status !== 'rejected')
+            .filter((r) => isAdmin || (r as Record<string, unknown>).approval_status !== 'rejected')
             .map((row) => normalizeHubRow(row as Record<string, unknown>));
           res.json({ items: rows });
           return;

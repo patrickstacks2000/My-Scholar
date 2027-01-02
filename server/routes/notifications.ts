@@ -1,5 +1,6 @@
 import express, { type Request, type Response } from 'express';
 import { supabaseAdmin } from '../lib/supabaseAdmin.ts';
+import { resolveDmCaller, type DmCallerIdentity } from '../lib/dmCaller.ts';
 import {
   getPublicVapidKey,
   mapToCanonicalCategory,
@@ -18,19 +19,8 @@ const ALLOWED_CATEGORY_FILTERS = new Set([
   'system',
 ]);
 
-async function getVerifiedUserId(req: Request): Promise<string | null> {
-  const auth = req.headers.authorization;
-  if (!auth || !auth.startsWith('Bearer ')) return null;
-  const token = auth.slice('Bearer '.length).trim();
-  if (!token || token.split('.').length !== 3) return null;
-
-  try {
-    const { data, error } = await supabaseAdmin.auth.getUser(token);
-    if (error || !data.user?.id) return null;
-    return data.user.id;
-  } catch {
-    return null;
-  }
+async function getNotificationCaller(req: Request): Promise<DmCallerIdentity | null> {
+  return resolveDmCaller(req);
 }
 
 function isMissingTableOrColError(
@@ -47,17 +37,29 @@ function isMissingTableOrColError(
 }
 
 router.get('/api/notifications', async (req: Request, res: Response) => {
-  const userId = await getVerifiedUserId(req);
-  if (!userId) {
+  const caller = await getNotificationCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   const limitRaw = Number(req.query.limit ?? 40);
   const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(1, Math.trunc(limitRaw)), 100) : 40;
   const rawCat = String(req.query.category ?? 'all').trim().toLowerCase();
   const categoryFilter = ALLOWED_CATEGORY_FILTERS.has(rawCat) ? rawCat : 'all';
   const vapidPublicKey = getPublicVapidKey();
+
+  if (caller.isFallbackProfile) {
+    res.json({
+      notifications: [],
+      unreadCount: 0,
+      source: 'none',
+      pushConfigured: Boolean(vapidPublicKey),
+      vapidPublicKey,
+    });
+    return;
+  }
 
   try {
     let modernQuery = supabaseAdmin
@@ -187,9 +189,14 @@ router.get('/api/notifications', async (req: Request, res: Response) => {
 });
 
 router.post('/api/notifications/read', async (req: Request, res: Response) => {
-  const userId = await getVerifiedUserId(req);
-  if (!userId) {
+  const caller = await getNotificationCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const userId = caller.userId;
+  if (caller.isFallbackProfile) {
+    res.json({ ok: true, readAt: new Date().toISOString() });
     return;
   }
 
@@ -236,11 +243,12 @@ router.post('/api/notifications/read', async (req: Request, res: Response) => {
 });
 
 router.get('/api/notifications/preferences', async (req: Request, res: Response) => {
-  const userId = await getVerifiedUserId(req);
-  if (!userId) {
+  const caller = await getNotificationCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   const defaults = {
     peer_requests_push: true,
@@ -253,6 +261,11 @@ router.get('/api/notifications/preferences', async (req: Request, res: Response)
     admin_alerts: true,
     push_enabled: true,
   };
+
+  if (caller.isFallbackProfile) {
+    res.json({ preferences: defaults, migrated: false });
+    return;
+  }
 
   try {
     let { data, error } = await supabaseAdmin
@@ -309,11 +322,12 @@ router.get('/api/notifications/preferences', async (req: Request, res: Response)
 });
 
 router.put('/api/notifications/preferences', async (req: Request, res: Response) => {
-  const userId = await getVerifiedUserId(req);
-  if (!userId) {
+  const caller = await getNotificationCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   const body = (req.body ?? {}) as Record<string, unknown>;
   const peerReq = (body.peer_requests_push ?? body.peer_requests) !== false;
@@ -379,9 +393,18 @@ router.put('/api/notifications/preferences', async (req: Request, res: Response)
 });
 
 router.post('/api/push/subscribe', async (req: Request, res: Response) => {
-  const userId = await getVerifiedUserId(req);
-  if (!userId) {
+  const caller = await getNotificationCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const userId = caller.userId;
+  if (caller.isFallbackProfile) {
+    res.status(202).json({
+      ok: true,
+      persisted: false,
+      note: 'Push subscription requires a Supabase user profile or SUPABASE_SERVICE_ROLE_KEY.',
+    });
     return;
   }
 
@@ -462,9 +485,14 @@ router.post('/api/push/subscribe', async (req: Request, res: Response) => {
 });
 
 router.post('/api/push/unsubscribe', async (req: Request, res: Response) => {
-  const userId = await getVerifiedUserId(req);
-  if (!userId) {
+  const caller = await getNotificationCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const userId = caller.userId;
+  if (caller.isFallbackProfile) {
+    res.json({ ok: true });
     return;
   }
 
@@ -500,9 +528,14 @@ router.post('/api/push/unsubscribe', async (req: Request, res: Response) => {
 });
 
 router.get('/api/push/devices/count', async (req: Request, res: Response) => {
-  const userId = await getVerifiedUserId(req);
-  if (!userId) {
+  const caller = await getNotificationCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const userId = caller.userId;
+  if (caller.isFallbackProfile) {
+    res.json({ count: 0 });
     return;
   }
 

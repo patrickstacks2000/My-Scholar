@@ -8,6 +8,7 @@ import {
   SUPABASE_SERVICE_ROLE_KEY,
   SUPABASE_URL,
 } from '../lib/supabaseAdmin.ts';
+import { resolveDmCaller } from '../lib/dmCaller.ts';
 import { getPreviewPageContent } from '../../src/utils/coursePreview.ts';
 import { enforceAiRateLimit, extractClientIp } from '../../src/utils/serverRateLimit.ts';
 import {
@@ -80,9 +81,10 @@ function createScopedSupabaseClient(token: string | null): SupabaseClient {
   if (SUPABASE_SERVICE_ROLE_KEY) {
     return supabaseAdmin;
   }
+  const isJwt = Boolean(token && token.split('.').length === 3);
   return createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
     auth: { persistSession: false, autoRefreshToken: false },
-    ...(token ? { global: { headers: { Authorization: `Bearer ${token}` } } } : {}),
+    ...(isJwt ? { global: { headers: { Authorization: `Bearer ${token}` } } } : {}),
   });
 }
 
@@ -148,6 +150,15 @@ function sendLecturerCoursesError(
 }
 
 async function authenticate(req: Request): Promise<UserIdentity | null> {
+  const caller = await resolveDmCaller(req);
+  if (caller) {
+    return {
+      id: caller.userId,
+      role: caller.isAdmin ? 'admin' : caller.role,
+      admin: caller.isAdmin,
+    };
+  }
+
   const token = extractSessionToken(req);
   if (!token || token.split('.').length !== 3) return null;
   const db = createScopedSupabaseClient(token);
@@ -167,18 +178,18 @@ async function authenticate(req: Request): Promise<UserIdentity | null> {
 }
 
 async function lecturerIdentity(req: Request): Promise<UserIdentity | null> {
-  const token = extractSessionToken(req);
   const identity = await authenticate(req);
-  if (!identity || identity.admin) return identity?.admin ? identity : null;
+  if (!identity) return null;
+  if (identity.admin || identity.role === 'admin') {
+    return { ...identity, admin: true };
+  }
+  const token = extractSessionToken(req);
   const db = createScopedSupabaseClient(token);
   const { data: profile } = await db
     .from('profiles')
     .select('lecturer_verified, verification_status')
     .eq('id', identity.id)
     .maybeSingle();
-  if (
-    identity.role === 'admin'
-  ) return identity;
   if (
     identity.role !== 'lecturer' ||
     profile?.lecturer_verified !== true ||

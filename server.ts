@@ -132,6 +132,7 @@ import {
   verifyAdminCredentials,
   verifyAdminToken,
 } from './server/lib/adminToken.ts';
+import { resolveCallerFromAuthHeader } from './server/lib/dmCaller.ts';
 import {
   resolveReceiptItemKey,
   resolveReceiptItemType,
@@ -674,17 +675,34 @@ async function verifyAdminRequest(
 interface AuthIdentity {
   valid: boolean;
   userId?: string;
+  email?: string;
   isAdmin?: boolean;
+  viaAdminPortal?: boolean;
+  isFallbackProfile?: boolean;
 }
 
 async function verifyUserOrAdminIdentity(authHeader: string | undefined): Promise<AuthIdentity> {
-  const adminToken = verifyAdminToken(authHeader);
-  if (adminToken.valid) {
-    return { valid: true, userId: `admin:${adminToken.username || 'admin'}`, isAdmin: true };
+  const caller = await resolveCallerFromAuthHeader(authHeader);
+  if (caller) {
+    return {
+      valid: true,
+      userId: caller.userId,
+      email: caller.email,
+      isAdmin: caller.isAdmin,
+      viaAdminPortal: caller.viaAdminPortal,
+      isFallbackProfile: caller.isFallbackProfile,
+    };
   }
   const supaUser = await verifySupabaseUser(authHeader);
   if (supaUser.valid) {
-    return { valid: true, userId: supaUser.userId, isAdmin: false };
+    return {
+      valid: true,
+      userId: supaUser.userId,
+      email: supaUser.email,
+      isAdmin: false,
+      viaAdminPortal: false,
+      isFallbackProfile: false,
+    };
   }
   return { valid: false };
 }
@@ -696,10 +714,20 @@ async function verifyUserOrAdmin(authHeader: string | undefined): Promise<boolea
 
 async function verifyLecturerOrAdminIdentity(
   authHeader: string | undefined
-): Promise<{ valid: boolean; userId?: string; isAdmin?: boolean }> {
-  const adminToken = verifyAdminToken(authHeader);
-  if (adminToken.valid) {
-    return { valid: true, userId: `admin:${adminToken.username || 'admin'}`, isAdmin: true };
+): Promise<{ valid: boolean; userId?: string; isAdmin?: boolean; isFallbackProfile?: boolean }> {
+  const caller = await resolveCallerFromAuthHeader(authHeader);
+  if (caller) {
+    if (caller.isAdmin) {
+      return {
+        valid: true,
+        userId: caller.userId,
+        isAdmin: true,
+        isFallbackProfile: caller.isFallbackProfile,
+      };
+    }
+    if (caller.role === 'lecturer') {
+      return { valid: true, userId: caller.userId, isAdmin: false, isFallbackProfile: false };
+    }
   }
   const supaUser = await verifySupabaseUser(authHeader);
   if (!supaUser.valid || !supaUser.userId) {
@@ -2570,7 +2598,7 @@ async function startServer() {
     createLecturerOnboardingRouter({
       supabaseUrl: SUPABASE_URL,
       getServerKey: getSupabaseServerKey,
-      verifyUser: verifySupabaseUser,
+      verifyUser: verifyUserOrAdminIdentity,
       verifyAdmin: verifyAdminRequest,
       logError: logServerError,
       getAiKeys: () => ({
@@ -2586,7 +2614,7 @@ async function startServer() {
     createTuitionBookingsRouter({
       supabaseUrl: SUPABASE_URL,
       getServerKey: getSupabaseServerKey,
-      verifyUser: verifySupabaseUser,
+      verifyUser: verifyUserOrAdminIdentity,
       logError: logServerError,
     })
   );
@@ -5381,7 +5409,7 @@ async function startServer() {
       return;
     }
 
-    const scopedClient = createScopedSupabaseClient(authHeader);
+    const scopedClient = identity.isAdmin ? supabaseAdmin : createScopedSupabaseClient(authHeader);
     try {
       const { data: row, error } = await scopedClient
         .from('resources')
@@ -5470,7 +5498,7 @@ async function startServer() {
       return;
     }
 
-    const scopedClient = createScopedSupabaseClient(authHeader);
+    const scopedClient = identity.isAdmin ? supabaseAdmin : createScopedSupabaseClient(authHeader);
     try {
       const { data: row, error } = await scopedClient
         .from('resources')
@@ -7612,7 +7640,7 @@ async function startServer() {
   });
 
   app.get('/api/account/export', async (req: Request, res: Response) => {
-    const authUser = await verifySupabaseUser(req.headers.authorization);
+    const authUser = await verifyUserOrAdminIdentity(extractAuthHeaderFromRequest(req));
     if (!authUser.valid || !authUser.userId) {
       res.status(401).json({ error: 'Please sign in again to download your personal data.' });
       return;
@@ -8334,7 +8362,7 @@ async function startServer() {
 
   // Submit a general manual-verification payment request (mandatory reference_code, optional locked target context)
   const handleCreatePaymentRequest = async (req: Request, res: Response) => {
-    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    const identity = await verifyUserOrAdminIdentity(extractAuthHeaderFromRequest(req));
     if (!identity.valid || !identity.userId) {
       res.status(401).json({ error: 'Please sign in to submit a payment request.' });
       return;
@@ -8345,7 +8373,7 @@ async function startServer() {
       const userId =
         identity.isAdmin && typeof body.user_id === 'string' && body.user_id.trim()
           ? body.user_id.trim()
-          : !identity.isAdmin
+          : !identity.isAdmin || !identity.isFallbackProfile
             ? identity.userId
             : '';
 
@@ -8852,7 +8880,7 @@ async function startServer() {
 
   // Get signed-in user's own payment verification requests
   app.get('/api/payments/my-requests', async (req: Request, res: Response) => {
-    const identity = await verifyUserOrAdminIdentity(req.headers.authorization);
+    const identity = await verifyUserOrAdminIdentity(extractAuthHeaderFromRequest(req));
     if (!identity.valid || !identity.userId) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
@@ -10115,7 +10143,7 @@ async function startServer() {
   });
 
   app.patch('/api/profile/tour', async (req: Request, res: Response) => {
-    const authHeader = req.headers.authorization;
+    const authHeader = extractAuthHeaderFromRequest(req);
     const identity = await verifyUserOrAdminIdentity(authHeader);
     if (!identity.valid || !identity.userId) {
       res.status(401).json({ error: 'Authentication required.' });
@@ -10130,11 +10158,20 @@ async function startServer() {
       !Number.isNaN(Date.parse(body.startup_tour_dismissed_at))
         ? new Date(body.startup_tour_dismissed_at).toISOString()
         : new Date().toISOString();
+    if (identity.isFallbackProfile) {
+      res.json({ ok: true, persisted: false, startup_tour_dismissed_at: rawTimestamp });
+      return;
+    }
     const callerToken =
       typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
         ? authHeader.slice(7).trim()
         : '';
+    const isCallerJwt = callerToken.split('.').length === 3;
     const { key, usingServiceRole } = getSupabaseServerKey();
+    if (!usingServiceRole && !isCallerJwt) {
+      res.json({ ok: true, persisted: false, startup_tour_dismissed_at: rawTimestamp });
+      return;
+    }
     // Without service role, forward the caller's own JWT so auth.uid() = id RLS passes.
     const authToken = usingServiceRole ? key : callerToken || key;
     const patchUrl = `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(identity.userId)}`;
@@ -10203,19 +10240,19 @@ async function startServer() {
 
   // Lecturer Payout Claims
   app.get('/api/lecturer/payout-claims', async (req: Request, res: Response) => {
-    const identity = await verifyLecturerOrAdminIdentity(req.headers.authorization);
+    const identity = await verifyLecturerOrAdminIdentity(extractAuthHeaderFromRequest(req));
     if (!identity.valid || !identity.userId) {
       res.status(403).json({ error: 'Lecturer or admin authorization required.' });
       return;
     }
     const { key } = getSupabaseServerKey();
     try {
-      const resp = await fetch(
-        `${SUPABASE_URL}/rest/v1/lecturer_payout_claims?lecturer_id=eq.${encodeURIComponent(identity.userId)}&order=created_at.desc`,
-        {
-          headers: { apikey: key, Authorization: `Bearer ${key}` },
-        }
-      );
+      const claimsUrl = identity.isAdmin
+        ? `${SUPABASE_URL}/rest/v1/lecturer_payout_claims?order=created_at.desc&limit=200`
+        : `${SUPABASE_URL}/rest/v1/lecturer_payout_claims?lecturer_id=eq.${encodeURIComponent(identity.userId)}&order=created_at.desc`;
+      const resp = await fetch(claimsUrl, {
+        headers: { apikey: key, Authorization: `Bearer ${key}` },
+      });
       const claims = resp.ok ? ((await resp.json()) as Array<Record<string, unknown>>) : [];
       res.json({ claims });
     } catch (err) {
@@ -10470,14 +10507,19 @@ async function startServer() {
 
   // Authoritative access-state endpoint (allowed even when expired via /api/auth/*)
   app.get('/api/auth/access-state', async (req: Request, res: Response) => {
-    const authUser = await verifySupabaseUser(req.headers.authorization);
+    const authHeader = extractAuthHeaderFromRequest(req);
+    const authUser = await verifyUserOrAdminIdentity(authHeader);
     if (!authUser.valid || !authUser.userId) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
 
     try {
-      const state = await getUserAccessState(authUser.userId, req.headers.authorization);
+      const state = await getUserAccessState(
+        authUser.userId,
+        authHeader,
+        authUser.isAdmin === true
+      );
       res.json(state);
     } catch (err) {
       logServerError('auth.accessState', err);
@@ -10487,9 +10529,14 @@ async function startServer() {
 
   // Idempotent Welcome / Onboarding Transactional Email Route
   app.post('/api/auth/welcome-onboarding', async (req: Request, res: Response) => {
-    const authUser = await verifySupabaseUser(req.headers.authorization);
+    const authHeader = extractAuthHeaderFromRequest(req);
+    const authUser = await verifyUserOrAdminIdentity(authHeader);
     if (!authUser.valid || !authUser.userId) {
       res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    if (authUser.viaAdminPortal || authUser.isAdmin) {
+      res.json({ ok: true, skipped: true });
       return;
     }
 

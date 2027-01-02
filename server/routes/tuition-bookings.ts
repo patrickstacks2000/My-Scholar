@@ -12,7 +12,13 @@ import { readExtendedProfileStorageBackup } from '../lib/lecturerMetadata.ts';
 export interface TuitionBookingsRouteDeps {
   supabaseUrl: string;
   getServerKey: () => { key: string; usingServiceRole: boolean };
-  verifyUser: (authHeader: string | undefined) => Promise<{ valid: boolean; userId?: string; email?: string }>;
+  verifyUser: (authHeader: string | undefined) => Promise<{
+    valid: boolean;
+    userId?: string;
+    email?: string;
+    isAdmin?: boolean;
+    isFallbackProfile?: boolean;
+  }>;
   logError: (scope: string, err: unknown) => void;
 }
 
@@ -240,11 +246,18 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
     }
   });
 
-  // 2. POST /api/tuition/bookings — Student creates booking + pending manual Mobile Money payment
+  // 2. POST /api/tuition/bookings — Student (or Admin) creates booking + pending manual Mobile Money payment
   router.post('/api/tuition/bookings', async (req: Request, res: Response) => {
     const auth = await deps.verifyUser(req.headers.authorization);
     if (!auth.valid || !auth.userId) {
       res.status(401).json({ error: 'Please sign in to book a tuition session.' });
+      return;
+    }
+    if (auth.isFallbackProfile) {
+      res.status(503).json({
+        error:
+          'Server admin profile is unavailable for booking writes. Configure SUPABASE_SERVICE_ROLE_KEY or use a personal account.',
+      });
       return;
     }
 
@@ -590,7 +603,7 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
     }
   });
 
-  // 3. GET /api/tuition/bookings/student — Student's own bookings + unlocked details when confirmed
+  // 3. GET /api/tuition/bookings/student — Student's own bookings (or all bookings for Admin super access)
   router.get('/api/tuition/bookings/student', async (req: Request, res: Response) => {
     const auth = await deps.verifyUser(req.headers.authorization);
     if (!auth.valid || !auth.userId) {
@@ -599,9 +612,15 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
     }
 
     try {
-      const bRes = await supaFetch(
-        `/rest/v1/tuition_bookings?student_id=eq.${encodeURIComponent(auth.userId)}&select=*&order=created_at.desc&limit=200`
-      );
+      const viewAll = auth.isAdmin === true && String(req.query.scope ?? '').trim().toLowerCase() === 'all';
+      if (auth.isFallbackProfile && !viewAll) {
+        res.json({ bookings: [] });
+        return;
+      }
+      const queryPath = viewAll
+        ? '/rest/v1/tuition_bookings?select=*&order=created_at.desc&limit=200'
+        : `/rest/v1/tuition_bookings?student_id=eq.${encodeURIComponent(auth.userId)}&select=*&order=created_at.desc&limit=200`;
+      const bRes = await supaFetch(queryPath);
       if (!bRes.ok) {
         res.status(bRes.status).json({ error: 'Unable to load your bookings.' });
         return;
@@ -663,7 +682,7 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
     }
   });
 
-  // 4. GET /api/tuition/bookings/lecturer — Incoming bookings for verified lecturer
+  // 4. GET /api/tuition/bookings/lecturer — Incoming bookings for verified lecturer (or all bookings for Admin)
   router.get('/api/tuition/bookings/lecturer', async (req: Request, res: Response) => {
     const auth = await deps.verifyUser(req.headers.authorization);
     if (!auth.valid || !auth.userId) {
@@ -672,6 +691,64 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
     }
 
     try {
+      if (auth.isAdmin) {
+        const bRes = await supaFetch(
+          '/rest/v1/tuition_bookings?select=*&order=created_at.desc&limit=200'
+        );
+        if (!bRes.ok) {
+          res.status(bRes.status).json({ error: 'Unable to load incoming bookings.' });
+          return;
+        }
+        const rows = (await bRes.json()) as Array<Record<string, unknown>>;
+        const studentIds = Array.from(new Set(rows.map((r) => String(r.student_id ?? '')).filter(Boolean)));
+        const [paymentMap, studentRes] = await Promise.all([
+          fetchBookingPaymentsMap(rows.map((r) => String(r.id ?? ''))),
+          studentIds.length > 0
+            ? supaFetch(
+                `/rest/v1/profiles?id=in.(${studentIds.map((id) => encodeURIComponent(id)).join(',')})&select=id,full_name,username,correspondence_email,phone_number`
+              )
+            : Promise.resolve(null),
+        ]);
+
+        const studentMap = new Map<string, Record<string, unknown>>();
+        if (studentRes && studentRes.ok) {
+          const sRows = (await studentRes.json()) as Array<Record<string, unknown>>;
+          for (const sr of sRows) {
+            studentMap.set(String(sr.id), sr);
+          }
+        }
+
+        const enriched = rows.map((row) => {
+          const id = String(row.id ?? '');
+          const pay = paymentMap.get(id);
+          const payMeta = (pay?.metadata && typeof pay.metadata === 'object' ? pay.metadata : {}) as Record<string, unknown>;
+          const status = normalizeTuitionBookingStatus(row.status, pay?.verification_status ?? pay?.status);
+          const st = studentMap.get(String(row.student_id ?? ''));
+
+          return {
+            ...row,
+            status,
+            topic_note: (row.topic_note ?? payMeta.topic_note ?? null) ? String(row.topic_note ?? payMeta.topic_note) : null,
+            payment_reference: (row.payment_reference ?? pay?.reference_code ?? null)
+              ? String(row.payment_reference ?? pay?.reference_code)
+              : null,
+            payment_status: pay ? String(pay.verification_status ?? pay.status ?? 'pending') : null,
+            student: st
+              ? {
+                  id: String(st.id),
+                  full_name: st.full_name ? String(st.full_name) : null,
+                  username: String(st.username ?? ''),
+                  correspondence_email: st.correspondence_email ? String(st.correspondence_email) : null,
+                  phone_number: st.phone_number ? String(st.phone_number) : null,
+                }
+              : null,
+          };
+        });
+
+        res.json({ bookings: enriched, requiresVerification: false });
+        return;
+      }
+
       const [meRow, bRes] = await Promise.all([
         fetchProfileById(auth.userId),
         supaFetch(
@@ -784,11 +861,13 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
     }
 
     try {
-      const meRow = await fetchProfileById(auth.userId);
-      const meMeta = await fetchAuthMeta(auth.userId);
-      if (!meRow || !buildPublicLecturer(meRow, meMeta).is_verified_lecturer) {
-        res.status(403).json({ error: 'Verified lecturer approval required.' });
-        return;
+      if (!auth.isAdmin) {
+        const meRow = await fetchProfileById(auth.userId);
+        const meMeta = await fetchAuthMeta(auth.userId);
+        if (!meRow || !buildPublicLecturer(meRow, meMeta).is_verified_lecturer) {
+          res.status(403).json({ error: 'Verified lecturer approval required.' });
+          return;
+        }
       }
 
       const existingRes = await supaFetch(
@@ -802,7 +881,7 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
         res.status(404).json({ error: 'Booking not found.' });
         return;
       }
-      if (String(booking.lecturer_id ?? '') !== auth.userId) {
+      if (!auth.isAdmin && String(booking.lecturer_id ?? '') !== auth.userId) {
         res.status(403).json({ error: 'You can only respond to your own bookings.' });
         return;
       }

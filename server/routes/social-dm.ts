@@ -524,6 +524,13 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  if (caller.isFallbackProfile) {
+    res.status(503).json({
+      error:
+        'Admin Portal messaging requires SUPABASE_SERVICE_ROLE_KEY on the server, or sign in with your personal admin account.',
+    });
+    return;
+  }
   const userId = caller.userId;
 
   const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
@@ -957,5 +964,922 @@ router.get('/api/social/directory', async (req: Request, res: Response) => {
     });
   }
 });
+
+// ============================================================================
+// Social Hub, Study Groups, Study Rooms & Comments Server Proxies
+// Allows Admin Portal (HMAC token) & authenticated users to perform all
+// Social Hub actions cleanly without client-side PostgREST RLS failures.
+// ============================================================================
+
+const ALLOWED_SOCIAL_UPLOAD_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'text/plain',
+]);
+
+function getSocialDb(req: Request, isAdmin: boolean): SupabaseClient {
+  if (SUPABASE_SERVICE_ROLE_KEY || isAdmin) {
+    return supabaseAdmin;
+  }
+  return createScopedSupabaseClient(req.headers.authorization);
+}
+
+router.get('/api/social/posts', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const limitRaw = Number(req.query.limit ?? 25);
+  const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(100, Math.floor(limitRaw))) : 25;
+  const beforeCreatedAt =
+    typeof req.query.beforeCreatedAt === 'string' && req.query.beforeCreatedAt.trim()
+      ? req.query.beforeCreatedAt.trim()
+      : null;
+
+  const db = getSocialDb(req, caller.isAdmin);
+  try {
+    let query = db
+      .from('social_posts')
+      .select(
+        'id, author_id, course_code, group_id, post_type, body, shared_url, contact_handle_or_note, attachment_url, attachment_name, attachment_type, created_at'
+      )
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (beforeCreatedAt) {
+      query = query.lt('created_at', beforeCreatedAt);
+    }
+
+    let { data, error } = await query;
+    if (error && isMissingRelationOrColumnError(error)) {
+      let fbQuery = db
+        .from('social_posts')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(limit);
+      if (beforeCreatedAt) fbQuery = fbQuery.lt('created_at', beforeCreatedAt);
+      const fb = await fbQuery;
+      data = fb.data as typeof data;
+      error = fb.error;
+    }
+
+    if (error) {
+      res.status(500).json({ error: `Failed to load social feed: ${error.message}` });
+      return;
+    }
+
+    const rawPosts = (data ?? []) as Array<Record<string, unknown>>;
+    const posts = rawPosts.map((p) => ({
+      id: String(p.id),
+      user_id: String(p.author_id || p.user_id || ''),
+      course_code: p.course_code ? String(p.course_code) : null,
+      group_id: p.group_id ? String(p.group_id) : null,
+      post_type: String(p.post_type || 'discussion'),
+      body: String(p.body || ''),
+      shared_url: p.shared_url ? String(p.shared_url) : null,
+      contact_handle_or_note: p.contact_handle_or_note ? String(p.contact_handle_or_note) : null,
+      attachment_url: p.attachment_url ? String(p.attachment_url) : null,
+      attachment_name: p.attachment_name ? String(p.attachment_name) : null,
+      attachment_type: p.attachment_type ? String(p.attachment_type) : null,
+      created_at: p.created_at ? String(p.created_at) : null,
+    }));
+
+    const authorIds = Array.from(new Set(posts.map((p) => p.user_id).filter(isUuid)));
+    const postIds = Array.from(new Set(posts.map((p) => p.id).filter(Boolean)));
+
+    const [profilesRes, reactionsRes] = await Promise.all([
+      authorIds.length > 0
+        ? db
+            .from('profiles')
+            .select('id, username, full_name, role, institution_name, lecturer_verified, verification_status')
+            .in('id', authorIds)
+        : Promise.resolve({ data: [], error: null }),
+      postIds.length > 0
+        ? db
+            .from('social_post_reactions')
+            .select('id, post_id, user_id, reaction_type')
+            .in('post_id', postIds)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
+    const profileMap = new Map(
+      ((profilesRes.data ?? []) as Array<Record<string, unknown>>).map((p) => [String(p.id), p])
+    );
+    const reactionsMap = new Map<
+      string,
+      Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>
+    >();
+    for (const r of (reactionsRes.data ?? []) as Array<{
+      id: string;
+      post_id: string;
+      user_id: string;
+      reaction_type: string;
+    }>) {
+      const list = reactionsMap.get(r.post_id) ?? [];
+      list.push(r);
+      reactionsMap.set(r.post_id, list);
+    }
+
+    res.json({
+      posts: posts.map((post) => ({
+        ...post,
+        author: profileMap.get(post.user_id) ?? null,
+        reactions: reactionsMap.get(post.id) ?? [],
+      })),
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to load social posts.',
+    });
+  }
+});
+
+router.post('/api/social/posts', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (caller.isFallbackProfile) {
+    res.status(503).json({
+      error: 'Social writes for Admin Portal require SUPABASE_SERVICE_ROLE_KEY or a personal admin account.',
+    });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const text = typeof body.body === 'string' ? body.body.trim() : '';
+  if (!text || text.length > 4000) {
+    res.status(400).json({ error: 'Post content is required (max 4,000 characters).' });
+    return;
+  }
+  const sharedUrl = typeof body.sharedUrl === 'string' && body.sharedUrl.trim() ? body.sharedUrl.trim() : null;
+  if (sharedUrl && !isValidHttpUrl(sharedUrl)) {
+    res.status(400).json({ error: 'Shared link must be a valid https:// or http:// URL.' });
+    return;
+  }
+
+  const db = getSocialDb(req, caller.isAdmin);
+  try {
+    const insertPayload = {
+      author_id: caller.userId,
+      body: text,
+      post_type: typeof body.postType === 'string' && body.postType.trim() ? body.postType.trim() : 'discussion',
+      course_code:
+        typeof body.courseCode === 'string' && body.courseCode.trim()
+          ? body.courseCode.trim().toUpperCase().slice(0, 40)
+          : null,
+      group_id: typeof body.groupId === 'string' && body.groupId.trim() ? body.groupId.trim() : null,
+      shared_url: sharedUrl,
+      contact_handle_or_note:
+        typeof body.contactHandleOrNote === 'string' && body.contactHandleOrNote.trim()
+          ? body.contactHandleOrNote.trim().slice(0, 500)
+          : null,
+      attachment_url:
+        typeof body.attachmentUrl === 'string' && isValidHttpUrl(body.attachmentUrl)
+          ? body.attachmentUrl.trim()
+          : null,
+      attachment_name:
+        typeof body.attachmentName === 'string' && body.attachmentName.trim()
+          ? body.attachmentName.trim().slice(0, 200)
+          : null,
+      attachment_type:
+        typeof body.attachmentType === 'string' && body.attachmentType.trim()
+          ? body.attachmentType.trim().slice(0, 120)
+          : null,
+    };
+
+    const { data, error } = await db
+      .from('social_posts')
+      .insert(insertPayload)
+      .select(
+        'id, author_id, course_code, group_id, post_type, body, shared_url, contact_handle_or_note, attachment_url, attachment_name, attachment_type, created_at'
+      )
+      .single();
+
+    if (error || !data) {
+      res.status(400).json({ error: error?.message || 'Unable to publish social post.' });
+      return;
+    }
+
+    const raw = data as Record<string, unknown>;
+    const { data: authorProfile } = await db
+      .from('profiles')
+      .select('id, username, full_name, role, institution_name, lecturer_verified, verification_status')
+      .eq('id', caller.userId)
+      .maybeSingle();
+
+    res.status(201).json({
+      post: {
+        id: String(raw.id),
+        user_id: String(raw.author_id || caller.userId),
+        course_code: raw.course_code ? String(raw.course_code) : null,
+        group_id: raw.group_id ? String(raw.group_id) : null,
+        post_type: String(raw.post_type || 'discussion'),
+        body: String(raw.body || text),
+        shared_url: raw.shared_url ? String(raw.shared_url) : null,
+        contact_handle_or_note: raw.contact_handle_or_note ? String(raw.contact_handle_or_note) : null,
+        attachment_url: raw.attachment_url ? String(raw.attachment_url) : null,
+        attachment_name: raw.attachment_name ? String(raw.attachment_name) : null,
+        attachment_type: raw.attachment_type ? String(raw.attachment_type) : null,
+        created_at: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
+        reactions: [],
+        author: authorProfile ?? null,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to publish social post.',
+    });
+  }
+});
+
+router.post('/api/social/reactions/toggle', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (caller.isFallbackProfile) {
+    res.status(503).json({
+      error: 'Reactions require SUPABASE_SERVICE_ROLE_KEY or a personal admin account.',
+    });
+    return;
+  }
+
+  const postId = typeof req.body?.postId === 'string' ? req.body.postId.trim() : '';
+  const reactionType =
+    typeof req.body?.reactionType === 'string' ? req.body.reactionType.trim().slice(0, 40) : '';
+  if (!postId || !reactionType) {
+    res.status(400).json({ error: 'postId and reactionType are required.' });
+    return;
+  }
+
+  const db = getSocialDb(req, caller.isAdmin);
+  try {
+    const { data: existing, error: findErr } = await db
+      .from('social_post_reactions')
+      .select('id')
+      .eq('post_id', postId)
+      .eq('user_id', caller.userId)
+      .eq('reaction_type', reactionType)
+      .maybeSingle();
+    if (findErr) {
+      res.status(400).json({ error: findErr.message });
+      return;
+    }
+
+    if (existing) {
+      const { error: delErr } = await db.from('social_post_reactions').delete().eq('id', existing.id);
+      if (delErr) {
+        res.status(400).json({ error: delErr.message });
+        return;
+      }
+    } else {
+      const { error: insErr } = await db.from('social_post_reactions').insert({
+        post_id: postId,
+        user_id: caller.userId,
+        reaction_type: reactionType,
+      });
+      if (insErr) {
+        res.status(400).json({ error: insErr.message });
+        return;
+      }
+    }
+
+    const { data: allReactions, error: fetchErr } = await db
+      .from('social_post_reactions')
+      .select('id, post_id, user_id, reaction_type')
+      .eq('post_id', postId);
+    if (fetchErr) {
+      res.status(400).json({ error: fetchErr.message });
+      return;
+    }
+    res.json({ reactions: allReactions ?? [] });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to toggle reaction.' });
+  }
+});
+
+router.get('/api/social/comments', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const postId = typeof req.query.postId === 'string' ? req.query.postId.trim() : '';
+  if (!postId) {
+    res.json({ comments: [] });
+    return;
+  }
+
+  const db = getSocialDb(req, caller.isAdmin);
+  try {
+    const { data, error } = await db
+      .from('social_comments')
+      .select('id, post_id, author_id, body, created_at')
+      .eq('post_id', postId)
+      .order('created_at', { ascending: true })
+      .limit(100);
+    if (error) {
+      res.status(500).json({ error: `Failed to load comments: ${error.message}` });
+      return;
+    }
+
+    const rawComments = (data ?? []) as Array<Record<string, unknown>>;
+    const authorIds = Array.from(
+      new Set(rawComments.map((c) => String(c.author_id || c.user_id || '')).filter(isUuid))
+    );
+    const { data: profiles } =
+      authorIds.length > 0
+        ? await db.from('profiles').select('id, username, full_name, role').in('id', authorIds)
+        : { data: [] };
+    const profileMap = new Map(
+      ((profiles ?? []) as Array<Record<string, unknown>>).map((p) => [String(p.id), p])
+    );
+
+    res.json({
+      comments: rawComments.map((c) => {
+        const uid = String(c.author_id || c.user_id || '');
+        return {
+          id: String(c.id),
+          post_id: String(c.post_id),
+          user_id: uid,
+          body: String(c.body || ''),
+          created_at: c.created_at ? String(c.created_at) : null,
+          author: profileMap.get(uid) ?? null,
+        };
+      }),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load comments.' });
+  }
+});
+
+router.post('/api/social/comments', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (caller.isFallbackProfile) {
+    res.status(503).json({
+      error: 'Comments require SUPABASE_SERVICE_ROLE_KEY or a personal admin account.',
+    });
+    return;
+  }
+
+  const postId = typeof req.body?.postId === 'string' ? req.body.postId.trim() : '';
+  const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
+  if (!postId || !body || body.length > 2000) {
+    res.status(400).json({ error: 'postId and a valid comment body are required.' });
+    return;
+  }
+
+  const db = getSocialDb(req, caller.isAdmin);
+  try {
+    const { data, error } = await db
+      .from('social_comments')
+      .insert({
+        post_id: postId,
+        author_id: caller.userId,
+        body,
+      })
+      .select('id, post_id, author_id, body, created_at')
+      .single();
+    if (error || !data) {
+      res.status(400).json({ error: error?.message || 'Unable to post comment.' });
+      return;
+    }
+
+    const { data: authorProfile } = await db
+      .from('profiles')
+      .select('id, username, full_name, role')
+      .eq('id', caller.userId)
+      .maybeSingle();
+
+    const raw = data as Record<string, unknown>;
+    res.status(201).json({
+      comment: {
+        id: String(raw.id),
+        post_id: String(raw.post_id),
+        user_id: String(raw.author_id || caller.userId),
+        body: String(raw.body || body),
+        created_at: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
+        author: authorProfile ?? null,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to post comment.' });
+  }
+});
+
+router.delete('/api/social/comments/:id', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const commentId = String(req.params.id ?? '').trim();
+  if (!commentId) {
+    res.status(400).json({ error: 'Invalid comment ID.' });
+    return;
+  }
+
+  const db = getSocialDb(req, caller.isAdmin);
+  try {
+    const { data: existing } = await db
+      .from('social_comments')
+      .select('id, author_id')
+      .eq('id', commentId)
+      .maybeSingle();
+    if (!existing) {
+      res.status(404).json({ error: 'Comment not found.' });
+      return;
+    }
+    if (!caller.isAdmin && existing.author_id !== caller.userId) {
+      res.status(403).json({ error: 'You can only delete your own comments.' });
+      return;
+    }
+
+    const { error } = await db.from('social_comments').delete().eq('id', commentId);
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete comment.' });
+  }
+});
+
+router.get('/api/social/groups', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const db = getSocialDb(req, caller.isAdmin);
+  try {
+    const [groupRes, allMembersRes] = await Promise.all([
+      db
+        .from('study_groups')
+        .select('id, name, course_code, description, meeting_link_or_note, created_by, created_at')
+        .order('created_at', { ascending: false }),
+      db.from('study_group_members').select('id, group_id, user_id, role_in_group, joined_at'),
+    ]);
+
+    if (groupRes.error) {
+      res.status(500).json({ error: `Failed to load study groups: ${groupRes.error.message}` });
+      return;
+    }
+
+    const memberCounts = new Map<string, number>();
+    const myMemberships = new Map<string, string>();
+    for (const m of (allMembersRes.data ?? []) as Array<{
+      group_id: string;
+      user_id: string;
+      role_in_group?: string | null;
+    }>) {
+      memberCounts.set(m.group_id, (memberCounts.get(m.group_id) ?? 0) + 1);
+      if (m.user_id === caller.userId) {
+        myMemberships.set(m.group_id, m.role_in_group || 'member');
+      }
+    }
+
+    const groups = ((groupRes.data ?? []) as Array<Record<string, unknown>>).map((g) => {
+      const id = String(g.id);
+      const myRole = myMemberships.get(id) ?? null;
+      return {
+        ...g,
+        id,
+        member_count: memberCounts.get(id) ?? 1,
+        is_member: Boolean(myRole),
+        my_role: myRole,
+      };
+    });
+
+    res.json({ groups });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load study groups.' });
+  }
+});
+
+router.post('/api/social/groups', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (caller.isFallbackProfile) {
+    res.status(503).json({
+      error: 'Creating study groups requires SUPABASE_SERVICE_ROLE_KEY or a personal admin account.',
+    });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const description = typeof body.description === 'string' ? body.description.trim() : '';
+  if (!name || name.length > 140) {
+    res.status(400).json({ error: 'Study group name is required.' });
+    return;
+  }
+  const normalizedCourseCode = (
+    (typeof body.courseCode === 'string' ? body.courseCode.trim() : '') ||
+    (typeof body.subject === 'string' ? body.subject.trim() : '') ||
+    'GENERAL'
+  )
+    .toUpperCase()
+    .slice(0, 40);
+
+  const db = getSocialDb(req, true);
+  try {
+    const { data: groupData, error: groupError } = await db
+      .from('study_groups')
+      .insert({
+        name,
+        course_code: normalizedCourseCode,
+        description,
+        meeting_link_or_note:
+          typeof body.meetingLinkOrNote === 'string' && body.meetingLinkOrNote.trim()
+            ? body.meetingLinkOrNote.trim().slice(0, 500)
+            : null,
+        created_by: caller.userId,
+      })
+      .select('id, name, course_code, description, meeting_link_or_note, created_by, created_at')
+      .single();
+
+    if (groupError || !groupData) {
+      res.status(400).json({ error: groupError?.message || 'Unable to create study group.' });
+      return;
+    }
+
+    const groupId = String((groupData as { id: string }).id);
+    const { error: memberError } = await db.from('study_group_members').upsert(
+      {
+        group_id: groupId,
+        user_id: caller.userId,
+        role_in_group: 'host',
+      },
+      { onConflict: 'group_id,user_id' }
+    );
+    if (memberError && memberError.code !== '23505') {
+      res.status(400).json({ error: memberError.message || 'Unable to register group host.' });
+      return;
+    }
+
+    res.status(201).json({
+      group: {
+        ...groupData,
+        member_count: 1,
+        is_member: true,
+        my_role: 'host',
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to create study group.' });
+  }
+});
+
+router.post('/api/social/groups/:id/join', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (caller.isFallbackProfile) {
+    res.status(503).json({
+      error: 'Joining study groups requires SUPABASE_SERVICE_ROLE_KEY or a personal admin account.',
+    });
+    return;
+  }
+
+  const groupId = String(req.params.id ?? '').trim();
+  if (!groupId) {
+    res.status(400).json({ error: 'Invalid group ID.' });
+    return;
+  }
+
+  const db = getSocialDb(req, true);
+  try {
+    const { error } = await db.from('study_group_members').insert({
+      group_id: groupId,
+      user_id: caller.userId,
+      role_in_group: 'member',
+    });
+    if (error && error.code !== '23505') {
+      res.status(400).json({ error: error.message || 'Unable to join study group.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to join study group.' });
+  }
+});
+
+router.post('/api/social/groups/:id/leave', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const groupId = String(req.params.id ?? '').trim();
+  if (!groupId) {
+    res.status(400).json({ error: 'Invalid group ID.' });
+    return;
+  }
+
+  const db = getSocialDb(req, true);
+  try {
+    const { error } = await db
+      .from('study_group_members')
+      .delete()
+      .eq('group_id', groupId)
+      .eq('user_id', caller.userId);
+    if (error) {
+      res.status(400).json({ error: error.message || 'Unable to leave study group.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to leave study group.' });
+  }
+});
+
+router.get('/api/social/rooms', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const db = getSocialDb(req, caller.isAdmin);
+  try {
+    let roomsRes = await db
+      .from('study_rooms')
+      .select(
+        'id, host_id, room_name, topic, participants_count, max_participants, status, scheduled_time, created_at, is_demo'
+      )
+      .in('status', ['live', 'scheduled'])
+      .neq('is_demo', true)
+      .order('created_at', { ascending: false });
+
+    if (roomsRes.error && isMissingRelationOrColumnError(roomsRes.error)) {
+      roomsRes = (await db
+        .from('study_rooms')
+        .select(
+          'id, host_id, room_name, topic, participants_count, max_participants, status, scheduled_time, created_at'
+        )
+        .in('status', ['live', 'scheduled'])
+        .order('created_at', { ascending: false })) as typeof roomsRes;
+    }
+
+    const battlesRes = await db
+      .from('study_battles')
+      .select(
+        'id, host_id, title, topic, participants_count, max_participants, status, scheduled_time, created_at, is_demo'
+      )
+      .in('status', ['live', 'scheduled'])
+      .neq('is_demo', true)
+      .order('created_at', { ascending: false });
+
+    const roomsMissing = Boolean(roomsRes.error && isMissingRelationOrColumnError(roomsRes.error));
+    const battlesMissing = Boolean(battlesRes.error && isMissingRelationOrColumnError(battlesRes.error));
+    if (roomsMissing && battlesMissing) {
+      res.json({ rooms: [], tableReady: false });
+      return;
+    }
+
+    const rawRooms: Array<{
+      id: string;
+      host_id: string;
+      room_name: string;
+      topic: string;
+      participants_count: number;
+      max_participants: number;
+      status: string;
+      scheduled_time: string | null;
+      created_at: string;
+    }> = [];
+
+    for (const r of (roomsRes.data ?? []) as Array<Record<string, unknown>>) {
+      if (r.is_demo === true) continue;
+      rawRooms.push({
+        id: String(r.id),
+        host_id: String(r.host_id),
+        room_name: String(r.room_name),
+        topic: String(r.topic || 'General Studies'),
+        participants_count: Number(r.participants_count) || 1,
+        max_participants: Number(r.max_participants) || 10,
+        status: String(r.status || 'live'),
+        scheduled_time: r.scheduled_time ? String(r.scheduled_time) : null,
+        created_at: String(r.created_at),
+      });
+    }
+
+    const seenIds = new Set(rawRooms.map((r) => r.id));
+    for (const b of (battlesRes.data ?? []) as Array<Record<string, unknown>>) {
+      if (b.is_demo === true || seenIds.has(String(b.id))) continue;
+      rawRooms.push({
+        id: String(b.id),
+        host_id: String(b.host_id),
+        room_name: String(b.title),
+        topic: String(b.topic || 'General Studies'),
+        participants_count: Number(b.participants_count) || 1,
+        max_participants: Number(b.max_participants) || 10,
+        status: String(b.status || 'live'),
+        scheduled_time: b.scheduled_time ? String(b.scheduled_time) : null,
+        created_at: String(b.created_at),
+      });
+    }
+
+    const hostIds = Array.from(new Set(rawRooms.map((r) => r.host_id).filter(isUuid)));
+    const hostMap = new Map<string, string>();
+    if (hostIds.length > 0) {
+      const { data: hosts } = await db
+        .from('profiles')
+        .select('id, full_name, username')
+        .in('id', hostIds);
+      for (const h of (hosts ?? []) as Array<{
+        id: string;
+        full_name?: string | null;
+        username?: string | null;
+      }>) {
+        hostMap.set(h.id, h.full_name || h.username || 'My Scholar Member');
+      }
+    }
+
+    res.json({
+      tableReady: true,
+      rooms: rawRooms
+        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+        .map((r) => ({
+          ...r,
+          host_name: hostMap.get(r.host_id) || 'My Scholar Member',
+        })),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load study rooms.' });
+  }
+});
+
+router.post('/api/social/rooms', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (caller.isFallbackProfile) {
+    res.status(503).json({
+      error: 'Creating study rooms requires SUPABASE_SERVICE_ROLE_KEY or a personal admin account.',
+    });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const roomName = typeof body.roomName === 'string' ? body.roomName.trim() : '';
+  const topic = typeof body.topic === 'string' ? body.topic.trim() : 'General Studies';
+  if (!roomName || roomName.length > 120) {
+    res.status(400).json({ error: 'Study room name is required.' });
+    return;
+  }
+  const maxParticipants = Math.min(100, Math.max(2, Number(body.maxParticipants) || 10));
+  const status = body.status === 'scheduled' ? 'scheduled' : 'live';
+  const scheduledTime =
+    typeof body.scheduledTime === 'string' && body.scheduledTime.trim() ? body.scheduledTime.trim() : null;
+
+  const db = getSocialDb(req, true);
+  try {
+    const { data, error } = await db
+      .from('study_rooms')
+      .insert({
+        host_id: caller.userId,
+        room_name: roomName,
+        topic: topic || 'General Studies',
+        max_participants: maxParticipants,
+        participants_count: 1,
+        status,
+        scheduled_time: scheduledTime,
+      })
+      .select(
+        'id, host_id, room_name, topic, participants_count, max_participants, status, scheduled_time, created_at'
+      )
+      .single();
+
+    if (error || !data) {
+      res.status(400).json({ error: error?.message || 'Unable to create study room.' });
+      return;
+    }
+
+    res.status(201).json({
+      room: {
+        ...data,
+        host_name: caller.displayName || 'MyScholar Administrator',
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to create study room.' });
+  }
+});
+
+router.delete('/api/social/rooms/:id', async (req: Request, res: Response): Promise<void> => {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const roomId = String(req.params.id ?? '').trim();
+  if (!roomId) {
+    res.status(400).json({ error: 'Invalid study room ID.' });
+    return;
+  }
+
+  const db = getSocialDb(req, caller.isAdmin);
+  try {
+    const { data: existing } = await db
+      .from('study_rooms')
+      .select('id, host_id')
+      .eq('id', roomId)
+      .maybeSingle();
+
+    if (!existing) {
+      res.status(404).json({ error: 'Study room not found.' });
+      return;
+    }
+    if (!caller.isAdmin && existing.host_id !== caller.userId) {
+      res.status(403).json({ error: 'Only the host or an admin can close this study room.' });
+      return;
+    }
+
+    const { error } = await db.from('study_rooms').delete().eq('id', roomId);
+    if (error) {
+      res.status(400).json({ error: error.message || 'Unable to close study room.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to close study room.' });
+  }
+});
+
+router.post(
+  '/api/social/upload',
+  express.raw({ type: '*/*', limit: '15mb' }),
+  async (req: Request, res: Response): Promise<void> => {
+    const caller = await resolveDmCaller(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const rawName = String(req.headers['x-file-name'] ?? 'attachment').trim();
+    const contentType =
+      String(req.headers['content-type'] ?? 'application/octet-stream').split(';')[0].trim().toLowerCase() ||
+      'application/octet-stream';
+    if (!ALLOWED_SOCIAL_UPLOAD_MIMES.has(contentType)) {
+      res.status(400).json({ error: `Unsupported file type "${contentType}".` });
+      return;
+    }
+
+    const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (buffer.length === 0 || buffer.length > 15 * 1024 * 1024) {
+      res.status(400).json({ error: 'File must be between 1 byte and 15 MB.' });
+      return;
+    }
+
+    const safeName = sanitizeFileName(rawName);
+    const objectPath = `${caller.userId}/${Date.now()}_${safeName}`;
+    const db = getSocialDb(req, true);
+    const uploadRes = await db.storage.from('social-hub-files').upload(objectPath, buffer, {
+      contentType,
+      upsert: false,
+    });
+    if (uploadRes.error) {
+      res.status(400).json({ error: uploadRes.error.message });
+      return;
+    }
+    const { data: pubData } = db.storage.from('social-hub-files').getPublicUrl(objectPath);
+    res.status(201).json({
+      url: pubData?.publicUrl || '',
+      name: rawName,
+      type: contentType,
+    });
+  }
+);
 
 export default router;

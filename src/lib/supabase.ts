@@ -5394,6 +5394,49 @@ export function clearFlaggedSocialPost(postId: string): FlaggedSocialPostReport[
   return next;
 }
 
+function isRlsOrPermissionError(
+  err: { code?: string; status?: number; message?: string; details?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  if (err.code === '42501' || err.status === 401 || err.status === 403) return true;
+  const combined = `${err.message ?? ''} ${err.details ?? ''}`.toLowerCase();
+  return (
+    combined.includes('row-level security') ||
+    combined.includes('permission denied') ||
+    combined.includes('unauthorized') ||
+    combined.includes('jwt')
+  );
+}
+
+async function shouldPreferSocialServerProxy(userId?: string | null): Promise<boolean> {
+  if (userId === ADMIN_SESSION_PROFILE_ID) return true;
+  const adminTok = getEffectiveAdminSessionToken();
+  if (!adminTok) return false;
+  const userTok = await getSupabaseUserAccessToken().catch(() => null);
+  return !userTok;
+}
+
+async function socialProxyJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = await getSupabaseAccessToken();
+  if (!token) {
+    throw new Error('Authentication required.');
+  }
+  const headers = new Headers(init.headers ?? {});
+  headers.set('Authorization', `Bearer ${token}`);
+  if (init.body && typeof init.body === 'string' && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await fetch(path, {
+    ...init,
+    headers,
+  });
+  const payload = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) {
+    throw new Error(payload?.error || `Request failed (${res.status}).`);
+  }
+  return payload;
+}
+
 export async function fetchSocialPosts(options?: {
   limit?: number;
   beforeCreatedAt?: string | null;
@@ -5402,6 +5445,15 @@ export async function fetchSocialPosts(options?: {
     typeof options?.limit === 'number' && Number.isFinite(options.limit)
       ? Math.max(1, Math.min(100, Math.floor(options.limit)))
       : 25;
+
+  if (await shouldPreferSocialServerProxy()) {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (options?.beforeCreatedAt) qs.set('beforeCreatedAt', options.beforeCreatedAt);
+    const payload = await socialProxyJson<{ posts?: SocialPost[] }>(`/api/social/posts?${qs.toString()}`);
+    if (Array.isArray(payload.posts)) {
+      return payload.posts;
+    }
+  }
 
   let data: unknown[] | null = null;
   let error: { message?: string; code?: string; status?: number; details?: string; hint?: string } | null = null;
@@ -5431,6 +5483,19 @@ export async function fetchSocialPosts(options?: {
     const msg = `${res.error.message ?? ''} ${res.error.details ?? ''}`;
     if (!/column|schema cache|42703|PGRST204/i.test(msg)) {
       break;
+    }
+  }
+
+  if ((error && isRlsOrPermissionError(error)) || ((error || !data || data.length === 0) && getEffectiveAdminSessionToken())) {
+    try {
+      const qs = new URLSearchParams({ limit: String(limit) });
+      if (options?.beforeCreatedAt) qs.set('beforeCreatedAt', options.beforeCreatedAt);
+      const payload = await socialProxyJson<{ posts?: SocialPost[] }>(`/api/social/posts?${qs.toString()}`);
+      if (Array.isArray(payload.posts)) {
+        return payload.posts;
+      }
+    } catch {
+      // Fall through to legacy overview or error handling
     }
   }
 
@@ -5520,6 +5585,16 @@ export async function toggleSocialPostReaction(params: {
   userId: string;
   reactionType: string;
 }): Promise<Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>> {
+  if (await shouldPreferSocialServerProxy(params.userId)) {
+    const payload = await socialProxyJson<{
+      reactions: Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>;
+    }>('/api/social/reactions/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ postId: params.postId, reactionType: params.reactionType }),
+    });
+    return payload.reactions ?? [];
+  }
+
   const { data: existing, error: findError } = await supabase
     .from('social_post_reactions')
     .select('id')
@@ -5529,6 +5604,15 @@ export async function toggleSocialPostReaction(params: {
     .maybeSingle();
 
   if (findError) {
+    if (isRlsOrPermissionError(findError)) {
+      const payload = await socialProxyJson<{
+        reactions: Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>;
+      }>('/api/social/reactions/toggle', {
+        method: 'POST',
+        body: JSON.stringify({ postId: params.postId, reactionType: params.reactionType }),
+      });
+      return payload.reactions ?? [];
+    }
     logSupabaseError('social_post_reactions', 'select_existing', findError);
     throw new Error(`Unable to update reaction: ${findError.message}`);
   }
@@ -5539,6 +5623,15 @@ export async function toggleSocialPostReaction(params: {
       .delete()
       .eq('id', existing.id);
     if (delError) {
+      if (isRlsOrPermissionError(delError)) {
+        const payload = await socialProxyJson<{
+          reactions: Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>;
+        }>('/api/social/reactions/toggle', {
+          method: 'POST',
+          body: JSON.stringify({ postId: params.postId, reactionType: params.reactionType }),
+        });
+        return payload.reactions ?? [];
+      }
       logSupabaseError('social_post_reactions', 'delete', delError);
       throw new Error(`Unable to remove reaction: ${delError.message}`);
     }
@@ -5551,6 +5644,15 @@ export async function toggleSocialPostReaction(params: {
         reaction_type: params.reactionType,
       });
     if (insError) {
+      if (isRlsOrPermissionError(insError)) {
+        const payload = await socialProxyJson<{
+          reactions: Array<{ id: string; post_id: string; user_id: string; reaction_type: string }>;
+        }>('/api/social/reactions/toggle', {
+          method: 'POST',
+          body: JSON.stringify({ postId: params.postId, reactionType: params.reactionType }),
+        });
+        return payload.reactions ?? [];
+      }
       logSupabaseError('social_post_reactions', 'insert', insError);
       throw new Error(`Unable to add reaction: ${insError.message}`);
     }
@@ -5581,6 +5683,14 @@ export async function createSocialPost(params: {
   attachmentName?: string | null;
   attachmentType?: string | null;
 }): Promise<SocialPost> {
+  if (await shouldPreferSocialServerProxy(params.userId)) {
+    const payload = await socialProxyJson<{ post: SocialPost }>('/api/social/posts', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+    return payload.post;
+  }
+
   const { data, error } = await supabase
     .from('social_posts')
     .insert({
@@ -5601,6 +5711,13 @@ export async function createSocialPost(params: {
     .single();
 
   if (error || !data) {
+    if (error && isRlsOrPermissionError(error)) {
+      const payload = await socialProxyJson<{ post: SocialPost }>('/api/social/posts', {
+        method: 'POST',
+        body: JSON.stringify(params),
+      });
+      return payload.post;
+    }
     throw new Error(error?.message || 'Unable to publish social post.');
   }
 
@@ -5637,10 +5754,38 @@ export async function uploadSocialHubFile(
   file: File,
   userId: string
 ): Promise<{ url: string; name: string; type: string }> {
+  const contentType = resolveUploadContentType(file);
+  if (await shouldPreferSocialServerProxy(userId)) {
+    const token = await getSupabaseAccessToken();
+    if (!token) throw new Error('Authentication required.');
+    const res = await fetch('/api/social/upload', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': contentType,
+        'x-file-name': file.name,
+      },
+      body: file,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      url?: string;
+      name?: string;
+      type?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.url) {
+      throw new Error(data.error || 'Unable to upload attachment.');
+    }
+    return {
+      url: data.url,
+      name: data.name || file.name,
+      type: data.type || contentType,
+    };
+  }
+
   const bucket = 'social-hub-files';
   const sanitizedName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_');
   const storagePath = `${userId}/${Date.now()}_${sanitizedName}`;
-  const contentType = resolveUploadContentType(file);
   const { publicUrl } = await uploadObjectWithRlsFallback({
     bucket,
     storagePath,
@@ -5683,6 +5828,15 @@ export async function fetchSocialComments(
     }
   }
 
+  if (await shouldPreferSocialServerProxy()) {
+    const payload = await socialProxyJson<{ comments?: SocialComment[] }>(
+      `/api/social/comments?postId=${encodeURIComponent(cleanPostId)}`
+    );
+    const comments = payload.comments ?? [];
+    socialCommentsCache.set(cleanPostId, { comments, cachedAt: Date.now() });
+    return comments;
+  }
+
   const { data, error } = await supabase
     .from('social_comments')
     .select('id, post_id, author_id, body, created_at')
@@ -5691,6 +5845,14 @@ export async function fetchSocialComments(
     .limit(100);
 
   if (error) {
+    if (isRlsOrPermissionError(error)) {
+      const payload = await socialProxyJson<{ comments?: SocialComment[] }>(
+        `/api/social/comments?postId=${encodeURIComponent(cleanPostId)}`
+      );
+      const comments = payload.comments ?? [];
+      socialCommentsCache.set(cleanPostId, { comments, cachedAt: Date.now() });
+      return comments;
+    }
     logSupabaseError('social_comments', 'select', error);
     throw new Error(`Failed to load comments: ${error.message}`);
   }
@@ -5747,6 +5909,21 @@ export async function createSocialComment(params: {
   userId: string;
   body: string;
 }): Promise<SocialComment> {
+  if (await shouldPreferSocialServerProxy(params.userId)) {
+    const payload = await socialProxyJson<{ comment: SocialComment }>('/api/social/comments', {
+      method: 'POST',
+      body: JSON.stringify({ postId: params.postId, body: params.body }),
+    });
+    const existingCached = socialCommentsCache.get(params.postId);
+    if (existingCached) {
+      socialCommentsCache.set(params.postId, {
+        comments: [...existingCached.comments, payload.comment],
+        cachedAt: Date.now(),
+      });
+    }
+    return payload.comment;
+  }
+
   const { data, error } = await supabase
     .from('social_comments')
     .insert({
@@ -5758,6 +5935,13 @@ export async function createSocialComment(params: {
     .single();
 
   if (error || !data) {
+    if (error && isRlsOrPermissionError(error)) {
+      const payload = await socialProxyJson<{ comment: SocialComment }>('/api/social/comments', {
+        method: 'POST',
+        body: JSON.stringify({ postId: params.postId, body: params.body }),
+      });
+      return payload.comment;
+    }
     throw new Error(error?.message || 'Unable to post comment.');
   }
 
@@ -5807,6 +5991,14 @@ export async function createSocialComment(params: {
 }
 
 export async function deleteSocialComment(commentId: string, userId: string): Promise<void> {
+  if (await shouldPreferSocialServerProxy(userId)) {
+    await socialProxyJson<{ ok: boolean }>(`/api/social/comments/${encodeURIComponent(commentId)}`, {
+      method: 'DELETE',
+    });
+    socialCommentsCache.clear();
+    return;
+  }
+
   const { error } = await supabase
     .from('social_comments')
     .delete()
@@ -5814,6 +6006,13 @@ export async function deleteSocialComment(commentId: string, userId: string): Pr
     .eq('author_id', userId);
 
   if (error) {
+    if (isRlsOrPermissionError(error)) {
+      await socialProxyJson<{ ok: boolean }>(`/api/social/comments/${encodeURIComponent(commentId)}`, {
+        method: 'DELETE',
+      });
+      socialCommentsCache.clear();
+      return;
+    }
     throw new Error(`Failed to delete comment: ${error.message}`);
   }
 
@@ -5822,6 +6021,13 @@ export async function deleteSocialComment(commentId: string, userId: string): Pr
 }
 
 export async function fetchStudyGroups(currentUserId: string): Promise<StudyGroup[]> {
+  if (await shouldPreferSocialServerProxy(currentUserId)) {
+    const payload = await socialProxyJson<{ groups?: StudyGroup[] }>('/api/social/groups');
+    if (Array.isArray(payload.groups)) {
+      return payload.groups;
+    }
+  }
+
   const isSyntheticAdmin = currentUserId === ADMIN_SESSION_PROFILE_ID;
   const [groupRes, memberRes] = await Promise.all([
     supabase
@@ -5835,6 +6041,15 @@ export async function fetchStudyGroups(currentUserId: string): Promise<StudyGrou
           .select('id, group_id, user_id, role_in_group, joined_at')
           .eq('user_id', currentUserId),
   ]);
+
+  if (groupRes.error && isRlsOrPermissionError(groupRes.error)) {
+    try {
+      const payload = await socialProxyJson<{ groups?: StudyGroup[] }>('/api/social/groups');
+      if (Array.isArray(payload.groups)) return payload.groups;
+    } catch {
+      // Fall through to overview or error handling
+    }
+  }
 
   if (groupRes.error || (isSyntheticAdmin && (!groupRes.data || groupRes.data.length === 0))) {
     const adminTok = getEffectiveAdminSessionToken();
@@ -5871,7 +6086,7 @@ export async function fetchStudyGroups(currentUserId: string): Promise<StudyGrou
   const membershipMap = new Map(myMemberships.map((m) => [m.group_id, m]));
 
   const groupIds = groups.map((g) => g.id);
-  let memberCounts = new Map<string, number>();
+  const memberCounts = new Map<string, number>();
 
   if (groupIds.length > 0) {
     const { data: allMembers } = await supabase
@@ -5904,6 +6119,14 @@ export async function createStudyGroup(params: {
   description: string;
   meetingLinkOrNote?: string | null;
 }): Promise<StudyGroup> {
+  if (await shouldPreferSocialServerProxy(params.userId)) {
+    const payload = await socialProxyJson<{ group: StudyGroup }>('/api/social/groups', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+    return payload.group;
+  }
+
   const normalizedCourseCode = (
     params.courseCode?.trim() ||
     params.subject?.trim() ||
@@ -5925,17 +6148,33 @@ export async function createStudyGroup(params: {
     .single();
 
   if (groupError || !groupData) {
+    if (groupError && isRlsOrPermissionError(groupError)) {
+      const payload = await socialProxyJson<{ group: StudyGroup }>('/api/social/groups', {
+        method: 'POST',
+        body: JSON.stringify(params),
+      });
+      return payload.group;
+    }
     throw new Error(groupError?.message || 'Unable to create study group.');
   }
 
   const group = groupData as StudyGroup;
 
-  // Automatically add creator as host in study_group_members
-  await supabase.from('study_group_members').insert({
+  // Automatically add creator as host in study_group_members (fall back to server if RLS denies)
+  const { error: memberError } = await supabase.from('study_group_members').insert({
     group_id: group.id,
     user_id: params.userId,
     role_in_group: 'host',
   });
+  if (memberError && memberError.code !== '23505') {
+    if (isRlsOrPermissionError(memberError)) {
+      await socialProxyJson<{ ok: boolean }>(`/api/social/groups/${encodeURIComponent(group.id)}/join`, {
+        method: 'POST',
+      }).catch(() => undefined);
+    } else {
+      throw new Error(memberError.message || 'Unable to join created study group.');
+    }
+  }
 
   return {
     ...group,
@@ -5946,23 +6185,49 @@ export async function createStudyGroup(params: {
 }
 
 export async function joinStudyGroup(groupId: string, userId: string): Promise<void> {
+  if (await shouldPreferSocialServerProxy(userId)) {
+    await socialProxyJson<{ ok: boolean }>(`/api/social/groups/${encodeURIComponent(groupId)}/join`, {
+      method: 'POST',
+    });
+    return;
+  }
+
   const { error } = await supabase.from('study_group_members').insert({
     group_id: groupId,
     user_id: userId,
     role_in_group: 'member',
   });
   if (error && error.code !== '23505') {
+    if (isRlsOrPermissionError(error)) {
+      await socialProxyJson<{ ok: boolean }>(`/api/social/groups/${encodeURIComponent(groupId)}/join`, {
+        method: 'POST',
+      });
+      return;
+    }
     throw new Error(error.message);
   }
 }
 
 export async function leaveStudyGroup(groupId: string, userId: string): Promise<void> {
+  if (await shouldPreferSocialServerProxy(userId)) {
+    await socialProxyJson<{ ok: boolean }>(`/api/social/groups/${encodeURIComponent(groupId)}/leave`, {
+      method: 'POST',
+    });
+    return;
+  }
+
   const { error } = await supabase
     .from('study_group_members')
     .delete()
     .eq('group_id', groupId)
     .eq('user_id', userId);
   if (error) {
+    if (isRlsOrPermissionError(error)) {
+      await socialProxyJson<{ ok: boolean }>(`/api/social/groups/${encodeURIComponent(groupId)}/leave`, {
+        method: 'POST',
+      });
+      return;
+    }
     throw new Error(error.message);
   }
 }
@@ -6991,6 +7256,17 @@ export async function fetchDirectoryProfiles(currentUserId: string): Promise<Dir
     'id, username, full_name, role, institution_id, institution_name, program_id, program_name, year_of_study, qualifications, lecturer_verified, verification_status';
   const selectCols = directorySupportsExtendedFlags === false ? baseCols : extendedCols;
 
+  if (await shouldPreferSocialServerProxy(currentUserId)) {
+    try {
+      const payload = await socialProxyJson<{ profiles?: DirectoryProfile[] }>('/api/social/directory');
+      if (Array.isArray(payload.profiles)) {
+        return payload.profiles.filter((row) => Boolean(row?.id) && row.id !== currentUserId);
+      }
+    } catch {
+      // Fall through to normal query and admin overview fallback
+    }
+  }
+
   const buildQuery = (cols: string) => {
     let q = supabase.from('profiles').select(cols).order('full_name', { ascending: true });
     if (isQueryableUserUuid(currentUserId)) {
@@ -7601,6 +7877,16 @@ export async function fetchStudyRooms(): Promise<{
   rooms: LiveStudyRoom[];
   tableReady: boolean;
 }> {
+  if (await shouldPreferSocialServerProxy()) {
+    const payload = await socialProxyJson<{ rooms?: LiveStudyRoom[]; tableReady?: boolean }>(
+      '/api/social/rooms'
+    );
+    return {
+      rooms: Array.isArray(payload.rooms) ? payload.rooms : [],
+      tableReady: payload.tableReady !== false,
+    };
+  }
+
   let roomsRes = await supabase
     .from('study_rooms')
     .select(
@@ -7631,6 +7917,16 @@ export async function fetchStudyRooms(): Promise<{
 
   const roomsMissing = Boolean(roomsRes.error && isMissingTableError(roomsRes.error));
   const battlesMissing = Boolean(battlesRes.error && isMissingTableError(battlesRes.error));
+
+  if (roomsRes.error && isRlsOrPermissionError(roomsRes.error)) {
+    const payload = await socialProxyJson<{ rooms?: LiveStudyRoom[]; tableReady?: boolean }>(
+      '/api/social/rooms'
+    );
+    return {
+      rooms: Array.isArray(payload.rooms) ? payload.rooms : [],
+      tableReady: payload.tableReady !== false,
+    };
+  }
 
   if (roomsRes.error && !roomsMissing) {
     logSupabaseError('study_rooms', 'select', roomsRes.error);
@@ -7731,6 +8027,14 @@ export async function createStudyRoom(params: {
   status?: 'live' | 'scheduled';
   scheduledTime?: string | null;
 }): Promise<LiveStudyRoom> {
+  if (await shouldPreferSocialServerProxy(params.hostId)) {
+    const payload = await socialProxyJson<{ room: LiveStudyRoom }>('/api/social/rooms', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+    return payload.room;
+  }
+
   const { data, error } = await supabase
     .from('study_rooms')
     .insert({
@@ -7748,6 +8052,13 @@ export async function createStudyRoom(params: {
     .single();
 
   if (error) {
+    if (isRlsOrPermissionError(error)) {
+      const payload = await socialProxyJson<{ room: LiveStudyRoom }>('/api/social/rooms', {
+        method: 'POST',
+        body: JSON.stringify(params),
+      });
+      return payload.room;
+    }
     logSupabaseError('study_rooms', 'insert', error);
     if (isMissingTableError(error)) {
       throw new Error('Study rooms are not yet enabled in the database. Run the latest migration first.');
@@ -7762,8 +8073,21 @@ export async function createStudyRoom(params: {
 }
 
 export async function deleteStudyRoom(roomId: string): Promise<void> {
+  if (await shouldPreferSocialServerProxy()) {
+    await socialProxyJson<{ ok: boolean }>(`/api/social/rooms/${encodeURIComponent(roomId)}`, {
+      method: 'DELETE',
+    });
+    return;
+  }
+
   const { error } = await supabase.from('study_rooms').delete().eq('id', roomId);
   if (error) {
+    if (isRlsOrPermissionError(error)) {
+      await socialProxyJson<{ ok: boolean }>(`/api/social/rooms/${encodeURIComponent(roomId)}`, {
+        method: 'DELETE',
+      });
+      return;
+    }
     logSupabaseError('study_rooms', 'delete', error);
     throw new Error(error.message || 'Unable to close study room.');
   }

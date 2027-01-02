@@ -1,4 +1,4 @@
-import { getSupabaseAccessToken, getSupabaseUserAccessToken } from '../lib/supabase';
+import { getSupabaseAccessToken } from '../lib/supabase';
 import type { Profile } from './academic';
 import type { TuitionBooking } from './tuition';
 import { cachedAsync, invalidateClientCache } from './clientCache';
@@ -114,7 +114,7 @@ export async function submitTuitionBookingRequest(payload: {
 
 export async function fetchMyStudentTuitionBookings(): Promise<TuitionBookingExtended[]> {
   try {
-    const token = await getSupabaseUserAccessToken();
+    const token = await getSupabaseAccessToken();
     if (!token) return [];
     const res = await resilientFetch('/api/tuition/bookings/student', {
       headers: { Authorization: `Bearer ${token}` },
