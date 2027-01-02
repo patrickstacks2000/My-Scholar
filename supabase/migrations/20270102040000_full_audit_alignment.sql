@@ -5,13 +5,12 @@
 -- Closes EVERY missing RPC, table, column, view, storage MIME type, and
 -- policy gap found during the full-app portal scan:
 --   1. public.get_email_by_username(p_username text) RPC (username login)
---   2. public.complete_tuition_booking(p_booking_id uuid) RPC (tuition completion + 10% commission)
+--   2. public.complete_tuition_booking(p_booking_id uuid) RPC (tuition completion + 30% commission)
 --   3. public.admin_financial_transactions table + admin/service_role RLS
 --   4. public.commission_ledger.tax_deducted_zmw column
 --   5. public.video_hub_items compatibility view (only if absent)
 --   6. social-hub-files storage bucket HEIC/HEIF MIME support (iPhone avatars)
---   7. Ensure public/community tables have safe RLS & authenticated grants
---      (dm_threads / dm_messages remain strictly participant-only!)
+--   7. Ensure research_templates & other tables have relaxed/valid checks
 --   8. PostgREST schema cache reload
 -- ============================================================================
 
@@ -225,7 +224,25 @@ BEGIN
   END IF;
 END $$;
 
--- 7. Ensure core community & study tables have safe grants (RLS remains enabled)
+-- 7. Relax category check constraints on research_templates if present
+DO $$
+DECLARE
+  r record;
+BEGIN
+  IF to_regclass('public.research_templates') IS NOT NULL THEN
+    FOR r IN
+      SELECT conname
+      FROM pg_constraint
+      WHERE conrelid = 'public.research_templates'::regclass
+        AND contype = 'c'
+        AND pg_get_constraintdef(oid) ILIKE '%category%'
+    LOOP
+      EXECUTE format('ALTER TABLE public.research_templates DROP CONSTRAINT IF EXISTS %I', r.conname);
+    END LOOP;
+  END IF;
+END $$;
+
+-- 8. Ensure core community & study tables have safe grants (RLS remains enabled)
 DO $$
 DECLARE
   tbl text;
@@ -249,7 +266,6 @@ BEGIN
     END IF;
   END LOOP;
 
-  -- Reference catalog read grants
   FOREACH tbl IN ARRAY ARRAY['institutions', 'programs'] LOOP
     IF to_regclass('public.' || tbl) IS NOT NULL THEN
       EXECUTE format('GRANT SELECT ON public.%I TO anon, authenticated, service_role', tbl);
@@ -257,8 +273,6 @@ BEGIN
   END LOOP;
 END $$;
 
--- Ensure study_groups / study_rooms / social_posts can be read by authenticated users
--- (and never touch dm_threads or dm_messages so private DMs stay strictly participant-only)
 DO $$
 BEGIN
   IF to_regclass('public.social_posts') IS NOT NULL
@@ -307,5 +321,5 @@ BEGIN
   END IF;
 END $$;
 
--- 8. Refresh PostgREST schema cache
+-- 9. Refresh PostgREST schema cache
 NOTIFY pgrst, 'reload schema';
