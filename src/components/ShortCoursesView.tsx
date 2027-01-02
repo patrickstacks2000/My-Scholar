@@ -1491,7 +1491,7 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
             )}
           </div>
           <p className="mt-1 text-sm text-slate-600">
-            Focused, course-scoped short courses taught by Kuzipa AI or verified lecturers (ZMW 45–149).
+            Focused, course-scoped short courses taught by Kuzipa AI or verified lecturers (Free up to ZMW 500).
           </p>
         </div>
 
@@ -1499,11 +1499,14 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           {allowCreate && (
             <button
               type="button"
-              onClick={() => setCreateOpen(true)}
+              onClick={() => {
+                window.history.pushState(null, '', '/lecturer/courses');
+                window.dispatchEvent(new PopStateEvent('popstate'));
+              }}
               className="inline-flex items-center gap-2 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-sm font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
-              <span>Create Short Course</span>
+              <span>Open Course Studio</span>
             </button>
           )}
           <button
@@ -1678,18 +1681,21 @@ export function ShortCoursesView({ profile }: ShortCoursesViewProps) {
           </p>
           <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
             {allowCreate
-              ? 'Publish a lecturer-led short course using the Create Short Course button.'
+              ? 'Create and publish short courses exclusively in Course Studio (also available in Admin Portal).'
               : 'Check back soon for new Kuzipa AI and lecturer-led exam prep bootcamps.'}
           </p>
           {allowCreate && (
             <div className="mt-4">
               <button
                 type="button"
-                onClick={() => setCreateOpen(true)}
+                onClick={() => {
+                  window.history.pushState(null, '', '/lecturer/courses');
+                  window.dispatchEvent(new PopStateEvent('popstate'));
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 py-2 text-sm font-medium text-white hover:bg-[#162C49]"
               >
                 <Plus className="h-4 w-4" aria-hidden="true" />
-                <span>Create Short Course</span>
+                <span>Open Course Studio</span>
               </button>
             </div>
           )}

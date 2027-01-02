@@ -10,7 +10,9 @@ import {
   ClipboardList,
   Clock,
   Compass,
+  Download,
   ExternalLink,
+  Eye,
   FilePlus2,
   FileSpreadsheet,
   FileText,
@@ -22,6 +24,7 @@ import {
   ListOrdered,
   Loader2,
   MessageSquare,
+  Pencil,
   Plus,
   Quote,
   Send,
@@ -33,12 +36,15 @@ import {
 } from 'lucide-react';
 import type { Profile } from '../utils/academic';
 import { useLocale } from '../contexts/LocaleContext';
+import { ResearchAcademicPreview } from './ResearchAcademicPreview';
 import {
   computeResearchTextStats,
+  countResearchTables,
   exportResearchProjectAsDocx,
   exportResearchProjectAsPdf,
   exportResearchProjectAsXlsx,
   exportResearchProjectMixedBundle,
+  hasResearchTables,
 } from '../utils/researchExport';
 import {
   defaultServiceForDocType,
@@ -160,6 +166,7 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lastSavedSnapshotRef = useRef<string>('');
   const [expandedTemplateId, setExpandedTemplateId] = useState<string | null>(null);
+  const [draftViewMode, setDraftViewMode] = useState<'edit' | 'preview'>('preview');
 
   // Methodology designer fields
   const [methodology, setMethodology] = useState<ResearchMethodology>('mixed_methods');
@@ -210,6 +217,12 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
   const filteredGuides = useMemo(
     () => filterApprovedGuides(guides, guideSearch, guideMethodFilter),
     [guides, guideSearch, guideMethodFilter]
+  );
+
+  const projectHasTables = useMemo(() => hasResearchTables(drafts), [drafts]);
+  const projectTableCount = useMemo(() => countResearchTables(drafts), [drafts]);
+  const canDownloadOwnDraft = Boolean(
+    activeProject && activeProject.student_id === profile.id
   );
 
   const showSuccess = useCallback((msg: string) => {
@@ -515,6 +528,7 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
   };
 
   const insertDraftSnippet = (snippet: string) => {
+    setDraftViewMode('edit');
     const el = editorTextareaRef.current;
     if (!el) {
       setDraftContent((prev) => (prev ? `${prev}\n${snippet}` : snippet));
@@ -548,11 +562,19 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
         filename = exportResearchProjectAsPdf(activeProject, drafts);
         showSuccess(`Exported PDF manuscript (${filename}).`);
       } else if (format === 'xlsx') {
+        if (!hasResearchTables(drafts)) {
+          setErrorMsg('Add a data table, variables matrix, or budget table before exporting to Excel.');
+          return;
+        }
         filename = exportResearchProjectAsXlsx(activeProject, drafts);
-        showSuccess(`Exported Excel workbook (${filename}).`);
+        showSuccess(`Downloaded Excel tables workbook (${filename}).`);
       } else {
         filename = await exportResearchProjectMixedBundle(activeProject, drafts);
-        showSuccess(`Exported Word + PDF + Excel bundle (${filename}).`);
+        showSuccess(
+          hasResearchTables(drafts)
+            ? `Downloaded Word + PDF + Excel pack (${filename}).`
+            : `Downloaded Word + PDF draft pack (${filename}).`
+        );
       }
     } catch (err) {
       showError(err, 'Export failed. Please try again.');
@@ -1076,46 +1098,60 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={busyAction === 'export-docx'}
-                      onClick={() => void handleExportProject('docx')}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50/70 px-3 text-xs font-semibold text-[#1E3A5F] hover:bg-blue-100 disabled:opacity-50"
-                      title="Export as Word (.docx)"
-                    >
-                      {busyAction === 'export-docx' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileText className="h-3.5 w-3.5" />}
-                      <span>Word (.docx)</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyAction === 'export-pdf'}
-                      onClick={() => void handleExportProject('pdf')}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/70 px-3 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50"
-                      title="Export as PDF (.pdf)"
-                    >
-                      {busyAction === 'export-pdf' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileText className="h-3.5 w-3.5" />}
-                      <span>PDF (.pdf)</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyAction === 'export-xlsx'}
-                      onClick={() => void handleExportProject('xlsx')}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
-                      title="Export tables and overview as Excel (.xlsx)"
-                    >
-                      {busyAction === 'export-xlsx' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileSpreadsheet className="h-3.5 w-3.5" />}
-                      <span>Excel (.xlsx)</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyAction === 'export-bundle'}
-                      onClick={() => void handleExportProject('bundle')}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 text-xs font-semibold text-white hover:bg-[#162C49] disabled:opacity-50"
-                      title="Export Word + PDF + Excel together (.zip)"
-                    >
-                      {busyAction === 'export-bundle' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
-                      <span>Mixed Pack (.zip)</span>
-                    </button>
+                    {canDownloadOwnDraft && (
+                      <>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500 mr-1">
+                          <Download className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
+                          <span>Download My Draft:</span>
+                        </span>
+                        <button
+                          type="button"
+                          disabled={busyAction === 'export-docx'}
+                          onClick={() => void handleExportProject('docx')}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50/70 px-3 text-xs font-semibold text-[#1E3A5F] hover:bg-blue-100 disabled:opacity-50"
+                          title="Download my draft as Word (.docx) — Arial 12pt, 1.5 spacing, justified"
+                        >
+                          {busyAction === 'export-docx' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileText className="h-3.5 w-3.5" />}
+                          <span>Word (.docx)</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction === 'export-pdf'}
+                          onClick={() => void handleExportProject('pdf')}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/70 px-3 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50"
+                          title="Download my draft as PDF (.pdf) — Arial 12pt, 1.5 spacing, justified"
+                        >
+                          {busyAction === 'export-pdf' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileText className="h-3.5 w-3.5" />}
+                          <span>PDF (.pdf)</span>
+                        </button>
+                        {projectHasTables && (
+                          <button
+                            type="button"
+                            disabled={busyAction === 'export-xlsx'}
+                            onClick={() => void handleExportProject('xlsx')}
+                            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                            title={`Download ${projectTableCount} structured table${projectTableCount === 1 ? '' : 's'} as Excel (.xlsx)`}
+                          >
+                            {busyAction === 'export-xlsx' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileSpreadsheet className="h-3.5 w-3.5" />}
+                            <span>Excel (.xlsx)</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busyAction === 'export-bundle'}
+                          onClick={() => void handleExportProject('bundle')}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 text-xs font-semibold text-white hover:bg-[#162C49] disabled:opacity-50"
+                          title={
+                            projectHasTables
+                              ? 'Download Word + PDF + Excel tables pack (.zip)'
+                              : 'Download Word + PDF draft pack (.zip)'
+                          }
+                        >
+                          {busyAction === 'export-bundle' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
+                          <span>Mixed Pack (.zip)</span>
+                        </button>
+                      </>
+                    )}
                     {activeProject.student_id === profile.id && (
                       <button
                         type="button"
@@ -1415,15 +1451,62 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
                             </button>
                           </div>
 
-                          <textarea
-                            ref={editorTextareaRef}
-                            rows={16}
-                            value={draftContent}
-                            onChange={(e) => setDraftContent(e.target.value)}
-                            placeholder="Write your research chapter clearly here. Use the toolbar above for headings, lists, structured data tables (for Excel export), and citations…"
-                            aria-label="Draft section content"
-                            className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3.5 text-[15px] leading-7 text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
-                          />
+                          {/* Edit / Academic Preview Mode Switch */}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5">
+                              <button
+                                type="button"
+                                onClick={() => setDraftViewMode('preview')}
+                                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                                  draftViewMode === 'preview'
+                                    ? 'bg-white text-[#1E3A5F] shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Academic Preview</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDraftViewMode('edit')}
+                                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                                  draftViewMode === 'edit'
+                                    ? 'bg-white text-[#1E3A5F] shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Edit Draft</span>
+                              </button>
+                            </div>
+                            <span className="text-[11px] text-slate-500">
+                              Arial · 12pt · 1.5 spacing · Justified
+                            </span>
+                          </div>
+
+                          {draftViewMode === 'edit' ? (
+                            <textarea
+                              ref={editorTextareaRef}
+                              rows={18}
+                              value={draftContent}
+                              onChange={(e) => setDraftContent(e.target.value)}
+                              placeholder="Write your research chapter clearly here. Use the toolbar above for headings, lists, structured data tables (for Excel export), and citations…"
+                              aria-label="Draft section content"
+                              style={{
+                                fontFamily: 'Arial, sans-serif',
+                                fontSize: '12pt',
+                                lineHeight: 1.5,
+                                textAlign: 'justify',
+                              }}
+                              className="w-full rounded-xl border border-slate-300 bg-white px-6 py-5 text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+                            />
+                          ) : (
+                            <ResearchAcademicPreview
+                              title={draftTitle}
+                              subtitle={`${activeProject.doc_type.toUpperCase()} · ${(activeProject.methodology || 'unassigned').replace(/_/g, ' ').toUpperCase()}`}
+                              content={draftContent}
+                            />
+                          )}
 
                           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500 tabular-nums">
                             <div className="flex flex-wrap items-center gap-3">
@@ -1435,7 +1518,11 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
                             </div>
                             <div className="flex items-center gap-3">
                               {activeDraft && <span>Version v{activeDraft.version}</span>}
-                              <span>Exports: Word · PDF · Excel · ZIP</span>
+                              <span>
+                                {projectHasTables
+                                  ? 'Download: Word · PDF · Excel · ZIP'
+                                  : 'Download: Word · PDF · ZIP'}
+                              </span>
                             </div>
                           </div>
                         </>
@@ -1739,23 +1826,33 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
               </div>
 
               {kuzipaPreview && (
-                <div className="rounded-xl border border-[#1E3A5F]/20 bg-slate-50 p-4 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
+                <div className="space-y-3 pt-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs font-semibold uppercase tracking-wide text-[#1E3A5F] inline-flex items-center gap-1.5">
                       <Sparkles className="h-3.5 w-3.5" />
                       Saved Kuzipa AI Methodology Starter Draft
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => setSubTab('projects')}
-                      className="text-xs font-semibold text-[#1E3A5F] hover:underline"
-                    >
-                      Open in Editor →
-                    </button>
+                    <div className="flex items-center gap-3">
+                      <span className="text-[11px] text-slate-500">
+                        Arial · 12pt · 1.5 spacing · Justified
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDraftViewMode('preview');
+                          setSubTab('projects');
+                        }}
+                        className="text-xs font-semibold text-[#1E3A5F] hover:underline"
+                      >
+                        Open in Drafts &amp; Download →
+                      </button>
+                    </div>
                   </div>
-                  <pre className="whitespace-pre-wrap font-sans text-sm text-slate-800 leading-relaxed">
-                    {kuzipaPreview}
-                  </pre>
+                  <ResearchAcademicPreview
+                    subtitle="Kuzipa AI · Methodology Starter Draft"
+                    title={activeProject.title}
+                    content={kuzipaPreview}
+                  />
                 </div>
               )}
             </div>

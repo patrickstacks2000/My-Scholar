@@ -55,11 +55,11 @@ export async function uploadImageDataUriToStorage(params: {
   const authBearer = params.usingServiceRole
     ? params.serverKey
     : params.userAccessToken || params.serverKey;
-  const objectPath = `${params.userId}/avatar_${Date.now()}.${parsed.ext}`;
+  const objectPath = `avatars/${params.userId}/avatar_${Date.now()}.${parsed.ext}`;
 
   try {
     const res = await fetch(
-      `${params.supabaseUrl}/storage/v1/object/lecturer-credentials/${objectPath}`,
+      `${params.supabaseUrl}/storage/v1/object/social-hub-files/${objectPath}`,
       {
         method: 'POST',
         headers: {
@@ -74,7 +74,7 @@ export async function uploadImageDataUriToStorage(params: {
       }
     );
     if (!res.ok) return null;
-    return `${params.supabaseUrl}/storage/v1/object/public/lecturer-credentials/${objectPath}`;
+    return `${params.supabaseUrl}/storage/v1/object/public/social-hub-files/${objectPath}`;
   } catch {
     return null;
   }

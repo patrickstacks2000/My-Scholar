@@ -318,8 +318,10 @@ export function computeLecturerProfileCompletion(
   const specialization = toSafeText(input.specialization).trim();
   const experienceSummary = toSafeText(input.teaching_experience_summary).trim();
   const bio = toSafeText(input.bio).trim();
-  const rateNum = Number(input.session_rate_zmw ?? 0);
-  const hasValidRate = Number.isFinite(rateNum) && rateNum > 0;
+  const rawRate = input.session_rate_zmw;
+  const hasRateInput = rawRate !== null && rawRate !== undefined && String(rawRate).trim() !== '';
+  const rateNum = Number(rawRate ?? NaN);
+  const hasValidRate = hasRateInput && Number.isFinite(rateNum) && rateNum >= 0 && rateNum <= 500;
   const hasValidMode = isStrictlyValidTeachingMode(input.teaching_mode);
   const availability = normalizeAvailabilityText(input.availability);
   const hasValidAvatar = isSafeHttpOrRelativeImageUrl(input.avatar_url);
@@ -390,9 +392,9 @@ export function computeLecturerProfileCompletion(
     },
     {
       key: 'session_rate_zmw',
-      label: 'Hourly / session rate (ZMW)',
+      label: 'Hourly / session rate (ZMW 0–500)',
       completed: hasValidRate,
-      hint: 'Enter a positive ZMW rate.',
+      hint: 'Enter ZMW 0 (free) up to ZMW 500.',
     },
     {
       key: 'teaching_mode',

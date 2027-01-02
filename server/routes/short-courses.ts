@@ -177,6 +177,9 @@ async function lecturerIdentity(req: Request): Promise<UserIdentity | null> {
     .eq('id', identity.id)
     .maybeSingle();
   if (
+    identity.role === 'admin'
+  ) return identity;
+  if (
     identity.role !== 'lecturer' ||
     profile?.lecturer_verified !== true ||
     String(profile?.verification_status ?? '').toLowerCase() !== 'approved'
@@ -186,7 +189,7 @@ async function lecturerIdentity(req: Request): Promise<UserIdentity | null> {
 
 function isValidPrice(value: unknown): value is number {
   const price = Number(value);
-  return Number.isFinite(price) && price >= 0;
+  return Number.isFinite(price) && price >= 0 && price <= 500;
 }
 
 function normalizeSlug(value: string): string {
@@ -929,13 +932,37 @@ router.post('/api/lecturer/courses/:courseId/modules', async (req, res) => {
   const user = await lecturerIdentity(req);
   if (!user) return fail(res, 403, 'Approved lecturer access is required.');
   if (!(await ownsCourse(req.params.courseId, user))) return fail(res, 404, 'Course not found.');
-  const body = req.body as { title?: string; content?: string; summary?: string; is_preview?: boolean; file?: { name?: string; base64?: string } };
+  const body = req.body as {
+    title?: string;
+    content?: string;
+    summary?: string;
+    is_preview?: boolean;
+    slides_json?: Array<{ title?: string; body?: string; speakerNotes?: string }>;
+    file?: { name?: string; base64?: string };
+  };
   const title = typeof body.title === 'string' ? body.title.trim() : '';
   if (!title) return fail(res, 400, 'Module title is required.');
+  const rawSlides = Array.isArray(body.slides_json)
+    ? body.slides_json
+        .filter((s) => s && typeof s === 'object' && (String(s.title ?? '').trim() || String(s.body ?? '').trim()))
+        .slice(0, 60)
+        .map((s) => ({
+          title: String(s.title ?? '').trim().slice(0, 200),
+          body: String(s.body ?? '').trim().slice(0, 4000),
+          speakerNotes: String(s.speakerNotes ?? '').trim().slice(0, 2000),
+        }))
+    : [];
+  const slideFallbackText = rawSlides
+    .map((s, idx) => `### Slide ${idx + 1}: ${s.title || 'Untitled'}\n${s.body}${s.speakerNotes ? `\n_Notes: ${s.speakerNotes}_` : ''}`)
+    .join('\n\n');
+  const mergedContent = [typeof body.content === 'string' ? body.content.trim() : '', slideFallbackText]
+    .filter(Boolean)
+    .join('\n\n')
+    .slice(0, 100_000);
   let storagePath: string | null = null;
   let filename: string | null = null;
   let digest: string | null = null;
-  let pageCount: number | null = null;
+  let pageCount: number | null = rawSlides.length > 0 ? rawSlides.length : null;
   if (body.file) {
     const encoded = body.file.base64 ?? '';
     const bytes = Buffer.from(encoded, 'base64');
@@ -968,10 +995,10 @@ router.post('/api/lecturer/courses/:courseId/modules', async (req, res) => {
       .eq('id', req.params.courseId).single(),
   ]);
   const previewLimit = Number(course?.preview_slide_limit) || 0;
-  const { data, error } = await supabaseAdmin.from('course_modules').insert({
+  const moduleInsertBase = {
     course_id: req.params.courseId,
     title,
-    content: typeof body.content === 'string' ? body.content.slice(0, 100_000) : '',
+    content: mergedContent,
     summary: typeof body.summary === 'string' ? body.summary.slice(0, 20_000) : '',
     storage_path: storagePath,
     original_filename: filename,
@@ -979,7 +1006,16 @@ router.post('/api/lecturer/courses/:courseId/modules', async (req, res) => {
     page_count: pageCount,
     position: count ?? 0,
     is_preview: typeof body.is_preview === 'boolean' ? body.is_preview : ((count ?? 0) < previewLimit),
+  };
+  let { data, error } = await supabaseAdmin.from('course_modules').insert({
+    ...moduleInsertBase,
+    ...(rawSlides.length > 0 ? { slides_json: rawSlides } : {}),
   }).select().single();
+  if (error && /slides_json/i.test(error.message || '')) {
+    const retry = await supabaseAdmin.from('course_modules').insert(moduleInsertBase).select().single();
+    data = retry.data;
+    error = retry.error;
+  }
   if (error) {
     if (storagePath) await supabaseAdmin.storage.from(COURSE_BUCKET).remove([storagePath]);
     return fail(res, error.code === '23505' ? 409 : 500,
@@ -1052,7 +1088,10 @@ router.post('/api/lecturer/courses/:courseId/assessments', async (req, res) => {
       (!Number.isInteger(question.correct_answer_json) ||
         Number(question.correct_answer_json) < 0 ||
         Number(question.correct_answer_json) >= question.options_json.length)) ||
-    (question.question_type === 'true_false' && typeof question.correct_answer_json !== 'boolean')
+    (question.question_type === 'true_false' && typeof question.correct_answer_json !== 'boolean') ||
+    (question.question_type === 'short_answer' &&
+      question.correct_answer_json !== null &&
+      typeof question.correct_answer_json !== 'string')
   )) return fail(res, 400, 'Check each prompt, question type, answer key, and MCQ options.');
 
   const timeLimit = body.time_limit_seconds === undefined ? 0 : Number(body.time_limit_seconds);

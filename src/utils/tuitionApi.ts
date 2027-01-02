@@ -1,4 +1,4 @@
-import { getSupabaseAccessToken } from '../lib/supabase';
+import { getSupabaseAccessToken, getSupabaseUserAccessToken } from '../lib/supabase';
 import type { Profile } from './academic';
 import type { TuitionBooking } from './tuition';
 import { cachedAsync, invalidateClientCache } from './clientCache';
@@ -71,6 +71,8 @@ export async function submitTuitionBookingRequest(payload: {
   paymentMethod: string;
   payerPhone?: string;
   referenceCode: string;
+  offeredRateZmw?: number | null;
+  offerNote?: string;
 }): Promise<{ booking: TuitionBookingExtended; payment: Record<string, unknown> }> {
   try {
     const token = await getAccessToken();
@@ -91,6 +93,9 @@ export async function submitTuitionBookingRequest(payload: {
         payment_method: payload.paymentMethod,
         payer_phone: payload.payerPhone,
         reference_code: payload.referenceCode,
+        offered_rate_zmw:
+          payload.offeredRateZmw !== undefined ? payload.offeredRateZmw : undefined,
+        offer_note: payload.offerNote || undefined,
       }),
     });
     const data = (await res.json()) as {
@@ -109,10 +114,12 @@ export async function submitTuitionBookingRequest(payload: {
 
 export async function fetchMyStudentTuitionBookings(): Promise<TuitionBookingExtended[]> {
   try {
-    const token = await getAccessToken();
+    const token = await getSupabaseUserAccessToken();
+    if (!token) return [];
     const res = await resilientFetch('/api/tuition/bookings/student', {
       headers: { Authorization: `Bearer ${token}` },
     });
+    if (res.status === 401) return [];
     const data = (await res.json()) as { bookings?: TuitionBookingExtended[]; error?: string };
     if (!res.ok) {
       throw new Error(data.error || 'Unable to load your tuition bookings.');

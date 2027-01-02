@@ -17,7 +17,6 @@ import {
   fetchInstitutionsAndPrograms,
   resendEmailVerification,
   sendPasswordRecoveryEmail,
-  signInWithGoogleOAuth,
   signInWithIdentifier,
   signUpWithAccount,
 } from '../lib/supabase';
@@ -87,7 +86,6 @@ export function AuthView({
 
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [googleLoading, setGoogleLoading] = useState(false);
   const [pendingVerifyEmail, setPendingVerifyEmail] = useState<string | null>(null);
   const [resendingVerify, setResendingVerify] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(initialError);
@@ -248,17 +246,6 @@ export function AuthView({
                 >
                   Create Account
                 </button>
-                <button
-                  type="button"
-                  disabled={googleLoading || submitting}
-                  onClick={handleGoogleSignIn}
-                  className="mt-1.5 inline-flex h-10 w-full max-w-[260px] items-center justify-center gap-2 rounded-full border border-white/60 bg-white/90 px-4 text-xs font-semibold text-slate-900 shadow-sm transition hover:bg-white disabled:opacity-70"
-                >
-                  {googleLoading ? (
-                    <Loader2 className="h-4 w-4 animate-spin text-slate-700" aria-hidden="true" />
-                  ) : null}
-                  <span>Continue with Google</span>
-                </button>
                 {pendingVerifyEmail && (
                   <button
                     type="button"
@@ -293,20 +280,6 @@ export function AuthView({
     setNoticeMessage(null);
     if (nextMode !== 'signin') {
       setPendingVerifyEmail(null);
-    }
-  }
-
-  async function handleGoogleSignIn() {
-    setErrorMessage(null);
-    setNoticeMessage(null);
-    setGoogleLoading(true);
-    try {
-      await signInWithGoogleOAuth();
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : 'Unable to start Google sign-in right now.'
-      );
-      setGoogleLoading(false);
     }
   }
 
@@ -998,30 +971,6 @@ export function AuthView({
                   </>
                 )}
               </button>
-
-              {mode !== 'forgot' && (
-                <>
-                  <div className="relative py-1">
-                    <div className="absolute inset-0 flex items-center" aria-hidden="true">
-                      <div className="w-full border-t border-slate-200" />
-                    </div>
-                    <div className="relative flex justify-center text-xs">
-                      <span className="bg-white px-2.5 text-slate-500">or</span>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={googleLoading || submitting}
-                    onClick={handleGoogleSignIn}
-                    className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 transition-colors disabled:opacity-60"
-                  >
-                    {googleLoading && (
-                      <Loader2 className="h-4 w-4 animate-spin text-slate-600" aria-hidden="true" />
-                    )}
-                    <span>Continue with Google</span>
-                  </button>
-                </>
-              )}
 
               {pendingVerifyEmail && mode === 'signin' && (
                 <button

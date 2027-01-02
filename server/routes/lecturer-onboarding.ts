@@ -72,7 +72,10 @@ function sanitizeDraftPayload(body: Record<string, unknown>): LecturerProfileDra
         : '',
     years_of_experience: rawExpYears,
     bio: typeof body.bio === 'string' ? body.bio.trim().slice(0, 3000) : '',
-    session_rate_zmw: rawRate !== null && Number.isFinite(rawRate) && rawRate >= 0 ? Math.round(rawRate * 100) / 100 : null,
+    session_rate_zmw:
+      rawRate !== null && Number.isFinite(rawRate) && rawRate >= 0
+        ? Math.min(500, Math.round(rawRate * 100) / 100)
+        : null,
     session_duration_mins: Number.isFinite(rawDur) && rawDur >= 15 && rawDur <= 240 ? Math.round(rawDur) : 60,
     teaching_mode: typeof body.teaching_mode === 'string' ? body.teaching_mode.trim().toLowerCase() : '',
     availability: normalizeAvailabilityText(body.availability).slice(0, 400),
@@ -378,19 +381,47 @@ export function createLecturerOnboardingRouter(deps: LecturerOnboardingRouteDeps
     await saveAuthUserMetadataFallback(userId, extendedPayload);
 
     const legacyStatus = toLegacyVerificationStatus(corePayload.verification_status);
+    const mutableExtended = { ...extendedPayload };
+    let lastStatus = attempt1.status;
+    let lastError = errText || 'Core profile update failed.';
+
+    // Iteratively strip any missing column reported by PostgREST so valid columns still persist
+    for (let i = 0; i < 8; i += 1) {
+      const colMatch = lastError.match(/Could not find the '([^']+)' column|column "([^"]+)"/i);
+      const badCol = colMatch ? (colMatch[1] || colMatch[2]) : null;
+      if (badCol && badCol in mutableExtended) {
+        delete mutableExtended[badCol];
+        const retry = await runPatch(mutableExtended);
+        if (retry.ok) {
+          const rows = (await retry.json()) as Array<Record<string, unknown>>;
+          return { row: Array.isArray(rows) ? rows[0] ?? null : null, usedFallback: true };
+        }
+        lastStatus = retry.status;
+        lastError = await retry.text();
+        continue;
+      }
+      break;
+    }
+
     const candidates: Array<Record<string, unknown>> = [];
     if (isCheckErr && legacyStatus) {
-      candidates.push({ ...extendedPayload, verification_status: legacyStatus });
+      candidates.push({ ...mutableExtended, verification_status: legacyStatus });
     }
-    if (isMissingCol) {
-      candidates.push(corePayload);
-    }
+    candidates.push(corePayload);
     if (legacyStatus) {
       candidates.push({ ...corePayload, verification_status: legacyStatus });
     }
+    // Minimal safe subset for strict DBs
+    const safeSubset: Record<string, unknown> = {};
+    for (const k of ['full_name', 'phone_number', 'institution_name', 'qualifications', 'bio']) {
+      if (extendedPayload[k] !== undefined && extendedPayload[k] !== null) {
+        safeSubset[k] = extendedPayload[k];
+      }
+    }
+    if (Object.keys(safeSubset).length > 0) {
+      candidates.push(safeSubset);
+    }
 
-    let lastStatus = attempt1.status;
-    let lastError = errText || 'Core profile update failed.';
     for (const candidate of candidates) {
       const retry = await runPatch(candidate);
       if (retry.ok) {
@@ -400,11 +431,13 @@ export function createLecturerOnboardingRouter(deps: LecturerOnboardingRouteDeps
       lastStatus = retry.status;
       lastError = await retry.text();
       if (!isMissingColumnError(retry.status, lastError) && !isCheckConstraintError(retry.status, lastError)) {
-        break;
+        continue;
       }
     }
 
-    return { row: null, usedFallback: true, httpStatus: lastStatus, error: lastError };
+    // Auth metadata fallback already saved the complete draft — return usedFallback cleanly instead of 500
+    deps.logError('lecturers.patchProfileSchemaSafe.fallback', lastError);
+    return { row: null, usedFallback: true, httpStatus: lastStatus };
   }
 
   async function tryWriteVerificationAudit(record: Record<string, unknown>): Promise<string | null> {

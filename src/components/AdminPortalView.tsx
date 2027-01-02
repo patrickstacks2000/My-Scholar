@@ -36,6 +36,8 @@ import {
   deleteResourceByAdmin,
   deleteShortCourseByAdmin,
   deleteSocialPostByAdmin,
+  deleteStudyGroupByAdmin,
+  deleteStudyRoomByAdmin,
   extendUserSubscriptionByAdmin,
   fetchAdminOverview,
   fetchSignedCredentialUrl,
@@ -82,6 +84,7 @@ import { AdminFinanceTab } from './AdminFinanceTab';
 import { AdminLecturersTab } from './AdminLecturersTab';
 import { AdminReadinessPanel } from './AdminReadinessPanel';
 import { AdminEmailSchedulerTab } from './AdminEmailSchedulerTab';
+import { LecturerCourseStudio } from './LecturerCourseStudio';
 
 interface AdminPortalViewProps {
   profile: Profile;
@@ -90,7 +93,7 @@ interface AdminPortalViewProps {
   onProfileMutated?: (updated: Profile) => void;
 }
 
-type AdminTab = 'members' | 'verification' | 'content' | 'finance' | 'emails' | 'readiness';
+type AdminTab = 'members' | 'verification' | 'content' | 'community' | 'studio' | 'finance' | 'emails' | 'readiness';
 type ContentFilter = 'all' | 'files' | 'videos' | 'courses' | 'social';
 
 function getMemberEffectiveTierKey(profile: Profile): 'trial' | 'tier_2' | 'expired' {
@@ -274,6 +277,42 @@ export function AdminPortalView({
   const allResources: AdminResourceRow[] = overview?.resources ?? [];
   const allShortCourses = overview?.finance?.shortCourses ?? [];
   const allSocialPosts = overview?.socialPosts ?? [];
+  const allStudyRooms = overview?.studyRooms ?? [];
+  const allStudyGroups = overview?.studyGroups ?? [];
+
+  const handleDeleteStudyRoom = async (roomId: string, title: string) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(`room:${roomId}`);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      await deleteStudyRoomByAdmin(tok, roomId);
+      await loadOverview();
+      setNoticeMessage(`Removed study room "${title}".`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to remove study room.');
+    } finally {
+      setActingId(null);
+    }
+  };
+
+  const handleDeleteStudyGroup = async (groupId: string, name: string) => {
+    const tok = await getTokenForRequest();
+    if (!tok) return;
+    setActingId(`group:${groupId}`);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      await deleteStudyGroupByAdmin(tok, groupId);
+      await loadOverview();
+      setNoticeMessage(`Removed study group "${name}".`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to remove study group.');
+    } finally {
+      setActingId(null);
+    }
+  };
 
   const pendingContributions = useMemo(
     () => allResources.filter((r) => r.approval_status === 'pending'),
@@ -1106,6 +1145,19 @@ export function AdminPortalView({
             <button
               type="button"
               role="tab"
+              aria-selected={tab === 'community'}
+              onClick={() => setTab('community')}
+              className={`shrink-0 inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                tab === 'community'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900'
+              }`}
+            >
+              <span>Rooms &amp; Groups ({allStudyRooms.length + allStudyGroups.length})</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={tab === 'finance'}
               onClick={() => setTab('finance')}
               className={`shrink-0 inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
@@ -1120,6 +1172,19 @@ export function AdminPortalView({
                   {pendingPaymentsCount} pending
                 </span>
               )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'studio'}
+              onClick={() => setTab('studio')}
+              className={`shrink-0 inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                tab === 'studio'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900'
+              }`}
+            >
+              <span>Course Studio</span>
             </button>
             <button
               type="button"
@@ -1449,6 +1514,149 @@ export function AdminPortalView({
                 />
               )}
 
+              {/* TAB: COMMUNITY OVERSIGHT (STUDY ROOMS, STUDY GROUPS & PUBLIC HUBS — NO PRIVATE DMs) */}
+              {tab === 'community' && (
+                <section className="space-y-5" data-testid="admin-community-tab">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <div className="flex items-start gap-2.5 text-xs text-slate-700">
+                      <ShieldCheck className="h-4 w-4 text-[#1E3A5F] shrink-0 mt-0.5" aria-hidden="true" />
+                      <div>
+                        <p className="font-semibold text-slate-900">Community Oversight (Privacy Protected)</p>
+                        <p className="mt-0.5 text-slate-600">
+                          Admins can oversee public Study Rooms, Study Groups, and Social Hub posts. Private Direct Messages (DMs) between users are strictly excluded and never accessible here.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContentFilter('social');
+                        setTab('content');
+                      }}
+                      className="shrink-0 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#1E3A5F] hover:bg-slate-100"
+                    >
+                      View Social Posts ({allSocialPosts.length})
+                    </button>
+                  </div>
+
+                  {/* Study Rooms */}
+                  <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
+                      <h2 className="font-display text-sm font-semibold text-slate-900">
+                        Study Rooms ({allStudyRooms.length})
+                      </h2>
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {allStudyRooms.length === 0 ? (
+                        <p className="px-5 py-8 text-center text-sm text-slate-500">
+                          No study rooms found yet.
+                        </p>
+                      ) : (
+                        allStudyRooms.map((room) => {
+                          const title = room.title || room.topic || 'Untitled Room';
+                          const busy = actingId === `room:${room.id}`;
+                          return (
+                            <div
+                              key={room.id}
+                              className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70"
+                            >
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-medium text-sm text-slate-900">{title}</span>
+                                  {room.course_code && (
+                                    <span className="font-mono text-xs text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-2 py-0.5">
+                                      {room.course_code}
+                                    </span>
+                                  )}
+                                  {room.status && (
+                                    <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 capitalize">
+                                      {room.status}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-xs text-slate-500">
+                                  Host: {room.host_name || 'Scholar'} · Participants: {room.participants_count ?? 0}
+                                  {room.max_participants ? ` / ${room.max_participants}` : ''}
+                                  {room.scheduled_time ? ` · Scheduled: ${new Date(room.scheduled_time).toLocaleString()}` : ''}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleDeleteStudyRoom(room.id, title)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 shrink-0 self-start sm:self-auto"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{busy ? 'Removing…' : 'Remove'}</span>
+                              </button>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Study Groups */}
+                  <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
+                      <h2 className="font-display text-sm font-semibold text-slate-900">
+                        Study Groups ({allStudyGroups.length})
+                      </h2>
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {allStudyGroups.length === 0 ? (
+                        <p className="px-5 py-8 text-center text-sm text-slate-500">
+                          No study groups found yet.
+                        </p>
+                      ) : (
+                        allStudyGroups.map((group) => {
+                          const groupName = group.name || group.title || 'Untitled Group';
+                          const busy = actingId === `group:${group.id}`;
+                          return (
+                            <div
+                              key={group.id}
+                              className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70"
+                            >
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-medium text-sm text-slate-900">{groupName}</span>
+                                  {group.course_code && (
+                                    <span className="font-mono text-xs text-[#1E3A5F] bg-[#1E3A5F]/5 rounded px-2 py-0.5">
+                                      {group.course_code}
+                                    </span>
+                                  )}
+                                  {group.is_private && (
+                                    <span className="rounded bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                                      Invite Only
+                                    </span>
+                                  )}
+                                </div>
+                                {group.description && (
+                                  <p className="text-xs text-slate-600 line-clamp-2">{group.description}</p>
+                                )}
+                                <p className="text-xs text-slate-500">
+                                  Created by: {group.creator_name || 'Scholar'}
+                                  {typeof group.members_count === 'number' ? ` · Members: ${group.members_count}` : ''}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleDeleteStudyGroup(group.id, groupName)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 shrink-0 self-start sm:self-auto"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{busy ? 'Removing…' : 'Remove'}</span>
+                              </button>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                </section>
+              )}
+
               {/* TAB 3: CONTENT & HUB MANAGEMENT */}
               {tab === 'content' && (
                 <section className="space-y-6" data-testid="admin-content-tab">
@@ -1460,7 +1668,7 @@ export function AdminPortalView({
                           { id: 'files', label: 'File Hub' },
                           { id: 'videos', label: 'Video Hub' },
                           { id: 'courses', label: 'Short Courses' },
-                          { id: 'social', label: `Social Hub & Flagged (${totalFlaggedCount})` },
+                          { id: 'social', label: `Social Hub (${allSocialPosts.length})${totalFlaggedCount > 0 ? ` · ${totalFlaggedCount} flagged` : ''}` },
                         ] as Array<{ id: ContentFilter; label: string }>
                       ).map((item) => (
                         <button
@@ -2458,6 +2666,13 @@ export function AdminPortalView({
                   onMarkPaidOut={handleTogglePayoutStatus}
                   onPaymentDecision={handlePaymentDecision}
                 />
+              )}
+
+              {/* TAB: COURSE STUDIO */}
+              {tab === 'studio' && (
+                <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                  <LecturerCourseStudio profile={profile} />
+                </div>
               )}
 
               {/* TAB 5: EMAIL SCHEDULER */}

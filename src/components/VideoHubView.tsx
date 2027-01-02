@@ -1160,7 +1160,7 @@ export function VideoHubView({ profile, adminToken }: VideoHubViewProps) {
                         <span>{isPaidVideo ? 'Unlock / Watch' : 'Watch'}</span>
                       </button>
                     )}
-                    {isExternalLink && primaryUrl && !isPaidVideo && (
+                    {isExternalLink && primaryUrl && !isPaidVideo && getResolvedSourceType(video) !== 'uploaded_file' && (
                       <a
                         href={primaryUrl}
                         target="_blank"
@@ -1293,16 +1293,21 @@ export function VideoHubView({ profile, adminToken }: VideoHubViewProps) {
                 <video
                   src={effectivePlayUrl}
                   controls
+                  controlsList="nodownload noplaybackrate"
+                  disablePictureInPicture
                   autoPlay
+                  onContextMenu={(e) => e.preventDefault()}
                   onError={() => setEmbedFailed(true)}
                   className="h-full w-full"
                 />
               ) : (
                 <div className="h-full w-full flex flex-col items-center justify-center p-6 text-center text-white bg-slate-900">
                   <p className="text-sm text-slate-200 max-w-md">
-                    Embedding is restricted for this link. Open it directly in a new tab.
+                    {getResolvedSourceType(activeVideo) === 'uploaded_file'
+                      ? 'This protected video is preview-only inside MyScholar and cannot be downloaded.'
+                      : 'Embedding is restricted for this link. Open it directly in a new tab.'}
                   </p>
-                  {activeWatchUrl && (
+                  {activeWatchUrl && getResolvedSourceType(activeVideo) !== 'uploaded_file' && (
                     <a
                       href={activeWatchUrl}
                       target="_blank"
@@ -1319,7 +1324,7 @@ export function VideoHubView({ profile, adminToken }: VideoHubViewProps) {
 
             <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 shrink-0">
               <div className="flex flex-wrap items-center gap-2.5">
-                {activeWatchUrl && (
+                {activeWatchUrl && getResolvedSourceType(activeVideo) !== 'uploaded_file' && (
                   <a
                     href={activeWatchUrl}
                     target="_blank"

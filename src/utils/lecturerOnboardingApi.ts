@@ -215,11 +215,11 @@ export async function uploadLecturerAvatar(params: {
   const contentType = resolveImageUploadContentType(compressed);
   const extMatch = compressed.name.match(/\.([a-zA-Z0-9]+)$/);
   const ext = extMatch ? extMatch[1].toLowerCase() : 'jpg';
-  const safePath = `${params.userId}/avatar_${Date.now()}.${ext}`;
+  const safePath = `avatars/${params.userId}/avatar_${Date.now()}.${ext}`;
 
   try {
     const { error } = await supabase.storage
-      .from('lecturer-credentials')
+      .from('social-hub-files')
       .upload(safePath, compressed, {
         cacheControl: '3600',
         upsert: true,
@@ -227,7 +227,7 @@ export async function uploadLecturerAvatar(params: {
       });
 
     if (!error) {
-      const { data } = supabase.storage.from('lecturer-credentials').getPublicUrl(safePath);
+      const { data } = supabase.storage.from('social-hub-files').getPublicUrl(safePath);
       if (data?.publicUrl) return data.publicUrl;
     }
   } catch {

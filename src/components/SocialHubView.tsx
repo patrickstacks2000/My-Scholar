@@ -1195,23 +1195,22 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                     {post.attachment_url && (
                       <div className="mt-3">
                         {post.attachment_type?.startsWith('image/') ? (
-                          <div className="rounded-xl border border-slate-200 overflow-hidden bg-slate-50 max-w-md">
+                          <div
+                            className="rounded-xl border border-slate-200 overflow-hidden bg-slate-50 max-w-md select-none"
+                            onContextMenu={(e) => e.preventDefault()}
+                          >
                             <img
                               src={post.attachment_url}
                               alt={post.attachment_name || 'Attached image'}
+                              draggable={false}
                               className="w-full h-auto max-h-80 object-cover"
                             />
                             <div className="px-3.5 py-2.5 bg-white border-t border-slate-200 flex items-center justify-between text-xs text-slate-700">
                               <span className="truncate font-medium">{post.attachment_name || 'Attached Image'}</span>
-                              <a
-                                href={post.attachment_url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="text-[#1E3A5F] hover:underline font-medium inline-flex items-center gap-1 shrink-0"
-                              >
-                                <span>View Full</span>
-                                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                              </a>
+                              <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 shrink-0">
+                                <Lock className="h-3 w-3 text-[#1E3A5F]" aria-hidden="true" />
+                                <span>Preview Only</span>
+                              </span>
                             </div>
                           </div>
                         ) : (

@@ -129,8 +129,8 @@ export interface ShortCourseEnrollment {
   certificate_issued_at?: string | null;
 }
 
-export const MIN_SHORT_COURSE_ZMW = 30;
-export const MAX_SHORT_COURSE_ZMW = 150;
+export const MIN_SHORT_COURSE_ZMW = 0;
+export const MAX_SHORT_COURSE_ZMW = 500;
 export const FINAL_EXAM_PASS_MARK_PERCENT = 75;
 export const FINAL_EXAM_MAX_ATTEMPTS = 1;
 export const FINAL_EXAM_POLICY_BADGE = 'Final Exam: 75% pass mark • 1 attempt only';
@@ -595,10 +595,10 @@ export function validateShortCourseForm(input: {
   if (
     !input.priceZmw.trim() ||
     !Number.isFinite(price) ||
-    price <= MIN_SHORT_COURSE_ZMW ||
-    price >= MAX_SHORT_COURSE_ZMW
+    price < MIN_SHORT_COURSE_ZMW ||
+    price > MAX_SHORT_COURSE_ZMW
   ) {
-    return `Short course price must be strictly between ZMW ${MIN_SHORT_COURSE_ZMW} and ZMW ${MAX_SHORT_COURSE_ZMW}.`;
+    return `Short course price must be between ZMW ${MIN_SHORT_COURSE_ZMW} (free) and ZMW ${MAX_SHORT_COURSE_ZMW}.`;
   }
   const validModules = input.modules.filter((m) => m.title.trim() && m.content.trim());
   if (validModules.length === 0) {

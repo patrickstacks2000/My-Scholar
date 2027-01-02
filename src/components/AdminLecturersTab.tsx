@@ -65,7 +65,7 @@ export function AdminLecturersTab({
   onError,
   onNotice,
 }: AdminLecturersTabProps) {
-  const [statusFilter, setStatusFilter] = useState<LecturerDirectoryFilterStatus>('approved');
+  const [statusFilter, setStatusFilter] = useState<LecturerDirectoryFilterStatus>('all');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
 

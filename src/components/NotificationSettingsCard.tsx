@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertCircle, BellRing, CheckCircle2, Loader2, Mail, Smartphone } from 'lucide-react';
-import { getSupabaseAccessToken, supabase } from '../lib/supabase';
+import { getSupabaseUserAccessToken, supabase } from '../lib/supabase';
 import {
   fetchActivePushDeviceCount,
   getNotificationPermissionState,
@@ -46,8 +46,9 @@ export function NotificationSettingsCard() {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const token = await getSupabaseAccessToken();
+      const token = await getSupabaseUserAccessToken();
       if (!token) {
+        setActiveDeviceCount(0);
         setLoading(false);
         return;
       }
@@ -101,8 +102,8 @@ export function NotificationSettingsCard() {
     setStatusMsg(null);
     setErrorMsg(null);
     try {
-      const token = await getSupabaseAccessToken();
-      if (!token) throw new Error('Sign in again to save notification settings.');
+      const token = await getSupabaseUserAccessToken();
+      if (!token) throw new Error('Sign in with a personal MyScholar account to save notification settings.');
       const res = await fetch('/api/notifications/preferences', {
         method: 'PUT',
         headers: {
@@ -155,7 +156,7 @@ export function NotificationSettingsCard() {
     setStatusMsg(null);
     setErrorMsg(null);
     try {
-      const token = await getSupabaseAccessToken();
+      const token = await getSupabaseUserAccessToken();
       if (permission === 'granted') {
         await unsubscribeBrowserFromPush(token);
         setPermission(getNotificationPermissionState());

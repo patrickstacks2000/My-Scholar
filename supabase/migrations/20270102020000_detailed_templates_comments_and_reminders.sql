@@ -38,8 +38,7 @@ ON CONFLICT (slug) DO UPDATE SET
   summary = EXCLUDED.summary,
   default_methodology = EXCLUDED.default_methodology,
   locale = EXCLUDED.locale,
-  sections = EXCLUDED.sections,
-  updated_at = now();
+  sections = EXCLUDED.sections;
 
 NOTIFY pgrst, 'reload schema';
 

@@ -1737,6 +1737,8 @@ async function startServer() {
         lecturerLedgerRes,
         marketplaceProfilesRes,
         peerConnectionsRes,
+        studyRoomsRes,
+        studyGroupsRes,
       ] = await Promise.all([
         fetch(
           `${SUPABASE_URL}/rest/v1/profiles?select=id,username,email,role,onboarding_completed,full_name,correspondence_email,phone_number,institution_id,institution_name,is_self_employed,program_id,year_of_study,subscription_tier,trial_ends_at,subscription_ends_at,qualifications,years_of_experience,qualification_doc_url,qualification_doc_name,lecturer_verified,verification_status,is_suspended,is_marketplace_player,session_duration_mins,session_rate_zmw,created_at&order=created_at.desc`,
@@ -1791,6 +1793,14 @@ async function startServer() {
         ).catch(() => null),
         fetch(
           `${SUPABASE_URL}/rest/v1/peer_connections?select=id,requester_id,addressee_id,status`,
+          { headers }
+        ).catch(() => null),
+        fetch(
+          `${SUPABASE_URL}/rest/v1/study_rooms?select=*&order=created_at.desc`,
+          { headers }
+        ).catch(() => null),
+        fetch(
+          `${SUPABASE_URL}/rest/v1/study_groups?select=*&order=created_at.desc`,
           { headers }
         ).catch(() => null),
       ]);
@@ -1959,9 +1969,31 @@ async function startServer() {
         courseEnrollmentsRes && courseEnrollmentsRes.ok
           ? ((await courseEnrollmentsRes.json()) as Array<Record<string, unknown>>)
           : [];
-      const rawSocialPosts = socialPostsRes.ok
-        ? ((await socialPostsRes.json()) as Array<Record<string, unknown>>)
-        : [];
+      let rawSocialPosts: Array<Record<string, unknown>> = [];
+      if (socialPostsRes.ok) {
+        rawSocialPosts = (await socialPostsRes.json()) as Array<Record<string, unknown>>;
+      } else {
+        const socialFallbacks = [
+          `${SUPABASE_URL}/rest/v1/social_posts?select=id,author_id,course_code,post_type,body,shared_url,attachment_url,attachment_name,created_at&order=created_at.desc`,
+          `${SUPABASE_URL}/rest/v1/social_posts?select=*&order=created_at.desc`,
+          `${SUPABASE_URL}/rest/v1/social_posts?select=*`,
+        ];
+        for (const fallbackUrl of socialFallbacks) {
+          const fbRes = await fetch(fallbackUrl, { headers }).catch(() => null);
+          if (fbRes && fbRes.ok) {
+            rawSocialPosts = (await fbRes.json()) as Array<Record<string, unknown>>;
+            break;
+          }
+        }
+      }
+      const rawStudyRooms =
+        studyRoomsRes && studyRoomsRes.ok
+          ? ((await studyRoomsRes.json()) as Array<Record<string, unknown>>)
+          : [];
+      const rawStudyGroups =
+        studyGroupsRes && studyGroupsRes.ok
+          ? ((await studyGroupsRes.json()) as Array<Record<string, unknown>>)
+          : [];
       const rawPayments =
         paymentsRes && paymentsRes.ok
           ? ((await paymentsRes.json()) as Array<Record<string, unknown>>)
@@ -2144,6 +2176,26 @@ async function startServer() {
         (p) => String(p.status || 'pending').toLowerCase() === 'pending'
       ).length;
 
+      const studyRooms = rawStudyRooms.map((room) => {
+        const hostId = String(room.host_id || room.created_by || '');
+        const host = hostId ? profileById.get(hostId) : undefined;
+        return {
+          ...room,
+          host_id: hostId || null,
+          host_name: host ? String(host.full_name || host.username || 'Host') : room.host_name ? String(room.host_name) : null,
+        };
+      });
+
+      const studyGroups = rawStudyGroups.map((group) => {
+        const creatorId = String(group.created_by || group.author_id || group.owner_id || '');
+        const creator = creatorId ? profileById.get(creatorId) : undefined;
+        return {
+          ...group,
+          created_by: creatorId || null,
+          creator_name: creator ? String(creator.full_name || creator.username || 'Creator') : null,
+        };
+      });
+
       const counts = {
         totalStudents: profiles.filter((p) => p.role === 'student').length,
         totalLecturers: profiles.filter((p) => p.role === 'lecturer').length,
@@ -2162,6 +2214,8 @@ async function startServer() {
         totalShortCourses: shortCourses.length,
         totalResources: resources.length,
         totalSocialPosts: socialPosts.length,
+        totalStudyRooms: studyRooms.length,
+        totalStudyGroups: studyGroups.length,
         totalMarketplacePlayers: profiles.filter((p) => p.is_marketplace_player === true).length,
         totalPeerConnections: totalAcceptedPeerConnections,
         pendingPeerRequestsCount: totalPendingPeerRequests,
@@ -2175,6 +2229,8 @@ async function startServer() {
         pendingLecturers,
         resources,
         socialPosts,
+        studyRooms,
+        studyGroups,
         payments,
         subscriptions,
         lecturerLedger,
@@ -5407,6 +5463,94 @@ async function startServer() {
     } catch (err) {
       logServerError('admin.socialPosts.delete', err);
       res.status(500).json({ error: 'Unable to remove social post.' });
+    }
+  });
+
+  app.delete('/api/admin/study-rooms/:id', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req.headers.authorization);
+    if (!auth.valid) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const roomId = String(req.params.id || '').trim();
+    if (!roomId || !/^[A-Za-z0-9-]+$/.test(roomId)) {
+      res.status(400).json({ error: 'Invalid study room ID.' });
+      return;
+    }
+
+    const { key, usingServiceRole } = getSupabaseServerKey();
+    try {
+      const delRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/study_rooms?id=eq.${encodeURIComponent(roomId)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            apikey: key,
+            Authorization: `Bearer ${key}`,
+            Prefer: 'return=representation',
+          },
+        }
+      );
+      const rows = (await delRes.json()) as Array<Record<string, unknown>> & { message?: string };
+      if (!delRes.ok) {
+        res.status(delRes.status).json({ error: rows?.message || 'Unable to remove study room.' });
+        return;
+      }
+      if (!usingServiceRole && (!Array.isArray(rows) || rows.length === 0)) {
+        res.status(403).json({
+          error: 'Administrator server permissions blocked study room removal.',
+        });
+        return;
+      }
+      res.json({ deletedId: roomId });
+    } catch (err) {
+      logServerError('admin.studyRooms.delete', err);
+      res.status(500).json({ error: 'Unable to remove study room.' });
+    }
+  });
+
+  app.delete('/api/admin/study-groups/:id', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req.headers.authorization);
+    if (!auth.valid) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const groupId = String(req.params.id || '').trim();
+    if (!groupId || !/^[A-Za-z0-9-]+$/.test(groupId)) {
+      res.status(400).json({ error: 'Invalid study group ID.' });
+      return;
+    }
+
+    const { key, usingServiceRole } = getSupabaseServerKey();
+    try {
+      const delRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/study_groups?id=eq.${encodeURIComponent(groupId)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            apikey: key,
+            Authorization: `Bearer ${key}`,
+            Prefer: 'return=representation',
+          },
+        }
+      );
+      const rows = (await delRes.json()) as Array<Record<string, unknown>> & { message?: string };
+      if (!delRes.ok) {
+        res.status(delRes.status).json({ error: rows?.message || 'Unable to remove study group.' });
+        return;
+      }
+      if (!usingServiceRole && (!Array.isArray(rows) || rows.length === 0)) {
+        res.status(403).json({
+          error: 'Administrator server permissions blocked study group removal.',
+        });
+        return;
+      }
+      res.json({ deletedId: groupId });
+    } catch (err) {
+      logServerError('admin.studyGroups.delete', err);
+      res.status(500).json({ error: 'Unable to remove study group.' });
     }
   });
 

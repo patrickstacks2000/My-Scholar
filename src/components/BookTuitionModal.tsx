@@ -63,6 +63,9 @@ export function BookTuitionModal({
   const [sessionDateTime, setSessionDateTime] = useState(getDefaultDateTimeLocal);
   const [hours, setHours] = useState<number>(1);
   const [sessionMode, setSessionMode] = useState<SessionMode>('online');
+  const [makeOffer, setMakeOffer] = useState(false);
+  const [offeredRateZmw, setOfferedRateZmw] = useState('');
+  const [offerNote, setOfferNote] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<string>('airtel_money');
   const [payerPhone, setPayerPhone] = useState(studentProfile.phone_number ?? '');
   const [referenceCode, setReferenceCode] = useState('');
@@ -117,6 +120,9 @@ export function BookTuitionModal({
     setPaymentMethod('airtel_money');
     setPayerPhone(studentProfile.phone_number ?? '');
     setReferenceCode('');
+    setMakeOffer(false);
+    setOfferedRateZmw('');
+    setOfferNote('');
     setErrorMessage(null);
   }, [open, entry, courseOptions, studentProfile.phone_number]);
 
@@ -136,8 +142,11 @@ export function BookTuitionModal({
   const { lecturer } = entry;
   const lecturerName = lecturer.full_name || lecturer.username;
   const baseDurHours = Math.max(0.5, (entry.defaultDurationMins || 60) / 60);
-  const effectiveHourlyRate =
+  const listedHourlyRate =
     entry.sessionRateZmw > 0 ? Math.round((entry.sessionRateZmw / baseDurHours) * 100) / 100 : 0;
+  const parsedOffer = offeredRateZmw.trim() !== '' ? Number(offeredRateZmw) : NaN;
+  const effectiveHourlyRate =
+    makeOffer && Number.isFinite(parsedOffer) ? Math.max(0, Math.min(500, parsedOffer)) : listedHourlyRate;
   const totalFeeZmw = Math.round(effectiveHourlyRate * hours * 100) / 100;
   const airtelConfig = PAYMENT_METHODS.airtel_money;
 
@@ -162,14 +171,16 @@ export function BookTuitionModal({
       setErrorMessage('This lecturer only offers In-Person sessions.');
       return;
     }
-    if (referenceCode.trim().length < 4) {
+    if (makeOffer) {
+      if (offeredRateZmw.trim() === '' || !Number.isFinite(parsedOffer) || parsedOffer < 0 || parsedOffer > 500) {
+        setErrorMessage('Enter a custom offer between ZMW 0 (free) and ZMW 500 per hour.');
+        return;
+      }
+    }
+    if (totalFeeZmw > 0 && referenceCode.trim().length < 4) {
       setErrorMessage(
         'Enter your Airtel Money Transaction / Reference SMS Code (at least 4 characters).'
       );
-      return;
-    }
-    if (totalFeeZmw <= 0) {
-      setErrorMessage('This lecturer has not configured an hourly rate yet.');
       return;
     }
 
@@ -184,9 +195,11 @@ export function BookTuitionModal({
         sessionDateIso: isoDate,
         hours,
         sessionMode,
-        paymentMethod,
-        payerPhone: payerPhone.trim() || undefined,
-        referenceCode: referenceCode.trim(),
+        paymentMethod: totalFeeZmw > 0 ? paymentMethod : 'free',
+        payerPhone: totalFeeZmw > 0 ? payerPhone.trim() || undefined : undefined,
+        referenceCode: totalFeeZmw > 0 ? referenceCode.trim() : '',
+        offeredRateZmw: makeOffer ? Math.round(parsedOffer * 100) / 100 : null,
+        offerNote: makeOffer ? offerNote.trim() : undefined,
       });
       onBooked(result.booking, topicNote.trim());
     } catch (err) {
@@ -424,24 +437,84 @@ export function BookTuitionModal({
             </div>
           </div>
 
+          {/* Optional Student Custom Offer */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={makeOffer}
+                onChange={(e) => {
+                  setMakeOffer(e.target.checked);
+                  if (e.target.checked && !offeredRateZmw) {
+                    setOfferedRateZmw(String(Math.min(500, listedHourlyRate || 0)));
+                  }
+                }}
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F]"
+              />
+              <div>
+                <span className="text-sm font-semibold text-slate-900">
+                  Propose a custom offer to this lecturer
+                </span>
+                <p className="text-xs text-slate-600">
+                  Suggest your preferred hourly rate (ZMW 0 for a free request, up to ZMW 500/hr).
+                </p>
+              </div>
+            </label>
+            {makeOffer && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label htmlFor="booking-offer-rate" className="block text-xs font-medium text-slate-700 mb-1">
+                    Your Offer (ZMW / hr)
+                  </label>
+                  <input
+                    id="booking-offer-rate"
+                    type="number"
+                    min={0}
+                    max={500}
+                    step={5}
+                    value={offeredRateZmw}
+                    onChange={(e) => setOfferedRateZmw(e.target.value)}
+                    placeholder="0 – 500"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm tabular-nums text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="booking-offer-note" className="block text-xs font-medium text-slate-700 mb-1">
+                    Offer Note <span className="text-slate-400">(optional)</span>
+                  </label>
+                  <input
+                    id="booking-offer-note"
+                    type="text"
+                    value={offerNote}
+                    onChange={(e) => setOfferNote(e.target.value)}
+                    placeholder="e.g. Exam revision bundle"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1E3A5F] focus:outline-none"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Fee Summary */}
           <div className="rounded-xl border border-[#1E3A5F]/20 bg-[#1E3A5F]/5 px-4 py-3.5 flex items-center justify-between gap-4">
             <div className="text-sm text-slate-700 flex items-center gap-2">
               <Calendar className="h-4 w-4 text-[#1E3A5F] shrink-0" aria-hidden="true" />
               <span>
-                Total Tuition Fee ({hours} hr{hours === 1 ? '' : 's'} ×{' '}
-                {formatZmw(effectiveHourlyRate)}/hr)
+                {makeOffer ? 'Proposed Offer Total' : 'Total Tuition Fee'} ({hours} hr
+                {hours === 1 ? '' : 's'} ×{' '}
+                {effectiveHourlyRate === 0 ? 'Free' : `${formatZmw(effectiveHourlyRate)}/hr`})
               </span>
             </div>
             <span
               data-testid="booking-total-fee"
               className="font-display text-xl font-bold text-[#1E3A5F] tabular-nums"
             >
-              {formatZmw(totalFeeZmw)}
+              {totalFeeZmw === 0 ? 'Free (ZMW 0)' : formatZmw(totalFeeZmw)}
             </span>
           </div>
 
-          {/* Step 2: Manual Mobile Money Payment */}
+          {/* Step 2: Manual Mobile Money Payment (skipped for free sessions/offers) */}
+          {totalFeeZmw > 0 ? (
           <div className="space-y-4 pt-1 border-t border-slate-200">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
@@ -540,11 +613,20 @@ export function BookTuitionModal({
               />
             </div>
           </div>
+          ) : (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
+              No Mobile Money payment is required for a <strong>Free (ZMW 0)</strong> session or request. Your booking will be sent directly to the lecturer for confirmation.
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
             <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
               <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Lecturer contact unlocks once paid &amp; confirmed</span>
+              <span>
+                {totalFeeZmw === 0
+                  ? 'Free request — awaiting lecturer confirmation'
+                  : 'Lecturer contact unlocks once paid & confirmed'}
+              </span>
             </span>
 
             <div className="flex items-center gap-2.5">
@@ -569,7 +651,15 @@ export function BookTuitionModal({
                 ) : (
                   <>
                     <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                    <span>Submit Booking &amp; Payment Ref</span>
+                    <span>
+                      {totalFeeZmw === 0
+                        ? makeOffer
+                          ? 'Send Free Offer'
+                          : 'Request Free Session'
+                        : makeOffer
+                          ? 'Submit Offer & Payment Ref'
+                          : 'Submit Booking & Payment Ref'}
+                    </span>
                   </>
                 )}
               </button>

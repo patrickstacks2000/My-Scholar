@@ -36,6 +36,7 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
   const [moduleSummary, setModuleSummary] = useState('');
   const [moduleFile, setModuleFile] = useState<File | null>(null);
   const [modulePreview, setModulePreview] = useState(true);
+  const [customSlides, setCustomSlides] = useState<Array<{ title: string; body: string; speakerNotes: string }>>([]);
   const [assessmentTitle, setAssessmentTitle] = useState('');
   const [assessmentType, setAssessmentType] = useState<StudioAssessment['assessment_type']>('quiz');
   const [timeLimit, setTimeLimit] = useState('600');
@@ -47,6 +48,8 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
   const [questionPrompt, setQuestionPrompt] = useState('');
   const [questionOptions, setQuestionOptions] = useState('');
   const [correctAnswer, setCorrectAnswer] = useState('0');
+  const [shortAnswerKey, setShortAnswerKey] = useState('');
+  const [questionExplanation, setQuestionExplanation] = useState('');
   const [questionPoints, setQuestionPoints] = useState('1');
   const [questions, setQuestions] = useState<StudioQuestion[]>([]);
 
@@ -158,6 +161,7 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
             content: moduleContent,
             summary: moduleSummary,
             is_preview: modulePreview,
+            slides_json: customSlides.filter((s) => s.title.trim() || s.body.trim()),
             file,
           }),
         },
@@ -169,8 +173,15 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
       setModuleContent('');
       setModuleSummary('');
       setModuleFile(null);
+      setCustomSlides([]);
       setModulePreview(true);
-      setMessage(module.file_sha256 ? `PDF validated (${module.page_count} pages); SHA-256 deduplication passed.` : 'Module added.');
+      setMessage(
+        module.file_sha256
+          ? `PDF validated (${module.page_count} pages); SHA-256 deduplication passed.`
+          : customSlides.length > 0
+            ? `Module added with ${customSlides.length} custom slide${customSlides.length === 1 ? '' : 's'}.`
+            : 'Module added.'
+      );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Unable to add course module.');
     } finally {
@@ -278,20 +289,29 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
       setError('MCQ questions need at least two options, one on each line.');
       return;
     }
+    const parsedMcqIndex = Math.max(0, Math.min(options.length - 1, Number(correctAnswer) || 0));
     const answer = questionType === 'mcq'
-      ? Number(correctAnswer)
+      ? parsedMcqIndex
       : questionType === 'true_false'
         ? correctAnswer === 'true'
-        : null;
+        : shortAnswerKey.trim() || null;
+    if (questionType === 'short_answer' && !shortAnswerKey.trim()) {
+      setError('Enter the expected answer or marking rubric for this short-answer question.');
+      return;
+    }
     setQuestions((items) => [...items, {
       question_type: questionType,
       prompt: questionPrompt.trim(),
       options_json: questionType === 'true_false' ? ['True', 'False'] : options,
       correct_answer_json: answer,
       points: Number(questionPoints) || 1,
+      explanation: questionExplanation.trim(),
     }]);
     setQuestionPrompt('');
     setQuestionOptions('');
+    setShortAnswerKey('');
+    setQuestionExplanation('');
+    setCorrectAnswer(questionType === 'true_false' ? 'true' : '0');
     setError('');
   };
 
@@ -417,7 +437,33 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
             <label className="text-sm text-slate-700">Title<input required minLength={4} value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value, slug: form.slug || slugify(e.target.value) })} className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2" /></label>
             <label className="text-sm text-slate-700">Slug<input required value={form.slug} onChange={(e) => setForm({ ...form, slug: slugify(e.target.value) })} className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2" /></label>
             <label className="text-sm text-slate-700">Institution code<input required placeholder="UNZA, CBU, ECZ" value={form.institution_code} onChange={(e) => setForm({ ...form, institution_code: e.target.value.toUpperCase() })} className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2" /></label>
-            <label className="text-sm text-slate-700">Price (ZMW; strictly 30–150)<input required type="number" min="30.01" max="149.99" step="0.01" value={form.price_zmw} onChange={(e) => setForm({ ...form, price_zmw: e.target.value })} className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2" /></label>
+            <div className="text-sm text-slate-700">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="studio-price-zmw">Price (ZMW 0–500)</label>
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, price_zmw: '0' })}
+                  className={`rounded border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                    Number(form.price_zmw) === 0
+                      ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Make Free (ZMW 0)
+                </button>
+              </div>
+              <input
+                id="studio-price-zmw"
+                required
+                type="number"
+                min="0"
+                max="500"
+                step="0.01"
+                value={form.price_zmw}
+                onChange={(e) => setForm({ ...form, price_zmw: e.target.value })}
+                className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2"
+              />
+            </div>
             <label className="text-sm text-slate-700">Preview slide limit<input required type="number" min="0" max="50" value={form.preview_slide_limit} onChange={(e) => setForm({ ...form, preview_slide_limit: e.target.value })} className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2" /></label>
             <label className="text-sm text-slate-700">Category<input value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2" /></label>
             <label className="text-sm text-slate-700 sm:col-span-2">Summary<textarea rows={2} value={form.summary} onChange={(e) => setForm({ ...form, summary: e.target.value })} className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2" /></label>
@@ -447,7 +493,116 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
                   }
                 }} className="min-w-0 text-xs" /></label>
               </div>
-              <textarea rows={4} placeholder="Module notes / extracted slide text" value={moduleContent} onChange={(e) => setModuleContent(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              <textarea rows={3} placeholder="Module notes / extracted slide text (optional if adding custom slides below)" value={moduleContent} onChange={(e) => setModuleContent(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              {/* Custom Slides Builder */}
+              <div className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-900">
+                      Custom Slides ({customSlides.length})
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Add your own lesson slides directly without uploading a PDF.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCustomSlides((prev) => [
+                        ...prev,
+                        { title: `Slide ${prev.length + 1}`, body: '', speakerNotes: '' },
+                      ])
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#1E3A5F]/30 bg-white px-2.5 py-1.5 text-xs font-semibold text-[#1E3A5F] hover:bg-blue-50"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Add Slide</span>
+                  </button>
+                </div>
+                {customSlides.map((slide, sIdx) => (
+                  <div key={sIdx} className="space-y-2 rounded-lg border border-slate-200 bg-white p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wide text-[#1E3A5F]">
+                        Slide {sIdx + 1}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={sIdx === 0}
+                          onClick={() =>
+                            setCustomSlides((prev) => {
+                              const next = [...prev];
+                              [next[sIdx - 1], next[sIdx]] = [next[sIdx], next[sIdx - 1]];
+                              return next;
+                            })
+                          }
+                          aria-label="Move slide up"
+                          className="rounded p-1 text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={sIdx === customSlides.length - 1}
+                          onClick={() =>
+                            setCustomSlides((prev) => {
+                              const next = [...prev];
+                              [next[sIdx + 1], next[sIdx]] = [next[sIdx], next[sIdx + 1]];
+                              return next;
+                            })
+                          }
+                          aria-label="Move slide down"
+                          className="rounded p-1 text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCustomSlides((prev) => prev.filter((_, idx) => idx !== sIdx))
+                          }
+                          className="rounded px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-50"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="Slide title"
+                      value={slide.title}
+                      onChange={(e) =>
+                        setCustomSlides((prev) =>
+                          prev.map((item, idx) => (idx === sIdx ? { ...item, title: e.target.value } : item))
+                        )
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+                    />
+                    <textarea
+                      rows={2}
+                      placeholder="Slide content / key bullet points"
+                      value={slide.body}
+                      onChange={(e) =>
+                        setCustomSlides((prev) =>
+                          prev.map((item, idx) => (idx === sIdx ? { ...item, body: e.target.value } : item))
+                        )
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Speaker notes / exam tip (optional)"
+                      value={slide.speakerNotes}
+                      onChange={(e) =>
+                        setCustomSlides((prev) =>
+                          prev.map((item, idx) => (idx === sIdx ? { ...item, speakerNotes: e.target.value } : item))
+                        )
+                      }
+                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600"
+                    />
+                  </div>
+                ))}
+              </div>
               <textarea rows={2} placeholder="Module summary" value={moduleSummary} onChange={(e) => setModuleSummary(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <div className="flex flex-wrap items-center gap-3">
                 <button type="button" disabled={busy} onClick={() => void runAiAssist('summary')} className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E3A5F]/30 px-3 py-2 text-sm text-[#1E3A5F]"><Sparkles className="h-4 w-4" />AI summary</button>
@@ -482,14 +637,99 @@ export function LecturerCourseStudio({ profile }: LecturerCourseStudioProps) {
               </div>
               <div className="space-y-3 rounded-lg bg-slate-50 p-4">
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <select value={questionType} onChange={(e) => setQuestionType(e.target.value as StudioQuestion['question_type'])} className="rounded-lg border border-slate-300 px-3 py-2 text-sm"><option value="mcq">Multiple choice</option><option value="true_false">True / False</option><option value="short_answer">Short answer</option></select>
-                  <input type="number" min="0.1" step="0.1" value={questionPoints} onChange={(e) => setQuestionPoints(e.target.value)} aria-label="Question points" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                  <select
+                    value={questionType}
+                    onChange={(e) => {
+                      const next = e.target.value as StudioQuestion['question_type'];
+                      setQuestionType(next);
+                      setCorrectAnswer(next === 'true_false' ? 'true' : '0');
+                    }}
+                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  >
+                    <option value="mcq">Multiple choice</option>
+                    <option value="true_false">True / False</option>
+                    <option value="short_answer">Short answer</option>
+                  </select>
+                  <input type="number" min="0.1" step="0.1" value={questionPoints} onChange={(e) => setQuestionPoints(e.target.value)} aria-label="Question points" placeholder="Points" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
                 </div>
                 <textarea rows={2} placeholder="Question prompt" value={questionPrompt} onChange={(e) => setQuestionPrompt(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-                {questionType === 'mcq' && <><textarea rows={3} placeholder={'One answer option per line'} value={questionOptions} onChange={(e) => setQuestionOptions(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" /><label className="text-xs">Correct option index (0-based)<input type="number" min="0" value={correctAnswer} onChange={(e) => setCorrectAnswer(e.target.value)} className="ml-2 w-24 rounded border border-slate-300 px-2 py-1" /></label></>}
-                {questionType === 'true_false' && <label className="text-xs">Correct answer <select value={correctAnswer} onChange={(e) => setCorrectAnswer(e.target.value)} className="ml-2 rounded border border-slate-300 p-1"><option value="true">True</option><option value="false">False</option></select></label>}
-                <div className="flex flex-wrap gap-2"><button type="button" onClick={() => void runAiAssist('questions')} className="inline-flex items-center gap-1 rounded border border-[#1E3A5F]/30 px-3 py-2 text-xs text-[#1E3A5F]"><Sparkles className="h-3.5 w-3.5" />AI draft</button><button type="button" onClick={addQuestion} className="rounded border border-slate-300 px-3 py-2 text-xs">Add question ({questions.length})</button></div>
-                {questions.map((question, index) => <div key={`${index}-${question.prompt}`} className="text-xs text-slate-600">{index + 1}. {question.prompt}{question.options_json.length > 0 && <span className="ml-1">({question.options_json.join(' / ')})</span>}<span className="ml-1 font-medium">Answer: {String(question.correct_answer_json)}</span><button type="button" onClick={() => setQuestions((items) => items.filter((_, i) => i !== index))} className="ml-2 text-red-700">Remove</button></div>)}
+                {questionType === 'mcq' && (() => {
+                  const parsedOpts = questionOptions.split('\n').map((o) => o.trim()).filter(Boolean);
+                  return (
+                    <>
+                      <textarea rows={3} placeholder="One answer option per line (minimum 2 options)" value={questionOptions} onChange={(e) => setQuestionOptions(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                      <label className="block text-xs font-medium text-slate-700">
+                        Correct Answer Key *
+                        <select
+                          value={correctAnswer}
+                          onChange={(e) => setCorrectAnswer(e.target.value)}
+                          className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                        >
+                          {parsedOpts.length > 0 ? (
+                            parsedOpts.map((opt, idx) => (
+                              <option key={idx} value={String(idx)}>
+                                Option {idx + 1}: {opt.slice(0, 80)}
+                              </option>
+                            ))
+                          ) : (
+                            <option value="0">Add options above first</option>
+                          )}
+                        </select>
+                      </label>
+                    </>
+                  );
+                })()}
+                {questionType === 'true_false' && (
+                  <label className="block text-xs font-medium text-slate-700">
+                    Correct Answer Key *
+                    <select value={correctAnswer} onChange={(e) => setCorrectAnswer(e.target.value)} className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                      <option value="true">True</option>
+                      <option value="false">False</option>
+                    </select>
+                  </label>
+                )}
+                {questionType === 'short_answer' && (
+                  <label className="block text-xs font-medium text-slate-700">
+                    Expected Answer / Marking Rubric *
+                    <textarea
+                      rows={2}
+                      placeholder="Enter the model answer or key points required for full marks…"
+                      value={shortAnswerKey}
+                      onChange={(e) => setShortAnswerKey(e.target.value)}
+                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                    />
+                  </label>
+                )}
+                <input
+                  type="text"
+                  placeholder="Answer explanation / feedback shown after grading (optional)"
+                  value={questionExplanation}
+                  onChange={(e) => setQuestionExplanation(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700"
+                />
+                <div className="flex flex-wrap gap-2"><button type="button" onClick={() => void runAiAssist('questions')} className="inline-flex items-center gap-1 rounded border border-[#1E3A5F]/30 px-3 py-2 text-xs text-[#1E3A5F]"><Sparkles className="h-3.5 w-3.5" />AI draft</button><button type="button" onClick={addQuestion} className="rounded border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100">Add question ({questions.length})</button></div>
+                {questions.map((question, index) => (
+                  <div key={`${index}-${question.prompt}`} className="rounded border border-slate-200 bg-white p-2.5 text-xs text-slate-700 space-y-0.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="font-medium text-slate-900">
+                        {index + 1}. {question.prompt} ({question.points} pt{question.points === 1 ? '' : 's'})
+                      </span>
+                      <button type="button" onClick={() => setQuestions((items) => items.filter((_, i) => i !== index))} className="shrink-0 text-red-700 hover:underline">Remove</button>
+                    </div>
+                    {question.options_json.length > 0 && (
+                      <p className="text-slate-500">Options: {question.options_json.join(' | ')}</p>
+                    )}
+                    <p className="font-semibold text-emerald-800">
+                      Answer:{' '}
+                      {question.question_type === 'mcq' && typeof question.correct_answer_json === 'number'
+                        ? question.options_json[question.correct_answer_json] ?? `Option ${question.correct_answer_json + 1}`
+                        : String(question.correct_answer_json ?? '—')}
+                    </p>
+                    {question.explanation && (
+                      <p className="text-slate-500 italic">Explanation: {question.explanation}</p>
+                    )}
+                  </div>
+                ))}
               </div>
               <div className="flex flex-wrap items-center gap-3">
                 <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={publishAssessment} onChange={(e) => setPublishAssessment(e.target.checked)} />Publish assessment</label>

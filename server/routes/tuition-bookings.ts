@@ -291,13 +291,24 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
       ? 'in_person'
       : 'online';
 
+    const rawOfferedRate = body.offered_rate_zmw ?? body.offeredRateZmw;
+    const hasCustomOffer =
+      rawOfferedRate !== undefined &&
+      rawOfferedRate !== null &&
+      String(rawOfferedRate).trim() !== '';
+    const offeredRateNum = hasCustomOffer ? Number(rawOfferedRate) : null;
+    if (
+      hasCustomOffer &&
+      (offeredRateNum === null || !Number.isFinite(offeredRateNum) || offeredRateNum < 0 || offeredRateNum > 500)
+    ) {
+      res.status(400).json({ error: 'Custom offer must be between ZMW 0 (free) and ZMW 500 per hour.' });
+      return;
+    }
+    const offerNote = String(body.offer_note ?? body.offerNote ?? '').trim().slice(0, 400);
+
     const referenceCode = String(body.reference_code ?? body.referenceCode ?? '')
       .trim()
       .slice(0, 120);
-    if (referenceCode.length < 4) {
-      res.status(400).json({ error: 'Enter your Mobile Money Transaction / Reference Code (at least 4 characters).' });
-      return;
-    }
 
     const rawMethod = String(body.payment_method ?? body.paymentMethod ?? 'airtel_money')
       .trim()
@@ -332,27 +343,53 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
         return;
       }
 
-      // Authoritative server-side total calculation
-      const baseRate = lecturer.hourly_rate_zmw > 0 ? lecturer.hourly_rate_zmw : 0;
+      // Authoritative server-side total calculation (allows ZMW 0 free or student custom offer 0..500)
+      const baseRate = lecturer.hourly_rate_zmw >= 0 ? lecturer.hourly_rate_zmw : 0;
       const baseDurationHours = Math.max(0.5, lecturer.session_duration_mins / 60);
-      const effectiveHourly = baseRate > 0 ? baseRate / baseDurationHours : 0;
+      const effectiveHourly = hasCustomOffer && offeredRateNum !== null
+        ? Math.round(offeredRateNum * 100) / 100
+        : baseRate > 0
+          ? baseRate / baseDurationHours
+          : 0;
       const totalZmw = Math.round(effectiveHourly * hours * 100) / 100;
-      if (!Number.isFinite(totalZmw) || totalZmw <= 0) {
-        res.status(400).json({ error: 'This lecturer has not set an hourly session rate yet.' });
+      if (!Number.isFinite(totalZmw) || totalZmw < 0 || totalZmw > 500 * hours) {
+        res.status(400).json({ error: 'Invalid session amount. Rate must be between ZMW 0 and ZMW 500 per hour.' });
         return;
       }
 
-      // Prevent duplicate reference code reuse
-      const dupCheck = await supaFetch(
-        `/rest/v1/payments?reference_code=eq.${encodeURIComponent(referenceCode)}&select=id&limit=1`
-      );
-      if (dupCheck.ok) {
-        const dupRows = (await dupCheck.json()) as Array<{ id: string }>;
-        if (dupRows.length > 0) {
-          res.status(409).json({ error: 'This payment reference code has already been submitted.' });
-          return;
+      if (totalZmw > 0 && referenceCode.length < 4) {
+        res.status(400).json({
+          error: 'Enter your Mobile Money Transaction / Reference Code (at least 4 characters).',
+        });
+        return;
+      }
+
+      // Prevent duplicate reference code reuse for paid bookings
+      if (totalZmw > 0 && referenceCode) {
+        const dupCheck = await supaFetch(
+          `/rest/v1/payments?reference_code=eq.${encodeURIComponent(referenceCode)}&select=id&limit=1`
+        );
+        if (dupCheck.ok) {
+          const dupRows = (await dupCheck.json()) as Array<{ id: string }>;
+          if (dupRows.length > 0) {
+            res.status(409).json({ error: 'This payment reference code has already been submitted.' });
+            return;
+          }
         }
       }
+
+      const initialStatus =
+        totalZmw === 0
+          ? 'pending'
+          : hasCustomOffer
+            ? 'pending'
+            : 'awaiting_payment_verification';
+      const combinedNote = [
+        topicNote ? `Topic: ${topicNote}` : '',
+        hasCustomOffer ? `Student Offer: ZMW ${offeredRateNum}/hr${offerNote ? ` (${offerNote})` : ''}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ');
 
       // Insert booking (schema-safe fallback if extended columns/status check aren't migrated yet)
       const fullBookingPayload: Record<string, unknown> = {
@@ -362,12 +399,14 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
         session_date: sessionDateIso,
         duration_mins: durationMins,
         gross_amount_zmw: totalZmw,
-        status: 'awaiting_payment_verification',
+        status: initialStatus,
         session_mode: requestedMode,
-        meeting_link_or_location: topicNote ? `Topic: ${topicNote}` : null,
+        meeting_link_or_location: combinedNote || null,
         topic_note: topicNote || null,
-        payment_reference: referenceCode,
-        payment_method: paymentMethod,
+        payment_reference: totalZmw > 0 ? referenceCode : null,
+        payment_method: totalZmw > 0 ? paymentMethod : 'free',
+        offered_rate_zmw: hasCustomOffer ? offeredRateNum : null,
+        offer_note: hasCustomOffer && offerNote ? offerNote : null,
       };
 
       let bookingRes = await supaFetch('/rest/v1/tuition_bookings', {
@@ -386,9 +425,9 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
             session_date: sessionDateIso,
             duration_mins: durationMins,
             gross_amount_zmw: totalZmw,
-            status: isCheckConstraintError(bookingRes.status, errText) ? 'pending' : 'awaiting_payment_verification',
+            status: isCheckConstraintError(bookingRes.status, errText) ? 'pending' : initialStatus,
             session_mode: requestedMode,
-            meeting_link_or_location: topicNote ? `Topic: ${topicNote}` : null,
+            meeting_link_or_location: combinedNote || null,
           };
           bookingRes = await supaFetch('/rest/v1/tuition_bookings', {
             method: 'POST',
@@ -413,8 +452,31 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
       const booking = bookingRows[0];
       const bookingId = String(booking?.id ?? '');
 
+      if (totalZmw === 0) {
+        res.status(201).json({
+          booking: {
+            ...booking,
+            status: 'pending',
+            topic_note: topicNote || null,
+            payment_reference: null,
+            payment_method: 'free',
+            payment_status: 'free',
+            offered_rate_zmw: hasCustomOffer ? offeredRateNum : 0,
+            offer_note: hasCustomOffer && offerNote ? offerNote : null,
+            lecturer: {
+              id: lecturer.id,
+              full_name: lecturer.full_name,
+              username: lecturer.username,
+              avatar_url: lecturer.avatar_url,
+            },
+          },
+          payment: {},
+        });
+        return;
+      }
+
       // Insert pending tuition payment (separate from ZMW 30 subscriptions & short courses!)
-      const purpose = `Tuition Booking (${courseCode}) with ${lecturer.full_name || lecturer.username} · ${hours} hr${hours === 1 ? '' : 's'}`;
+      const purpose = `${hasCustomOffer ? 'Tuition Offer' : 'Tuition Booking'} (${courseCode}) with ${lecturer.full_name || lecturer.username} · ${hours} hr${hours === 1 ? '' : 's'}`;
       const metadataPayload = {
         booking_id: bookingId,
         lecturer_id: lecturerId,
@@ -425,6 +487,8 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
         duration_mins: durationMins,
         hours,
         session_mode: requestedMode,
+        offered_rate_zmw: hasCustomOffer ? offeredRateNum : null,
+        offer_note: hasCustomOffer && offerNote ? offerNote : null,
       };
 
       const fullPaymentPayload: Record<string, unknown> = {
@@ -617,7 +681,7 @@ export function createTuitionBookingsRouter(deps: TuitionBookingsRouteDeps): Rou
       const meMeta =
         meRow && rowHasExtendedLecturerColumns(meRow) ? null : await fetchAuthMeta(auth.userId);
       if (!meRow || !buildPublicLecturer(meRow, meMeta).is_verified_lecturer) {
-        res.status(403).json({ error: 'Verified lecturer approval required to view incoming tuition bookings.' });
+        res.status(200).json({ bookings: [], requiresVerification: true });
         return;
       }
       if (!bRes.ok) {

@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { InitialsAvatar } from './InitialsAvatar';
-import { supabase } from '../lib/supabase';
+import { ADMIN_SESSION_PROFILE_ID, getSupabaseUserAccessToken, supabase } from '../lib/supabase';
 import { APP_RESUME_EVENT } from '../lib/nativeLifecycle';
 import { useIosKeyboardOffset } from '../hooks/useIosKeyboardOffset';
 import type { PeerRelationshipStatus } from '../utils/fileTypes';
@@ -191,9 +191,16 @@ export function SocialHubInbox({
     activePeerId && (effectiveIsAdmin || (!selectedThread?.isBlocked && isPeerAllowedForDm))
   );
 
+  const isSyntheticAdminOnly = currentUserId === ADMIN_SESSION_PROFILE_ID;
+
   const apiRequest = useCallback(
     async <T,>(url: string, init: RequestInit = {}): Promise<T> => {
-      const token = await getAccessToken();
+      if (isSyntheticAdminOnly) {
+        throw new Error(
+          'Sign in with a personal MyScholar account to use Direct Inbox. For privacy, Admin Portal sessions do not access other users’ private messages.'
+        );
+      }
+      const token = (await getSupabaseUserAccessToken()) ?? (await getAccessToken());
       if (!token) throw new Error('Your session has expired. Sign in again to use Direct Inbox.');
       const response = await fetch(url, {
         ...init,
@@ -205,11 +212,20 @@ export function SocialHubInbox({
       });
       return parseResponse<T>(response);
     },
-    [getAccessToken]
+    [getAccessToken, isSyntheticAdminOnly]
   );
 
   const loadThreads = useCallback(
     async (selectId?: string) => {
+      if (isSyntheticAdminOnly) {
+        setLoadingThreads(false);
+        setThreads([]);
+        setTotalUnread(0);
+        setErrorMessage(
+          'Direct Inbox requires a personal MyScholar account. For privacy, Admin Portal sessions cannot view or send inside other users’ private Direct Messages.'
+        );
+        return;
+      }
       setLoadingThreads(true);
       try {
         const data = await apiRequest<{
@@ -573,7 +589,9 @@ export function SocialHubInbox({
           </h2>
           <p className="mt-0.5 text-xs text-slate-500">
             {effectiveIsAdmin
-              ? 'As an admin, you can message any registered student or lecturer directly.'
+              ? isSyntheticAdminOnly
+                ? 'Privacy boundary: Admin Portal sessions cannot read other users’ private Direct Messages.'
+                : 'Your personal Direct Inbox. For privacy, private DMs between other users remain hidden.'
               : 'Private messages and files with accepted My Scholar peers.'}
           </p>
         </div>
