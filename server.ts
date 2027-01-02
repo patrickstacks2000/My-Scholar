@@ -1959,9 +1959,18 @@ async function startServer() {
       const adminTransactions = adminTxRes.ok
         ? ((await adminTxRes.json()) as Array<Record<string, unknown>>)
         : [];
-      const commissionLedger = ledgerRes.ok
-        ? ((await ledgerRes.json()) as Array<Record<string, unknown>>)
-        : [];
+      let commissionLedger: Array<Record<string, unknown>> = [];
+      if (ledgerRes.ok) {
+        commissionLedger = (await ledgerRes.json()) as Array<Record<string, unknown>>;
+      } else {
+        const fbLedger = await fetch(
+          `${SUPABASE_URL}/rest/v1/commission_ledger?select=*&order=created_at.desc`,
+          { headers }
+        ).catch(() => null);
+        if (fbLedger && fbLedger.ok) {
+          commissionLedger = (await fbLedger.json()) as Array<Record<string, unknown>>;
+        }
+      }
       const enrollments = enrollmentsRes.ok
         ? ((await enrollmentsRes.json()) as Array<Record<string, unknown>>)
         : [];

@@ -1553,7 +1553,7 @@ export function AdminPortalView({
                         </p>
                       ) : (
                         allStudyRooms.map((room) => {
-                          const title = room.title || room.topic || 'Untitled Room';
+                          const title = room.room_name || room.title || room.topic || 'Untitled Room';
                           const busy = actingId === `room:${room.id}`;
                           return (
                             <div

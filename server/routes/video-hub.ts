@@ -43,6 +43,21 @@ router.get('/api/video-hub', async (req: Request, res: Response) => {
       .order('created_at', { ascending: false });
 
     if (error) {
+      const msg = `${error.message ?? ''} ${error.details ?? ''}`;
+      if (error.code === '42P01' || error.code === 'PGRST205' || /video_hub_items/i.test(msg)) {
+        const fb = await client
+          .from('resources')
+          .select('*')
+          .eq('hub_type', 'video')
+          .order('created_at', { ascending: false });
+        if (!fb.error) {
+          const rows = (fb.data ?? [])
+            .filter((r) => (r as Record<string, unknown>).approval_status !== 'rejected')
+            .map((row) => normalizeHubRow(row as Record<string, unknown>));
+          res.json({ items: rows });
+          return;
+        }
+      }
       res.status(500).json({ error: error.message });
       return;
     }

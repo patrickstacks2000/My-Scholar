@@ -3299,6 +3299,15 @@ export async function updateLecturerProfileSettings(params: {
   sessionDurationMins: number;
   sessionRateZmw: number;
 }): Promise<Profile> {
+  if (params.lecturerId === ADMIN_SESSION_PROFILE_ID) {
+    return {
+      ...createAdminSessionProfile(),
+      qualifications: params.qualifications.trim(),
+      session_duration_mins: params.sessionDurationMins,
+      session_rate_zmw: params.sessionRateZmw,
+    };
+  }
+
   const { data, error } = await supabase
     .from('profiles')
     .update({
@@ -3308,7 +3317,7 @@ export async function updateLecturerProfileSettings(params: {
     })
     .eq('id', params.lecturerId)
     .select('*')
-    .single();
+    .maybeSingle();
 
   if (error || !data) {
     throw new Error(error?.message || 'Unable to save lecturer rate and profile settings.');
@@ -4061,6 +4070,12 @@ export async function updateProfilePhoneNumber(
   phoneNumber: string
 ): Promise<Profile> {
   const normalizedPhone = normalizePhoneToE164(phoneNumber) || phoneNumber.trim();
+  if (userId === ADMIN_SESSION_PROFILE_ID) {
+    return {
+      ...createAdminSessionProfile(),
+      phone_number: normalizedPhone,
+    };
+  }
   const { data, error } = await supabase
     .from('profiles')
     .update({
@@ -4068,7 +4083,7 @@ export async function updateProfilePhoneNumber(
     })
     .eq('id', userId)
     .select('*')
-    .single();
+    .maybeSingle();
 
   if (error || !data) {
     throw new Error(error?.message || 'Unable to update phone number.');
@@ -4697,6 +4712,7 @@ export interface AdminOverviewPayload {
 
 export interface AdminStudyRoomRow {
   id: string;
+  room_name?: string | null;
   title?: string | null;
   topic?: string | null;
   course_code?: string | null;
