@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Eye, FileText, Image as ImageIcon, Music, X } from 'lucide-react';
 import { attachmentFileExtension, type ExtractedAttachment } from '../../utils/chatAttachments';
 import { formatFileSize } from '../../utils/social';
+import { ProtectedDocumentPreview } from '../ProtectedDocumentPreview';
 
 interface ChatAttachmentViewProps {
   attachment: ExtractedAttachment;

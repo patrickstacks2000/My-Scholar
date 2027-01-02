@@ -6,11 +6,11 @@ import {
   CloudDownload,
   Download,
   ExternalLink,
+  Eye,
   File as FileIcon,
   FileImage,
   FileSpreadsheet,
   FileText,
-  FolderOpen,
   Link2,
   Loader2,
   Lock,
@@ -82,6 +82,7 @@ import {
 import { notifyMeaningfulActionForPush } from '../utils/pushNotifications';
 import { GeneralPaymentRequestForm } from './GeneralPaymentRequestForm';
 import { EditResourceModal } from './EditResourceModal';
+import { ProtectedDocumentPreview } from './ProtectedDocumentPreview';
 
 const UploadResourceModal = lazy(() =>
   import('./UploadResourceModal').then((m) => ({ default: m.UploadResourceModal }))
@@ -90,6 +91,7 @@ const UploadResourceModal = lazy(() =>
 interface FileHubViewProps {
   profile: Profile;
   adminToken?: string | null;
+  activeMaterialIds?: string[];
 }
 
 const DEFAULT_ACADEMIC_YEARS = [2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018];
@@ -112,7 +114,12 @@ function renderAttachmentIcon(att: ResourceAttachment) {
   return <FileIcon className="h-4 w-4 text-slate-600 shrink-0" aria-hidden="true" />;
 }
 
-export function FileHubView({ profile, adminToken }: FileHubViewProps) {
+export function FileHubView({
+  profile,
+  adminToken,
+  activeMaterialIds = [],
+}: FileHubViewProps) {
+  const activeMaterialIdSet = useMemo(() => new Set(activeMaterialIds), [activeMaterialIds]);
   const [files, setFiles] = useState<Resource[]>([]);
   const [myContributions, setMyContributions] = useState<Resource[]>([]);
   const [institutions, setInstitutions] = useState<Institution[]>([]);
@@ -589,6 +596,8 @@ export function FileHubView({ profile, adminToken }: FileHubViewProps) {
     course_code: string;
     category: string;
     academic_year: number | null;
+    is_paid?: boolean;
+    price_zmw?: number | null;
   }) => {
     if (!editingResource) return;
     setSavingEdit(true);
@@ -1182,6 +1191,16 @@ export function FileHubView({ profile, adminToken }: FileHubViewProps) {
                 const canManage = canUserManageResource(file, profile);
                 const isConfirmingDelete = confirmDeleteId === file.id;
 
+                const isMaterialOwner =
+                  file.uploaded_by === profile.id ||
+                  file.contributor_id === profile.id ||
+                  file.submitted_by_user_id === profile.id;
+                const isMaterialUnlocked =
+                  !file.is_paid ||
+                  profile.role === 'admin' ||
+                  isMaterialOwner ||
+                  activeMaterialIdSet.has(file.id);
+
                 const metaParts: string[] = [];
                 if (file.course_code?.trim()) {
                   metaParts.push(file.course_code.trim());
@@ -1218,9 +1237,22 @@ export function FileHubView({ profile, adminToken }: FileHubViewProps) {
                           </span>
                         )}
                         {file.is_paid && (
-                          <span className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-900 shrink-0">
-                            <Lock className="h-3 w-3" aria-hidden="true" />
-                            <span>Paid · ZMW {Number(file.price_zmw ?? 0).toFixed(2)}</span>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-semibold shrink-0 ${
+                              isMaterialUnlocked
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                : 'border-indigo-200 bg-indigo-50 text-indigo-900'
+                            }`}
+                          >
+                            {isMaterialUnlocked ? (
+                              <Check className="h-3 w-3" aria-hidden="true" />
+                            ) : (
+                              <Lock className="h-3 w-3" aria-hidden="true" />
+                            )}
+                            <span>
+                              {isMaterialUnlocked ? 'Unlocked' : 'Paid'} · ZMW{' '}
+                              {Number(file.price_zmw ?? 0).toFixed(2)}
+                            </span>
                           </span>
                         )}
                       </div>
@@ -1261,7 +1293,7 @@ export function FileHubView({ profile, adminToken }: FileHubViewProps) {
                         <Bookmark className={`h-3.5 w-3.5 ${isSaved ? 'fill-current' : ''}`} aria-hidden="true" />
                       </button>
 
-                      {primaryAttachment && !file.is_paid && (
+                      {(primaryAttachment || showBundleDrawer || file.is_paid) && (
                         <button
                           type="button"
                           disabled={checkingAccessId === file.id}
@@ -1270,37 +1302,12 @@ export function FileHubView({ profile, adminToken }: FileHubViewProps) {
                         >
                           {checkingAccessId === file.id ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          ) : (
-                            <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                          )}
-                          <span>{showBundleDrawer ? 'Open Bundle' : 'View Protected'}</span>
-                        </button>
-                      )}
-                      {(primaryAttachment || showBundleDrawer || file.is_paid) && (
-                        <button
-                          type="button"
-                          disabled={checkingAccessId === file.id}
-                          onClick={() => openViewer(file)}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
-                            file.is_paid
-                              ? 'bg-[#1E3A5F] text-white hover:bg-[#162C49]'
-                              : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
-                          }`}
-                        >
-                          {checkingAccessId === file.id ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          ) : file.is_paid ? (
+                          ) : file.is_paid && !isMaterialUnlocked ? (
                             <Lock className="h-3.5 w-3.5" aria-hidden="true" />
                           ) : (
-                            <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
                           )}
-                          <span>
-                            {file.is_paid
-                              ? 'Unlock / Open'
-                              : showBundleDrawer
-                                ? `Files (${card.bundleFileCount})`
-                                : 'Preview'}
-                          </span>
+                          <span>{file.is_paid && !isMaterialUnlocked ? 'Unlock / Open' : 'View'}</span>
                         </button>
                       )}
 
@@ -1623,58 +1630,12 @@ export function FileHubView({ profile, adminToken }: FileHubViewProps) {
                       </span>
                     </div>
 
-                    {(() => {
-                      const kind = getFileKindForPreview(activeAttachment);
-                      if (kind === 'image') {
-                        return (
-                          <div
-                            className="flex-1 flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 p-3 overflow-hidden select-none"
-                            onContextMenu={(e) => e.preventDefault()}
-                          >
-                            <img
-                              src={activeAttachment.url}
-                              alt={activeAttachment.name}
-                              draggable={false}
-                              className="max-h-[55vh] w-auto object-contain rounded"
-                            />
-                          </div>
-                        );
-                      }
-                      if (kind === 'pdf') {
-                        const protectedSrc = activeAttachment.url.includes('#')
-                          ? `${activeAttachment.url}&toolbar=0&navpanes=0`
-                          : `${activeAttachment.url}#toolbar=0&navpanes=0`;
-                        return (
-                          <div className="flex-1 flex flex-col gap-2" onContextMenu={(e) => e.preventDefault()}>
-                            <iframe
-                              title={activeAttachment.name}
-                              src={protectedSrc}
-                              sandbox="allow-scripts allow-same-origin"
-                              className="w-full flex-1 min-h-[420px] rounded-lg border border-slate-200 bg-slate-50"
-                            />
-                            <p className="inline-flex items-center gap-1.5 text-xs text-slate-500">
-                              <Lock className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-                              <span>Protected in-app reader — downloads are disabled to protect academic resources.</span>
-                            </p>
-                          </div>
-                        );
-                      }
-                      return (
-                        <div
-                          className="flex-1 rounded-lg border border-slate-200 bg-slate-50 p-6 flex flex-col items-center justify-center text-center"
-                          onContextMenu={(e) => e.preventDefault()}
-                        >
-                          {renderAttachmentIcon(activeAttachment)}
-                          <p className="mt-3 text-sm font-semibold text-slate-900">
-                            {activeAttachment.name}
-                          </p>
-                          <div className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-600">
-                            <Lock className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
-                            <span>Protected view only — direct file downloads are disabled in MyScholar.</span>
-                          </div>
-                        </div>
-                      );
-                    })()}
+                    <ProtectedDocumentPreview
+                      name={activeAttachment.name}
+                      url={activeAttachment.url}
+                      type={activeAttachment.type}
+                      isExternal={Boolean(activeAttachment.is_external)}
+                    />
                   </>
                 ) : (
                   <div className="flex-1 flex items-center justify-center text-sm text-slate-500">
@@ -1720,14 +1681,23 @@ export function FileHubView({ profile, adminToken }: FileHubViewProps) {
                   plan: `paid_material:${unlockModalResource.id}`,
                   resource_type: 'file',
                   resource_id: unlockModalResource.id,
+                  lecturer_id:
+                    unlockModalResource.submitted_by_user_id ??
+                    unlockModalResource.contributor_id ??
+                    unlockModalResource.uploaded_by ??
+                    undefined,
                   title: `Paid Material Unlock: ${unlockModalResource.title}`,
                   amount_zmw: Number(unlockModalResource.price_zmw ?? 0),
                 }}
                 onSubmitted={() => {
+                  const paidTitle = unlockModalResource.title;
                   setUnlockModalResource(null);
                   setAccessNotice(
-                    `Pending Manual Verification — Payment submitted for "${unlockModalResource.title}". Access unlocks automatically once verified.`
+                    `Pending Manual Verification — Payment submitted for "${paidTitle}". Access unlocks automatically once verified.`
                   );
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new Event('myscholar:payments-updated'));
+                  }
                 }}
               />
             </div>
@@ -1780,6 +1750,7 @@ export function FileHubView({ profile, adminToken }: FileHubViewProps) {
         categories={categoriesForDropdown}
         saving={savingEdit}
         error={editError}
+        canSetPaid={isImmediatePublisher}
         onClose={() => {
           if (!savingEdit) setEditingResource(null);
         }}

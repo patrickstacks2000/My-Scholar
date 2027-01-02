@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Clock,
   CreditCard,
+  FileText,
   Loader2,
   Percent,
   Search,
@@ -38,6 +39,7 @@ const SOURCE_FILTERS: Array<{ id: FinanceSourceFilter; label: string }> = [
   { id: 'all', label: 'All' },
   { id: 'tuition', label: 'Tuition Bookings' },
   { id: 'short_courses', label: 'Short Courses' },
+  { id: 'paid_materials', label: 'Paid Materials' },
   { id: 'subscriptions', label: 'Subscriptions' },
 ];
 
@@ -157,8 +159,8 @@ export function AdminFinanceTab({
                 ? `Tuition Booking (${planText.startsWith('tuition_booking:') ? planText.slice('tuition_booking:'.length).slice(0, 8) + '…' : 'session'})`
                 : planText.startsWith('short_course:')
                   ? `Short Course (${planText.slice('short_course:'.length).slice(0, 8)}…)`
-                  : planText.startsWith('paid_material:')
-                    ? `Paid Material (${planText.slice('paid_material:'.length).slice(0, 8)}…)`
+                  : planText.startsWith('paid_material:') || planText.startsWith('paper:')
+                    ? `Paid Material (${(planText.startsWith('paid_material:') ? planText.slice('paid_material:'.length) : planText.slice('paper:'.length)).slice(0, 8)}…)`
                     : planText === 'tier_2' || planText === 'tier_1' || planText === 'monthly'
                       ? 'Monthly Subscription (ZMW 30/mo)'
                       : 'General Payment Request';
@@ -169,7 +171,7 @@ export function AdminFinanceTab({
                     payment.payment_category ||
                     (planText.startsWith('short_course:')
                       ? 'short_course'
-                      : planText.startsWith('paid_material:')
+                      : planText.startsWith('paid_material:') || planText.startsWith('paper:')
                         ? 'paid_material'
                         : planText
                           ? 'subscription'
@@ -436,7 +438,7 @@ export function AdminFinanceTab({
         <h3 className="font-display text-sm font-semibold text-slate-900">
           Revenue Breakdown by Stream
         </h3>
-        <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
           <div className="rounded-lg border border-slate-200 bg-[#F8F9FB] p-4">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-slate-700">
@@ -482,6 +484,22 @@ export function AdminFinanceTab({
             <p className="mt-1 text-xs text-slate-600 tabular-nums">
               Gross {formatZmw(summary.lecturerShortCourses.grossZmw)} · Creator{' '}
               {formatZmw(summary.lecturerShortCourses.creatorPayoutZmw)}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-[#F8F9FB] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-700">
+                Paid Files &amp; Materials
+              </span>
+              <FileText className="h-3.5 w-3.5 text-indigo-700 shrink-0" aria-hidden="true" />
+            </div>
+            <p className="mt-2 font-display text-lg font-semibold text-slate-900 tabular-nums">
+              {formatZmw(summary.paidMaterials.appEarningsZmw)}
+            </p>
+            <p className="mt-1 text-xs text-slate-600 tabular-nums">
+              Gross {formatZmw(summary.paidMaterials.grossZmw)} · {summary.paidMaterials.count}{' '}
+              {summary.paidMaterials.count === 1 ? 'unlock' : 'unlocks'}
             </p>
           </div>
 

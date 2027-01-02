@@ -58,6 +58,11 @@ const CoursePlayerView = lazyWithRetry(() =>
 const DashboardView = lazyWithRetry(() =>
   import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
 );
+const EmailVerificationScreen = lazyWithRetry(() =>
+  import('./components/EmailVerificationScreen').then((m) => ({
+    default: m.EmailVerificationScreen,
+  }))
+);
 const ExamFolderView = lazyWithRetry(() =>
   import('./components/ExamFolderView').then((m) => ({ default: m.ExamFolderView }))
 );
@@ -221,6 +226,7 @@ export default function App() {
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
   const [recoveryEmail, setRecoveryEmail] = useState<string | null>(null);
+  const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
   const [authRedirectError, setAuthRedirectError] = useState<string | null>(null);
   const [activeLegalRoute, setActiveLegalRoute] = useState<LegalDocId | null>(() =>
     typeof window !== 'undefined' ? parseLegalDocFromPathname(window.location.pathname) : null
@@ -349,6 +355,8 @@ export default function App() {
     let mounted = true;
     let isRecoveryUrl = false;
     let pendingPkceCode: string | null = null;
+    let pendingTokenHash: string | null = null;
+    let pendingOtpType: string | null = null;
     let parsedDeepLink: ReturnType<typeof parseAuthAndDeepLinkUrl> | null = null;
 
     if (typeof window !== 'undefined') {
@@ -359,6 +367,9 @@ export default function App() {
         setPasswordRecoveryMode(true);
       } else if (parsedDeepLink.pkceCode) {
         pendingPkceCode = parsedDeepLink.pkceCode;
+      } else if (parsedDeepLink.tokenHash && parsedDeepLink.authType) {
+        pendingTokenHash = parsedDeepLink.tokenHash;
+        pendingOtpType = parsedDeepLink.authType;
       }
 
       const hasExplicitSectionParam = window.location.search.includes('section=');
@@ -419,6 +430,7 @@ export default function App() {
           return;
         }
         setProfile(null);
+        setUnverifiedEmail(null);
         setSessionAccessToken(null);
         setDmUnreadCount(0);
         setPushPromptReason(null);
@@ -430,6 +442,13 @@ export default function App() {
           setRecoveryEmail(null);
         }
         return;
+      }
+      if (session?.user) {
+        if (session.user.email && !session.user.email_confirmed_at) {
+          setUnverifiedEmail(session.user.email);
+        } else {
+          setUnverifiedEmail(null);
+        }
       }
       if (event === 'SIGNED_IN' && session?.user && !isRecoveryUrl) {
         // Defer outside Supabase's Web Lock callback to prevent navigator.locks deadlock
@@ -479,6 +498,31 @@ export default function App() {
               if (typeof window !== 'undefined' && parsedDeepLink) {
                 window.history.replaceState(null, '', parsedDeepLink.cleanPath);
               }
+            } else if (pendingTokenHash && pendingOtpType) {
+              const allowedOtpTypes = new Set([
+                'signup',
+                'invite',
+                'magiclink',
+                'recovery',
+                'email_change',
+                'email',
+              ]);
+              const otpType = allowedOtpTypes.has(pendingOtpType) ? pendingOtpType : 'signup';
+              const { error: otpErr } = await supabase.auth.verifyOtp({
+                token_hash: pendingTokenHash,
+                type: otpType as 'signup' | 'invite' | 'magiclink' | 'recovery' | 'email_change' | 'email',
+              });
+              if (otpErr && mounted) {
+                setAuthRedirectError(
+                  sanitizeHttpErrorMessage(otpErr.message, 'Verification link expired or invalid.')
+                );
+              } else if (otpType === 'recovery' && mounted) {
+                isRecoveryUrl = true;
+                setPasswordRecoveryMode(true);
+              }
+              if (typeof window !== 'undefined' && parsedDeepLink) {
+                window.history.replaceState(null, '', parsedDeepLink.cleanPath);
+              }
             } else if (
               typeof window !== 'undefined' &&
               parsedDeepLink?.hasAuthHashToken &&
@@ -490,6 +534,12 @@ export default function App() {
                   window.history.replaceState(null, '', parsedDeepLink.cleanPath);
                 }
               }, 350);
+            } else if (
+              typeof window !== 'undefined' &&
+              parsedDeepLink?.isAuthCallback &&
+              !isRecoveryUrl
+            ) {
+              window.history.replaceState(null, '', parsedDeepLink.cleanPath);
             }
 
             const {
@@ -507,6 +557,11 @@ export default function App() {
             if (activeSession?.user && mounted) {
               setSessionAccessToken(activeSession.access_token ?? null);
               setRecoveryEmail(activeSession.user.email ?? null);
+              if (activeSession.user.email && !activeSession.user.email_confirmed_at) {
+                setUnverifiedEmail(activeSession.user.email);
+              } else {
+                setUnverifiedEmail(null);
+              }
               const fallbackName = activeSession.user.email?.split('@')[0] ?? 'scholar';
               const loadedProfile = await fetchOrCreateProfile(activeSession.user.id, fallbackName, {
                 email: activeSession.user.email ?? null,
@@ -518,6 +573,7 @@ export default function App() {
             } else if (mounted && typeof window !== 'undefined') {
               const storedAdminToken = window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY);
               if (storedAdminToken) {
+                setUnverifiedEmail(null);
                 setAdminToken(storedAdminToken);
                 setActiveAdminToken(storedAdminToken);
                 setProfile(createAdminSessionProfile('Admin'));
@@ -722,7 +778,7 @@ export default function App() {
 
   // Poll DM unread count cleanly for global sidebar badge when signed in
   useEffect(() => {
-    if (!sessionAccessToken || !profile || !isQueryableUserUuid(profile.id)) {
+    if (!sessionAccessToken || !profile || !isQueryableUserUuid(profile.id) || unverifiedEmail) {
       setDmUnreadCount(0);
       return;
     }
@@ -752,11 +808,12 @@ export default function App() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [sessionAccessToken, profile?.id]);
+  }, [sessionAccessToken, profile?.id, unverifiedEmail]);
 
   // Trigger idempotent welcome onboarding email once per user (enforced server-side via email_deliveries)
   useEffect(() => {
     if (!sessionAccessToken || !profile || !isQueryableUserUuid(profile.id)) return;
+    if (unverifiedEmail) return;
     if (profile.role === 'admin' || !profile.onboarding_completed) return;
     const storageKey = `myscholar_welcome_${profile.id}`;
     try {
@@ -775,7 +832,7 @@ export default function App() {
         Authorization: `Bearer ${sessionAccessToken}`,
       },
     }).catch(() => undefined);
-  }, [sessionAccessToken, profile?.id, profile?.role, profile?.onboarding_completed]);
+  }, [sessionAccessToken, profile?.id, profile?.role, profile?.onboarding_completed, unverifiedEmail]);
 
   // If a prior session left /payments in the URL bar without an active payment return query,
   // normalize back to / so the landing experience starts cleanly on Dashboard.
@@ -848,6 +905,7 @@ export default function App() {
     } finally {
       applyAdminToken(null);
       setProfile(null);
+      setUnverifiedEmail(null);
       setUserEntitlements(null);
       setSection('dashboard');
       if (typeof window !== 'undefined' && window.location.pathname === '/payments') {
@@ -1058,6 +1116,45 @@ export default function App() {
     );
   }
 
+  if (unverifiedEmail && profile.id !== ADMIN_SESSION_PROFILE_ID) {
+    return (
+      <LocaleProvider userId={profile.id} profileLocale={profile.preferred_locale}>
+        <Suspense fallback={<SectionSuspenseFallback />}>
+          <EmailVerificationScreen
+            email={unverifiedEmail}
+            title="Verify your email to continue"
+            backLabel="Sign Out"
+            onOpenLegal={(docId) => setLegalModalDoc(docId)}
+            onCheckVerified={async () => {
+              const { data } = await supabase.auth.refreshSession();
+              if (data.session?.user?.email_confirmed_at) return true;
+              const userRes = await supabase.auth.getUser();
+              return Boolean(userRes.data.user?.email_confirmed_at);
+            }}
+            onVerified={async () => {
+              setUnverifiedEmail(null);
+              const {
+                data: { session },
+              } = await supabase.auth.getSession();
+              if (session?.user) {
+                setSessionAccessToken(session.access_token ?? null);
+                const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
+                const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
+                  email: session.user.email ?? null,
+                  userMetadata: session.user.user_metadata,
+                });
+                setProfile(normalizeProfileForSession(loadedProfile));
+              }
+            }}
+            onBackToSignIn={handleSignOut}
+          />
+        </Suspense>
+        {renderAdminSignInModal()}
+        {renderLegalModal()}
+      </LocaleProvider>
+    );
+  }
+
   if (!profile.onboarding_completed && profile.role !== 'admin') {
     return (
       <LocaleProvider userId={profile.id} profileLocale={profile.preferred_locale}>
@@ -1244,7 +1341,13 @@ export default function App() {
           {effectiveSection === 'kuzipa' && (
             <KuzipaView profile={profile} entitlements={userEntitlements} />
           )}
-          {effectiveSection === 'files' && <FileHubView profile={profile} adminToken={adminToken} />}
+          {effectiveSection === 'files' && (
+            <FileHubView
+              profile={profile}
+              adminToken={adminToken}
+              activeMaterialIds={access.activeMaterialIds}
+            />
+          )}
           {effectiveSection === 'videos' && <VideoHubView profile={profile} adminToken={adminToken} />}
           {!courseRoute && effectiveSection === 'courses' && <ShortCoursesView profile={profile} />}
           {effectiveSection === 'exams' && (

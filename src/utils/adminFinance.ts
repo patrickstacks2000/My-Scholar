@@ -6,9 +6,10 @@ export type FinanceStreamKey =
   | 'tuition_session'
   | 'kuzipa_short_course'
   | 'lecturer_short_course'
+  | 'paid_material'
   | 'subscription';
 
-export type FinanceSourceFilter = 'all' | 'tuition' | 'short_courses' | 'subscriptions';
+export type FinanceSourceFilter = 'all' | 'tuition' | 'short_courses' | 'paid_materials' | 'subscriptions';
 
 export interface RawAdminFinancialTransaction {
   transaction_id: string;
@@ -34,7 +35,7 @@ export interface AdminCommissionLedgerRow extends CommissionLedgerEntry {
 export interface FinanceTransactionRow {
   id: string;
   stream: FinanceStreamKey;
-  sourceGroup: 'tuition' | 'short_courses' | 'subscriptions';
+  sourceGroup: 'tuition' | 'short_courses' | 'paid_materials' | 'subscriptions';
   typeLabel: string;
   itemTitle: string;
   payerName: string;
@@ -75,6 +76,13 @@ export interface AdminFinanceSummary {
     creatorPayoutZmw: number;
     count: number;
   };
+  paidMaterials: {
+    grossZmw: number;
+    appEarningsZmw: number;
+    commissionZmw: number;
+    creatorPayoutZmw: number;
+    count: number;
+  };
   subscriptions: {
     grossZmw: number;
     appEarningsZmw: number;
@@ -105,9 +113,16 @@ export interface FinancePaymentRecord {
   plan?: string | null;
   amount_zmw: number;
   payment_category?: string | null;
+  payment_type?: string | null;
+  item_type?: string | null;
   payment_purpose?: string | null;
   reference_code?: string | null;
   payment_reference?: string | null;
+  lecturer_id?: string | null;
+  paper_id?: string | null;
+  resource_id?: string | null;
+  target_title?: string | null;
+  target_label?: string | null;
   status?: string | null;
   verification_status?: string | null;
   created_at?: string | null;
@@ -151,16 +166,62 @@ export function buildAdminFinanceReport(params: {
 
   const coveredLedgerIds = new Set<string>();
   const coveredEnrollmentIds = new Set<string>();
+  const coveredPaidMaterialPaymentIds = new Set<string>();
   let hasSubscriptionTransactions = false;
 
   const rows: FinanceTransactionRow[] = [];
 
   for (const raw of params.adminTransactions) {
-    const srcLower = (raw.source_type ?? '').trim().toLowerCase();
+    const srcLower = (raw.source_type ?? (raw as { transaction_type?: string }).transaction_type ?? '').trim().toLowerCase();
     const gross = roundMoney(toNumber(raw.gross_amount_zmw));
-    const appCommission = roundMoney(toNumber(raw.app_commission_zmw));
-    const appNet = roundMoney(toNumber(raw.app_net_earnings_zmw));
+    const appCommission = roundMoney(toNumber(raw.app_commission_zmw ?? (raw as { platform_fee_zmw?: number }).platform_fee_zmw));
+    const appNet = roundMoney(toNumber(raw.app_net_earnings_zmw ?? (raw as { net_amount_zmw?: number }).net_amount_zmw));
     const creatorPayout = roundMoney(toNumber(raw.creator_payout_zmw));
+
+    if (srcLower.includes('paid_material') || srcLower === 'paper' || srcLower.includes('material')) {
+      const rawRecord = raw as unknown as Record<string, unknown>;
+      const rawMeta =
+        rawRecord.metadata && typeof rawRecord.metadata === 'object'
+          ? (rawRecord.metadata as Record<string, unknown>)
+          : {};
+      const linkedPayId = String(
+        rawMeta.payment_id ?? rawRecord.reference ?? raw.transaction_id ?? ''
+      ).trim();
+      if (linkedPayId) {
+        coveredPaidMaterialPaymentIds.add(linkedPayId);
+      }
+      const metaCreatorPayout = roundMoney(
+        toNumber(raw.creator_payout_zmw ?? rawMeta.creator_payout_zmw)
+      );
+      const isLecturerShare = metaCreatorPayout > 0 || appCommission > 0;
+      rows.push({
+        id: String(raw.transaction_id || rawRecord.id || `mat-${rows.length + 1}`),
+        stream: 'paid_material',
+        sourceGroup: 'paid_materials',
+        typeLabel: 'Paid Material',
+        itemTitle:
+          raw.item_label ||
+          (typeof rawRecord.notes === 'string' ? rawRecord.notes : '') ||
+          'Paid Study Material',
+        payerName: raw.payer_name || 'Student',
+        creatorName:
+          raw.lecturer_name ||
+          raw.instructor_name ||
+          (typeof rawMeta.creator_name === 'string' ? rawMeta.creator_name : '') ||
+          'MyScholar Platform',
+        grossAmountZmw: gross,
+        commissionRateLabel: isLecturerShare ? '30% Commission' : '100% Platform',
+        appCommissionZmw: appCommission,
+        appNetEarningsZmw: appNet || (isLecturerShare ? appCommission : gross),
+        creatorPayoutZmw: metaCreatorPayout,
+        status: raw.status || 'completed',
+        createdAt: raw.created_at ?? null,
+        commissionLedgerId: null,
+        canMarkPaidOut: false,
+        paidOutAt: null,
+      });
+      continue;
+    }
 
     if (srcLower.includes('sub')) {
       hasSubscriptionTransactions = true;
@@ -410,6 +471,92 @@ export function buildAdminFinanceReport(params: {
     });
   }
 
+  // Fallback for Paid Material / Paper purchases not already present in admin_financial_transactions
+  for (const pay of params.payments ?? []) {
+    if (coveredPaidMaterialPaymentIds.has(pay.id)) continue;
+    const cat = String(pay.payment_category ?? pay.payment_type ?? '').trim().toLowerCase();
+    const itemType = String(pay.item_type ?? '').trim().toLowerCase();
+    const plan = String(pay.plan ?? '').trim().toLowerCase();
+    const isPaidMaterial =
+      cat === 'paid_material' ||
+      cat === 'paper' ||
+      itemType === 'paid_material' ||
+      itemType === 'paper' ||
+      plan === 'paid_material' ||
+      plan === 'paper' ||
+      plan.startsWith('paid_material:') ||
+      plan.startsWith('paper:');
+    if (!isPaidMaterial) continue;
+
+    const statusLower = String(pay.status ?? 'pending').toLowerCase();
+    const verLower = String(pay.verification_status ?? '').toLowerCase();
+    if (
+      statusLower === 'rejected' ||
+      statusLower === 'refunded' ||
+      statusLower === 'cancelled' ||
+      statusLower === 'chargeback' ||
+      verLower === 'rejected' ||
+      verLower === 'refunded' ||
+      verLower === 'cancelled' ||
+      verLower === 'chargeback'
+    ) {
+      continue;
+    }
+
+    const isVerified =
+      statusLower === 'approved' || statusLower === 'completed' || verLower === 'verified';
+    const meta = (pay.metadata && typeof pay.metadata === 'object' ? pay.metadata : {}) as Record<
+      string,
+      unknown
+    >;
+    const lecturerId = String(pay.lecturer_id ?? meta.lecturer_id ?? '').trim();
+    const uploaderProfile = lecturerId ? profileMap.get(lecturerId) : undefined;
+    const isLecturerCreator = Boolean(
+      uploaderProfile && String(uploaderProfile.role).toLowerCase() === 'lecturer'
+    );
+
+    const studentProfile = pay.user_id ? profileMap.get(pay.user_id) : undefined;
+    const gross = roundMoney(toNumber(pay.amount_zmw));
+    const commission = isVerified && isLecturerCreator ? roundMoney(gross * 0.3) : 0;
+    const creatorShare = isVerified && isLecturerCreator ? roundMoney(gross - commission) : 0;
+    const appNet = isVerified ? (isLecturerCreator ? commission : gross) : 0;
+    const refCode = pay.reference_code?.trim() || pay.payment_reference?.trim() || '';
+    const baseTitle =
+      pay.target_label?.trim() ||
+      pay.target_title?.trim() ||
+      (typeof meta.target_title === 'string' ? meta.target_title.trim() : '') ||
+      pay.payment_purpose?.trim() ||
+      'Paid Study Material Unlock';
+
+    rows.push({
+      id: `matpay-${pay.id}`,
+      stream: 'paid_material',
+      sourceGroup: 'paid_materials',
+      typeLabel: 'Paid Material',
+      itemTitle: refCode ? `${baseTitle} · Ref: ${refCode}` : baseTitle,
+      payerName: pay.payer
+        ? pay.payer.full_name?.trim() || `@${pay.payer.username}`
+        : profileDisplayName(studentProfile, 'Student'),
+      creatorName: isLecturerCreator
+        ? profileDisplayName(uploaderProfile, 'Verified Lecturer')
+        : 'MyScholar Platform',
+      grossAmountZmw: gross,
+      commissionRateLabel: !isVerified
+        ? 'Pending Verification'
+        : isLecturerCreator
+          ? '30% Commission'
+          : '100% Platform',
+      appCommissionZmw: commission,
+      appNetEarningsZmw: appNet,
+      creatorPayoutZmw: creatorShare,
+      status: isVerified ? 'verified' : 'pending_verification',
+      createdAt: pay.created_at ?? null,
+      commissionLedgerId: null,
+      canMarkPaidOut: false,
+      paidOutAt: null,
+    });
+  }
+
   // Add active paid subscriptions from profiles if not already tracked in admin_financial_transactions
   let tier1Count = 0;
   let tier2Count = 0;
@@ -478,6 +625,13 @@ export function buildAdminFinanceReport(params: {
       creatorPayoutZmw: 0,
       count: 0,
     },
+    paidMaterials: {
+      grossZmw: 0,
+      appEarningsZmw: 0,
+      commissionZmw: 0,
+      creatorPayoutZmw: 0,
+      count: 0,
+    },
     subscriptions: {
       grossZmw: 0,
       appEarningsZmw: 0,
@@ -509,6 +663,12 @@ export function buildAdminFinanceReport(params: {
       summary.lecturerShortCourses.commissionZmw += row.appCommissionZmw;
       summary.lecturerShortCourses.creatorPayoutZmw += row.creatorPayoutZmw;
       summary.lecturerShortCourses.count += 1;
+    } else if (row.stream === 'paid_material') {
+      summary.paidMaterials.grossZmw += row.grossAmountZmw;
+      summary.paidMaterials.appEarningsZmw += row.appNetEarningsZmw;
+      summary.paidMaterials.commissionZmw += row.appCommissionZmw;
+      summary.paidMaterials.creatorPayoutZmw += row.creatorPayoutZmw;
+      summary.paidMaterials.count += 1;
     } else if (row.stream === 'subscription') {
       summary.subscriptions.grossZmw += row.grossAmountZmw;
       summary.subscriptions.appEarningsZmw += row.appNetEarningsZmw;
@@ -542,6 +702,11 @@ export function buildAdminFinanceReport(params: {
   summary.lecturerShortCourses.creatorPayoutZmw = roundMoney(
     summary.lecturerShortCourses.creatorPayoutZmw
   );
+
+  summary.paidMaterials.grossZmw = roundMoney(summary.paidMaterials.grossZmw);
+  summary.paidMaterials.appEarningsZmw = roundMoney(summary.paidMaterials.appEarningsZmw);
+  summary.paidMaterials.commissionZmw = roundMoney(summary.paidMaterials.commissionZmw);
+  summary.paidMaterials.creatorPayoutZmw = roundMoney(summary.paidMaterials.creatorPayoutZmw);
 
   summary.subscriptions.grossZmw = roundMoney(summary.subscriptions.grossZmw);
   summary.subscriptions.appEarningsZmw = roundMoney(summary.subscriptions.appEarningsZmw);

@@ -151,27 +151,43 @@ CREATE TABLE IF NOT EXISTS public.admin_financial_transactions (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
-ALTER TABLE public.admin_financial_transactions ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'admin_financial_transactions'
+      AND c.relkind IN ('r', 'p')
+  ) THEN
+    EXECUTE 'ALTER TABLE public.admin_financial_transactions ENABLE ROW LEVEL SECURITY';
 
-DROP POLICY IF EXISTS "admin_financial_transactions_admin_select" ON public.admin_financial_transactions;
-CREATE POLICY "admin_financial_transactions_admin_select"
-  ON public.admin_financial_transactions
-  FOR SELECT
-  TO authenticated
-  USING (
-    EXISTS (
-      SELECT 1 FROM public.profiles p
-      WHERE p.id = auth.uid() AND p.role = 'admin'
-    )
-  );
+    EXECUTE 'DROP POLICY IF EXISTS "admin_financial_transactions_admin_select" ON public.admin_financial_transactions';
+    EXECUTE $pol$
+      CREATE POLICY "admin_financial_transactions_admin_select"
+        ON public.admin_financial_transactions
+        FOR SELECT
+        TO authenticated
+        USING (
+          EXISTS (
+            SELECT 1 FROM public.profiles p
+            WHERE p.id = auth.uid() AND p.role = 'admin'
+          )
+        )
+    $pol$;
 
-DROP POLICY IF EXISTS "admin_financial_transactions_service_all" ON public.admin_financial_transactions;
-CREATE POLICY "admin_financial_transactions_service_all"
-  ON public.admin_financial_transactions
-  FOR ALL
-  TO service_role
-  USING (true)
-  WITH CHECK (true);
+    EXECUTE 'DROP POLICY IF EXISTS "admin_financial_transactions_service_all" ON public.admin_financial_transactions';
+    EXECUTE $pol$
+      CREATE POLICY "admin_financial_transactions_service_all"
+        ON public.admin_financial_transactions
+        FOR ALL
+        TO service_role
+        USING (true)
+        WITH CHECK (true)
+    $pol$;
+  END IF;
+END $$;
 
 GRANT SELECT ON public.admin_financial_transactions TO authenticated;
 GRANT ALL ON public.admin_financial_transactions TO service_role;

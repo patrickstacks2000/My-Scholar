@@ -166,10 +166,149 @@ async function persistAndDispatchSettledReceipt(params: {
       ? (params.payment.metadata as Record<string, unknown>)
       : {};
 
+  const isPaidMaterialSettlement =
+    params.itemType === 'paper' || params.itemType === 'paid_material';
+
+  let tracedResourceId: string | null = null;
+  let tracedLecturerId: string | null = null;
+  let tracedTargetTitle: string | null = null;
+
+  if (isPaidMaterialSettlement) {
+    const planText = typeof params.payment.plan === 'string' ? params.payment.plan.trim() : '';
+    const candidateResourceId =
+      (typeof params.payment.paper_id === 'string' && params.payment.paper_id.trim()) ||
+      (typeof params.payment.resource_id === 'string' && params.payment.resource_id.trim()) ||
+      (typeof existingMeta.paper_id === 'string' && existingMeta.paper_id.trim()) ||
+      (typeof existingMeta.resource_id === 'string' && existingMeta.resource_id.trim()) ||
+      (planText.startsWith('paper:') ? planText.slice('paper:'.length).trim() : '') ||
+      (planText.startsWith('paid_material:') ? planText.slice('paid_material:'.length).trim() : '') ||
+      (params.itemKey.startsWith('paper:') ? params.itemKey.slice('paper:'.length).trim() : '') ||
+      (params.itemKey.startsWith('paid_material:')
+        ? params.itemKey.slice('paid_material:'.length).trim()
+        : '');
+
+    if (candidateResourceId && /^[A-Za-z0-9-]+$/.test(candidateResourceId)) {
+      tracedResourceId = candidateResourceId;
+      try {
+        const { data: resRow } = await supabaseAdmin
+          .from('resources')
+          .select('id, title, is_paid, price_zmw, uploaded_by, contributor_id, submitted_by_user_id, submitted_by_role')
+          .eq('id', candidateResourceId)
+          .maybeSingle();
+
+        const uploaderId = String(
+          resRow?.submitted_by_user_id ??
+            resRow?.contributor_id ??
+            resRow?.uploaded_by ??
+            params.payment.lecturer_id ??
+            existingMeta.lecturer_id ??
+            ''
+        ).trim();
+
+        let uploaderRole = String(resRow?.submitted_by_role ?? '').trim().toLowerCase();
+        let uploaderName = 'MyScholar Platform';
+        if (uploaderId && /^[0-9a-f-]{36}$/i.test(uploaderId)) {
+          const { data: uploaderProf } = await supabaseAdmin
+            .from('profiles')
+            .select('id, role, full_name, username')
+            .eq('id', uploaderId)
+            .maybeSingle();
+          if (uploaderProf?.role) {
+            uploaderRole = String(uploaderProf.role).trim().toLowerCase();
+          }
+          if (uploaderRole === 'lecturer') {
+            tracedLecturerId = uploaderId;
+            uploaderName = String(
+              uploaderProf?.full_name || uploaderProf?.username || 'Verified Lecturer'
+            ).trim();
+          }
+        }
+
+        const resTitle =
+          (typeof resRow?.title === 'string' && resRow.title.trim()) ||
+          (typeof params.payment.target_title === 'string' && params.payment.target_title.trim()) ||
+          (typeof existingMeta.target_title === 'string' && existingMeta.target_title.trim()) ||
+          'Paid Study Material';
+        tracedTargetTitle = resTitle.startsWith('Paid Material:') ? resTitle : `Paid Material: ${resTitle}`;
+
+        const grossZmw = Math.round((Number(params.payment.amount_zmw) || 0) * 100) / 100;
+        const isLecturerOwned = Boolean(tracedLecturerId && uploaderRole === 'lecturer');
+        const platformFeeZmw = isLecturerOwned ? Math.round(grossZmw * 0.3 * 100) / 100 : 0;
+        const lecturerShareZmw = isLecturerOwned ? Math.round((grossZmw - platformFeeZmw) * 100) / 100 : 0;
+        const appNetZmw = isLecturerOwned ? platformFeeZmw : grossZmw;
+
+        if (isLecturerOwned && tracedLecturerId && grossZmw > 0) {
+          const { data: existingLedger } = await supabaseAdmin
+            .from('lecturer_ledger')
+            .select('id')
+            .eq('payment_id', paymentId)
+            .limit(1)
+            .maybeSingle();
+
+          if (!existingLedger?.id) {
+            await supabaseAdmin
+              .from('lecturer_ledger')
+              .insert({
+                lecturer_id: tracedLecturerId,
+                payment_id: paymentId,
+                student_id: typeof params.payment.user_id === 'string' ? params.payment.user_id : null,
+                source_type: 'paid_material',
+                gross_amount_zmw: grossZmw,
+                lecturer_share_zmw: lecturerShareZmw,
+                platform_fee_zmw: platformFeeZmw,
+                payout_status: 'ready_for_payout',
+              })
+              .then(() => undefined, () => undefined);
+          }
+        }
+
+        if (grossZmw > 0) {
+          const { data: existingAdminTx, error: txCheckErr } = await supabaseAdmin
+            .from('admin_financial_transactions')
+            .select('id')
+            .eq('reference', paymentId)
+            .limit(1)
+            .maybeSingle();
+
+          if (!txCheckErr && !existingAdminTx?.id) {
+            await supabaseAdmin
+              .from('admin_financial_transactions')
+              .insert({
+                transaction_type: 'paid_material',
+                user_id: typeof params.payment.user_id === 'string' ? params.payment.user_id : null,
+                lecturer_id: tracedLecturerId,
+                gross_amount_zmw: grossZmw,
+                platform_fee_zmw: platformFeeZmw,
+                net_amount_zmw: appNetZmw,
+                currency: 'ZMW',
+                status: 'completed',
+                reference: paymentId,
+                notes: `${tracedTargetTitle} (${uploaderName})`,
+                metadata: {
+                  payment_id: paymentId,
+                  resource_id: tracedResourceId,
+                  paper_id: tracedResourceId,
+                  item_key: params.itemKey,
+                  creator_name: uploaderName,
+                  creator_payout_zmw: lecturerShareZmw,
+                },
+              })
+              .then(() => undefined, () => undefined);
+          }
+        }
+      } catch (traceErr) {
+        logServerError('payments.paidMaterialTrace', traceErr);
+      }
+    }
+  }
+
   const enrichedMeta: Record<string, unknown> = {
     ...existingMeta,
     item_type: params.itemType,
     item_key: params.itemKey,
+    ...(tracedResourceId ? { resource_id: tracedResourceId, paper_id: tracedResourceId } : {}),
+    ...(tracedLecturerId ? { lecturer_id: tracedLecturerId } : {}),
+    ...(tracedTargetTitle ? { target_title: tracedTargetTitle } : {}),
     ...(params.entitlementExpiresAt ? { entitlement_expires_at: params.entitlementExpiresAt } : {}),
     ...(typeof params.durationDays === 'number' ? { duration_days: params.durationDays } : {}),
     ...(params.stackedExpiry ? { stacked_expiry: true } : {}),
@@ -180,6 +319,11 @@ async function persistAndDispatchSettledReceipt(params: {
     item_key: params.itemKey,
     entitlement_expires_at: params.entitlementExpiresAt ?? null,
     metadata: enrichedMeta,
+    ...(tracedResourceId && /^[0-9a-f-]{36}$/i.test(tracedResourceId)
+      ? { resource_id: tracedResourceId, paper_id: tracedResourceId }
+      : {}),
+    ...(tracedLecturerId ? { lecturer_id: tracedLecturerId } : {}),
+    ...(tracedTargetTitle ? { target_title: tracedTargetTitle } : {}),
   };
 
   let persisted = await supabaseAdmin
@@ -206,6 +350,9 @@ async function persistAndDispatchSettledReceipt(params: {
     item_type: params.itemType,
     item_key: params.itemKey,
     entitlement_expires_at: params.entitlementExpiresAt ?? null,
+    ...(tracedResourceId ? { resource_id: tracedResourceId, paper_id: tracedResourceId } : {}),
+    ...(tracedLecturerId ? { lecturer_id: tracedLecturerId } : {}),
+    ...(tracedTargetTitle ? { target_title: tracedTargetTitle } : {}),
     metadata: enrichedMeta,
   };
 
@@ -918,14 +1065,15 @@ async function startServer() {
   }
   const isProdServer = process.env.NODE_ENV === 'production';
   const scriptSrc = isProdServer
-    ? "script-src 'self' 'wasm-unsafe-eval' blob:"
-    : "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:";
+    ? "script-src 'self' 'wasm-unsafe-eval' blob: https://challenges.cloudflare.com"
+    : "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://challenges.cloudflare.com";
   const connectSources = [
     "'self'",
     supabaseOrigin,
     supabaseWsOrigin,
     'https://vppnkktmckbnjehzpnbq.supabase.co',
     'wss://vppnkktmckbnjehzpnbq.supabase.co',
+    'https://challenges.cloudflare.com',
     'https://fonts.googleapis.com',
     'https://fonts.gstatic.com',
     'https://openlibrary.org',
@@ -949,7 +1097,7 @@ async function startServer() {
     "img-src 'self' data: blob: https:",
     "media-src 'self' data: blob: https:",
     `connect-src ${Array.from(new Set(connectSources)).join(' ')}`,
-    `frame-src 'self' blob: ${supabaseOrigin} https://vppnkktmckbnjehzpnbq.supabase.co https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://archive.org https://*.archive.org https://www.dailymotion.com https://geo.dailymotion.com`,
+    `frame-src 'self' blob: ${supabaseOrigin} https://vppnkktmckbnjehzpnbq.supabase.co https://challenges.cloudflare.com https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://archive.org https://*.archive.org https://www.dailymotion.com https://geo.dailymotion.com`,
     "worker-src 'self' blob:",
     "manifest-src 'self'",
   ].join('; ');
@@ -1750,7 +1898,7 @@ async function startServer() {
         ),
         fetch(shortCoursesSelectUrl, { headers }),
         fetch(
-          `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,submitted_by_user_id,submitted_by_role,reward_granted,upload_mode,bundle_id,file_count,file_sha256,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
+          `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,submitted_by_user_id,submitted_by_role,reward_granted,upload_mode,bundle_id,file_count,file_sha256,is_paid,price_zmw,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
           { headers }
         ),
         fetch(
@@ -1939,7 +2087,7 @@ async function startServer() {
       } else {
         logIfFailed('resources', resourcesRes);
         const midResourcesRes = await fetch(
-          `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,submitted_by_user_id,submitted_by_role,reward_granted,file_sha256,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
+          `${SUPABASE_URL}/rest/v1/resources?select=id,title,hub_type,category,course_code,academic_year,media_url,video_url,playlist_items_json,external_url,attachments_json,extracted_text,uploaded_by,contributor_id,submitted_by_user_id,submitted_by_role,reward_granted,file_sha256,is_paid,price_zmw,origin_scope,approval_status,is_demo,program_id,institution_id,created_at&order=created_at.desc`,
           { headers }
         );
         if (midResourcesRes.ok) {
@@ -2047,17 +2195,32 @@ async function startServer() {
           (typeof meta.course_id === 'string' && meta.course_id.trim()) ||
           (planText.startsWith('short_course:') ? planText.slice('short_course:'.length).trim() : '');
         const resourceId =
+          (typeof pay.paper_id === 'string' && pay.paper_id.trim()) ||
           (typeof pay.resource_id === 'string' && pay.resource_id.trim()) ||
+          (typeof meta.paper_id === 'string' && meta.paper_id.trim()) ||
           (typeof meta.resource_id === 'string' && meta.resource_id.trim()) ||
-          (planText.startsWith('paid_material:') ? planText.slice('paid_material:'.length).trim() : '');
+          (planText.startsWith('paper:')
+            ? planText.slice('paper:'.length).trim()
+            : planText.startsWith('paid_material:')
+              ? planText.slice('paid_material:'.length).trim()
+              : '');
         const bookingId =
           (typeof meta.booking_id === 'string' && meta.booking_id.trim()) ||
           (planText.startsWith('tuition_booking:')
             ? planText.slice('tuition_booking:'.length).split(':')[0].trim()
             : '');
+        const matchedResource = resourceId ? resourceById.get(resourceId) : undefined;
         const lecturerId =
           (typeof pay.lecturer_id === 'string' && pay.lecturer_id.trim()) ||
           (typeof meta.lecturer_id === 'string' && meta.lecturer_id.trim()) ||
+          (matchedResource
+            ? String(
+                matchedResource.submitted_by_user_id ??
+                  matchedResource.contributor_id ??
+                  matchedResource.uploaded_by ??
+                  ''
+              )
+            : '') ||
           (bookingId ? String(bookingById.get(bookingId)?.lecturer_id ?? '') : '');
         const explicitTitle =
           (typeof pay.target_title === 'string' && pay.target_title.trim()) ||
@@ -2070,8 +2233,10 @@ async function startServer() {
             const c = shortCourseById.get(courseId);
             targetLabel = c?.title ? `Course: ${String(c.title)}` : `Short Course (${courseId.slice(0, 8)}…)`;
           } else if (resourceId) {
-            const r = resourceById.get(resourceId);
-            targetLabel = r?.title ? `Material: ${String(r.title)}` : `Material (${resourceId.slice(0, 8)}…)`;
+            const r = matchedResource ?? resourceById.get(resourceId);
+            targetLabel = r?.title
+              ? `Paid Material: ${String(r.title)}`
+              : `Paid Material (${resourceId.slice(0, 8)}…)`;
           } else if (
             bookingId ||
             payType === 'tuition' ||
@@ -2830,19 +2995,23 @@ async function startServer() {
     if (decision === 'approve') {
       const { data: pendingPayment, error: paymentLookupError } = await supabaseAdmin
         .from('payments')
-        .select('plan, amount_zmw, status')
+        .select('plan, payment_category, item_type, course_id, short_course_id, paper_id, resource_id, amount_zmw, status, metadata')
         .eq('id', paymentId)
         .maybeSingle();
       if (paymentLookupError) {
         res.status(500).json({ error: 'Unable to verify payment before approval.' });
         return;
       }
-      if (
-        pendingPayment?.status === 'pending' &&
-        typeof pendingPayment.plan === 'string' &&
-        pendingPayment.plan.startsWith('short_course:')
-      ) {
-        const courseId = pendingPayment.plan.slice('short_course:'.length).trim();
+      const pendingPlan = typeof pendingPayment?.plan === 'string' ? pendingPayment.plan : '';
+      const pendingCat = String(pendingPayment?.payment_category ?? '').trim().toLowerCase();
+      const pendingItemType = String(pendingPayment?.item_type ?? '').trim().toLowerCase();
+      const pendingMeta =
+        pendingPayment?.metadata && typeof pendingPayment.metadata === 'object'
+          ? (pendingPayment.metadata as Record<string, unknown>)
+          : {};
+
+      if (pendingPayment?.status === 'pending' && pendingPlan.startsWith('short_course:')) {
+        const courseId = pendingPlan.slice('short_course:'.length).trim();
         const { data: course, error: courseLookupError } = await supabaseAdmin
           .from('short_courses')
           .select('id, price_zmw')
@@ -2860,6 +3029,53 @@ async function startServer() {
         ) {
           res.status(400).json({ error: 'Payment amount must exactly match the short-course price.' });
           return;
+        }
+      }
+
+      const isPaidMaterialPending =
+        pendingPayment?.status === 'pending' &&
+        (pendingCat === 'paid_material' ||
+          pendingCat === 'paper' ||
+          pendingItemType === 'paper' ||
+          pendingItemType === 'paid_material' ||
+          pendingPlan.startsWith('paid_material:') ||
+          pendingPlan.startsWith('paper:'));
+
+      if (isPaidMaterialPending) {
+        const matResourceId = String(
+          pendingPayment?.paper_id ??
+            pendingPayment?.resource_id ??
+            pendingMeta.paper_id ??
+            pendingMeta.resource_id ??
+            (pendingPlan.startsWith('paid_material:')
+              ? pendingPlan.slice('paid_material:'.length).trim()
+              : pendingPlan.startsWith('paper:')
+                ? pendingPlan.slice('paper:'.length).trim()
+                : '')
+        ).trim();
+        if (matResourceId) {
+          const { data: resourceRow, error: resLookupError } = await supabaseAdmin
+            .from('resources')
+            .select('id, is_paid, price_zmw')
+            .eq('id', matResourceId)
+            .maybeSingle();
+          if (resLookupError || !resourceRow) {
+            res.status(400).json({ error: 'The paid study material for this payment could not be found.' });
+            return;
+          }
+          const paymentAmount = Number(pendingPayment?.amount_zmw);
+          const listedPrice = Number(resourceRow.price_zmw ?? 0);
+          if (
+            resourceRow.is_paid === true &&
+            Number.isFinite(listedPrice) &&
+            listedPrice > 0 &&
+            (!Number.isFinite(paymentAmount) || Math.abs(paymentAmount - listedPrice) >= 0.01)
+          ) {
+            res.status(400).json({
+              error: `Payment amount must match the paid material unlock price (ZMW ${listedPrice.toFixed(2)}).`,
+            });
+            return;
+          }
         }
       }
     }
@@ -3580,6 +3796,8 @@ async function startServer() {
       academic_year?: number | null;
       origin_scope?: string;
       approval_status?: string;
+      is_paid?: boolean;
+      price_zmw?: number | null;
     };
 
     const payload: Record<string, unknown> = {};
@@ -3607,6 +3825,20 @@ async function startServer() {
       body.approval_status === 'rejected'
     ) {
       payload.approval_status = body.approval_status;
+    }
+    if (typeof body.is_paid === 'boolean') {
+      if (body.is_paid) {
+        const parsedPrice = Number(body.price_zmw);
+        if (!Number.isFinite(parsedPrice) || parsedPrice < 1 || parsedPrice > 5000) {
+          res.status(400).json({ error: 'Paid study materials require a price between ZMW 1 and ZMW 5,000.' });
+          return;
+        }
+        payload.is_paid = true;
+        payload.price_zmw = Math.round(parsedPrice * 100) / 100;
+      } else {
+        payload.is_paid = false;
+        payload.price_zmw = 0;
+      }
     }
 
     if (Object.keys(payload).length === 0) {
@@ -4283,6 +4515,8 @@ async function startServer() {
       course_code?: string;
       category?: string;
       academic_year?: number | null;
+      is_paid?: boolean;
+      price_zmw?: number | null;
     };
 
     const payload: Record<string, unknown> = {};
@@ -4303,6 +4537,20 @@ async function startServer() {
         body.academic_year <= 2035)
     ) {
       payload.academic_year = body.academic_year;
+    }
+    if (typeof body.is_paid === 'boolean') {
+      if (body.is_paid) {
+        const parsedPrice = Number(body.price_zmw);
+        if (!Number.isFinite(parsedPrice) || parsedPrice < 1 || parsedPrice > 5000) {
+          res.status(400).json({ error: 'Paid study materials require a price between ZMW 1 and ZMW 5,000.' });
+          return;
+        }
+        payload.is_paid = true;
+        payload.price_zmw = Math.round(parsedPrice * 100) / 100;
+      } else {
+        payload.is_paid = false;
+        payload.price_zmw = 0;
+      }
     }
 
     if (Object.keys(payload).length === 0) {
@@ -4343,6 +4591,21 @@ async function startServer() {
         if (!isOwner) {
           res.status(403).json({ error: 'You can only edit items you uploaded.' });
           return;
+        }
+        if (payload.is_paid === true && identity.userId) {
+          const { data: editorProfile } = await supabaseAdmin
+            .from('profiles')
+            .select('role, lecturer_verified, verification_status')
+            .eq('id', identity.userId)
+            .maybeSingle();
+          const isEditorPublisher =
+            editorProfile?.role === 'admin' ||
+            (editorProfile?.role === 'lecturer' &&
+              (editorProfile.lecturer_verified === true || editorProfile.verification_status === 'approved'));
+          if (!isEditorPublisher) {
+            res.status(403).json({ error: 'Only verified lecturers or admins can set a paid price on study materials.' });
+            return;
+          }
         }
       }
 
@@ -4542,6 +4805,8 @@ async function startServer() {
       storagePath: string | null;
       storageBucket: string | null;
       mimeType: string | null;
+      isPaid: boolean;
+      priceZmw: number;
     }
 
     const normalizedItems: NormalizedResourceInsert[] = [];
@@ -4633,12 +4898,22 @@ async function startServer() {
         }
       }
 
-      const isPaid = item.is_paid === true;
+      const requestedPaid = item.is_paid === true;
+      if (requestedPaid && !isDirect) {
+        res.status(403).json({
+          error: 'Only verified lecturers or administrators can publish paid study materials.',
+        });
+        return;
+      }
+      const isPaid = isDirect && requestedPaid;
       const rawPriceZmw = Number(item.price_zmw ?? 0);
-      const priceZmw =
-        isPaid && Number.isFinite(rawPriceZmw) && rawPriceZmw > 0
-          ? Math.round(rawPriceZmw * 100) / 100
-          : 0;
+      if (isPaid && (!Number.isFinite(rawPriceZmw) || rawPriceZmw < 1 || rawPriceZmw > 5000)) {
+        res.status(400).json({
+          error: `Enter a valid ZMW price between 1 and 5,000 for paid material "${title}".`,
+        });
+        return;
+      }
+      const priceZmw = isPaid ? Math.round(rawPriceZmw * 100) / 100 : 0;
 
       const rawAcademicYear = Number(item.academic_year);
       const academicYear =
@@ -4778,15 +5053,14 @@ async function startServer() {
             ? String((attachmentsJson[0] as { type?: string }).type).trim().toLowerCase()
             : null;
 
-      // Keep primary insert strictly aligned to verified live public.resources columns
-      // (avoids 10 failing PGRST204/42703 round trips on missing optional columns such as
-      // file_url, storage_path, storage_bucket, mime_type, source_type, file_size_bytes,
-      // is_paid, price_zmw, hub, and reward_days).
+      // Persist paid flags alongside verified columns; insertWithSchemaAdaption strips any absent optional column automatically.
       const fullPayload: Record<string, unknown> = {
         ...basePayload,
         upload_mode: itemUploadMode,
         bundle_id: itemBundleId,
         file_count: itemFileCount,
+        is_paid: isPaid,
+        price_zmw: priceZmw,
         ...(fileSha256 ? { file_sha256: fileSha256 } : {}),
       };
 
@@ -4811,6 +5085,8 @@ async function startServer() {
         storagePath: itemStoragePath,
         storageBucket,
         mimeType,
+        isPaid,
+        priceZmw,
       });
     }
 
@@ -4891,6 +5167,11 @@ async function startServer() {
       'upload_mode',
       'bundle_id',
       'file_count',
+      'is_paid',
+      'price_zmw',
+      'submitted_by_user_id',
+      'submitted_by_role',
+      'uploaded_by',
       'program_id',
       'institution_id',
       'created_at',
@@ -5049,6 +5330,11 @@ async function startServer() {
           bundle_id: row.bundle_id !== undefined ? row.bundle_id : (meta?.bundleId ?? null),
           file_count: row.file_count ?? meta?.fileCount ?? 1,
           reward_days: row.reward_days ?? meta?.rewardDays ?? 2,
+          is_paid: typeof row.is_paid === 'boolean' ? row.is_paid : (meta?.isPaid ?? false),
+          price_zmw:
+            row.price_zmw !== undefined && row.price_zmw !== null
+              ? Number(row.price_zmw)
+              : (meta?.priceZmw ?? 0),
           file_url: row.file_url ?? meta?.fileUrl ?? null,
           storage_path: row.storage_path ?? meta?.storagePath ?? null,
           storage_bucket:
@@ -5280,7 +5566,7 @@ async function startServer() {
         return;
       }
 
-      if (row.is_paid === true) {
+      if (row.is_paid === true && !isOwner) {
         const paidCheck = await assertPaidAccess(identity, {
           requiresPaidMaterial: resourceId,
         });
@@ -5306,6 +5592,7 @@ async function startServer() {
 
       res.json({
         allowed: true,
+        signedUrl: row.external_url || candidateUrl,
         externalUrl: row.external_url || candidateUrl,
         is_paid: row.is_paid === true,
       });
@@ -8065,11 +8352,28 @@ async function startServer() {
             expiresAt: null,
           });
         }
-      } else if (plan.startsWith('paid_material:')) {
-        const resourceId = plan.slice('paid_material:'.length).trim();
+      } else if (plan.startsWith('paid_material:') || plan.startsWith('paper:')) {
+        const isPaperPlan = plan.startsWith('paper:');
+        const resourceId = isPaperPlan
+          ? plan.slice('paper:'.length).trim()
+          : plan.slice('paid_material:'.length).trim();
         if (resourceId) {
-          settledItemType = 'paid_material';
-          settledItemKey = resourceId;
+          settledItemType = isPaperPlan ? 'paper' : 'paid_material';
+          settledItemKey = `${settledItemType}:${resourceId}`;
+          await supabaseAdmin
+            .from('paid_material_unlocks')
+            .upsert(
+              {
+                user_id: userId,
+                resource_id: resourceId,
+                payment_id: paymentId,
+                verified: true,
+                verified_by: 'webhook',
+                verified_at: nowIso,
+              },
+              { onConflict: 'user_id,resource_id' }
+            )
+            .then(() => undefined, () => undefined);
           await grantUserEntitlement({
             userId,
             entitlementType: 'paid_material',
@@ -8357,6 +8661,60 @@ async function startServer() {
         ? typedPayload.paper_id ?? null
         : rawResourceId || null;
 
+      let resolvedResourceLecturerId = rawLecturerId || '';
+      let resolvedTargetTitle = rawTargetTitle || '';
+      let resolvedResourceType = rawResourceType || '';
+
+      if (
+        (typedOption === 'paper' || paymentCategory === 'paper' || paymentCategory === 'paid_material') &&
+        (finalPaperId || finalResourceId)
+      ) {
+        const targetMatId = String(finalPaperId || finalResourceId).trim();
+        const { data: matRow, error: matErr } = await supabaseAdmin
+          .from('resources')
+          .select('id, title, is_paid, price_zmw, uploaded_by, contributor_id, submitted_by_user_id, approval_status')
+          .eq('id', targetMatId)
+          .maybeSingle();
+        if (matErr || !matRow) {
+          res.status(400).json({
+            error: 'The selected study material could not be found.',
+            code: 'INVALID_MATERIAL_TARGET',
+          });
+          return;
+        }
+        if (matRow.approval_status === 'rejected') {
+          res.status(400).json({
+            error: 'This study material is unavailable for purchase.',
+            code: 'MATERIAL_UNAVAILABLE',
+          });
+          return;
+        }
+        const listedPrice = Number(matRow.price_zmw ?? 0);
+        if (
+          matRow.is_paid === true &&
+          Number.isFinite(listedPrice) &&
+          listedPrice > 0 &&
+          Math.abs(amountZmw - listedPrice) >= 0.01
+        ) {
+          res.status(400).json({
+            error: `Paid material amount must match ZMW ${listedPrice.toFixed(2)}.`,
+            code: 'INVALID_MATERIAL_AMOUNT',
+          });
+          return;
+        }
+        if (!resolvedResourceLecturerId) {
+          resolvedResourceLecturerId = String(
+            matRow.submitted_by_user_id ?? matRow.contributor_id ?? matRow.uploaded_by ?? ''
+          ).trim();
+        }
+        if (!resolvedTargetTitle && matRow.title) {
+          resolvedTargetTitle = `Paid Material: ${String(matRow.title).trim()}`;
+        }
+        if (!resolvedResourceType) {
+          resolvedResourceType = 'file';
+        }
+      }
+
       const canonicalTarget = resolveCanonicalPaymentTarget({
         item_type: typedPayload?.item_type ?? (typeof body.item_type === 'string' ? body.item_type : null),
         item_key: typedPayload?.item_key ?? (typeof body.item_key === 'string' ? body.item_key : null),
@@ -8369,7 +8727,7 @@ async function startServer() {
         resource_id: finalResourceId,
         booking_id: rawBookingId || null,
         enrollment_id: resolvedEnrollmentId || null,
-        lecturer_id: rawLecturerId || null,
+        lecturer_id: resolvedResourceLecturerId || null,
         metadata: {
           ...(finalCourseId ? { course_id: finalCourseId } : {}),
           ...(finalShortCourseId ? { short_course_id: finalShortCourseId } : {}),
@@ -8429,10 +8787,10 @@ async function startServer() {
         ...(finalPaperId ? { paper_id: finalPaperId } : {}),
         ...(rawBookingId ? { booking_id: rawBookingId } : {}),
         ...(resolvedEnrollmentId ? { enrollment_id: resolvedEnrollmentId } : {}),
-        ...(rawLecturerId ? { lecturer_id: rawLecturerId } : {}),
-        ...(rawResourceType ? { resource_type: rawResourceType } : {}),
+        ...(resolvedResourceLecturerId ? { lecturer_id: resolvedResourceLecturerId } : {}),
+        ...(resolvedResourceType ? { resource_type: resolvedResourceType } : {}),
         ...(finalResourceId ? { resource_id: finalResourceId } : {}),
-        ...(rawTargetTitle ? { target_title: rawTargetTitle } : {}),
+        ...(resolvedTargetTitle ? { target_title: resolvedTargetTitle } : {}),
       };
 
       const basePayload = {
@@ -8467,8 +8825,8 @@ async function startServer() {
           billing_mode: pendingBillingMode,
           periods: pendingPeriods,
           enrollment_id: resolvedEnrollmentId || null,
-          lecturer_id: rawLecturerId || null,
-          resource_type: rawResourceType || null,
+          lecturer_id: resolvedResourceLecturerId || null,
+          resource_type: resolvedResourceType || null,
           resource_id: finalResourceId,
           metadata: linkMetadata,
         })
@@ -8696,7 +9054,7 @@ async function startServer() {
           .select('id, title'),
         supabaseAdmin
           .from('resources')
-          .select('id, title'),
+          .select('id, title, submitted_by_user_id, contributor_id, uploaded_by'),
         supabaseAdmin
           .from('tuition_bookings')
           .select('id, course_code, lecturer_id'),
@@ -8733,17 +9091,32 @@ async function startServer() {
           (typeof meta.course_id === 'string' && meta.course_id.trim()) ||
           (planText.startsWith('short_course:') ? planText.slice('short_course:'.length).trim() : '');
         const resourceId =
+          (typeof row.paper_id === 'string' && row.paper_id.trim()) ||
           (typeof row.resource_id === 'string' && row.resource_id.trim()) ||
+          (typeof meta.paper_id === 'string' && meta.paper_id.trim()) ||
           (typeof meta.resource_id === 'string' && meta.resource_id.trim()) ||
-          (planText.startsWith('paid_material:') ? planText.slice('paid_material:'.length).trim() : '');
+          (planText.startsWith('paper:')
+            ? planText.slice('paper:'.length).trim()
+            : planText.startsWith('paid_material:')
+              ? planText.slice('paid_material:'.length).trim()
+              : '');
         const bookingId =
           (typeof meta.booking_id === 'string' && meta.booking_id.trim()) ||
           (planText.startsWith('tuition_booking:')
             ? planText.slice('tuition_booking:'.length).split(':')[0].trim()
             : '');
+        const matchedResource = resourceId ? resourceById.get(resourceId) : undefined;
         const lecturerId =
           (typeof row.lecturer_id === 'string' && row.lecturer_id.trim()) ||
           (typeof meta.lecturer_id === 'string' && meta.lecturer_id.trim()) ||
+          (matchedResource
+            ? String(
+                matchedResource.submitted_by_user_id ??
+                  matchedResource.contributor_id ??
+                  matchedResource.uploaded_by ??
+                  ''
+              )
+            : '') ||
           (bookingId ? String(bookingById.get(bookingId)?.lecturer_id ?? '') : '');
         const explicitTitle =
           (typeof row.target_title === 'string' && row.target_title.trim()) ||
@@ -8756,8 +9129,10 @@ async function startServer() {
             const c = shortCourseById.get(courseId);
             targetLabel = c?.title ? `Course: ${String(c.title)}` : `Short Course (${courseId.slice(0, 8)}…)`;
           } else if (resourceId) {
-            const r = resourceById.get(resourceId);
-            targetLabel = r?.title ? `Material: ${String(r.title)}` : `Material (${resourceId.slice(0, 8)}…)`;
+            const r = matchedResource ?? resourceById.get(resourceId);
+            targetLabel = r?.title
+              ? `Paid Material: ${String(r.title)}`
+              : `Paid Material (${resourceId.slice(0, 8)}…)`;
           } else if (
             bookingId ||
             payType === 'tuition' ||

@@ -12,12 +12,15 @@ interface EditResourceModalProps {
   categories: CategoryOption[];
   saving: boolean;
   error: string | null;
+  canSetPaid?: boolean;
   onClose: () => void;
   onSave: (payload: {
     title: string;
     course_code: string;
     category: string;
     academic_year: number | null;
+    is_paid?: boolean;
+    price_zmw?: number | null;
   }) => Promise<void>;
 }
 
@@ -26,6 +29,7 @@ export function EditResourceModal({
   categories,
   saving,
   error,
+  canSetPaid = false,
   onClose,
   onSave,
 }: EditResourceModalProps) {
@@ -33,6 +37,8 @@ export function EditResourceModal({
   const [courseCode, setCourseCode] = useState('');
   const [category, setCategory] = useState('');
   const [academicYear, setAcademicYear] = useState('');
+  const [isPaid, setIsPaid] = useState(false);
+  const [priceZmwInput, setPriceZmwInput] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -41,6 +47,12 @@ export function EditResourceModal({
     setCourseCode(resource.course_code || '');
     setCategory(resource.category || categories[0]?.value || 'past_paper');
     setAcademicYear(resource.academic_year ? String(resource.academic_year) : '');
+    setIsPaid(Boolean(resource.is_paid));
+    setPriceZmwInput(
+      resource.is_paid && Number(resource.price_zmw ?? 0) > 0
+        ? String(Number(resource.price_zmw))
+        : ''
+    );
     setLocalError(null);
   }, [resource, categories]);
 
@@ -71,12 +83,27 @@ export function EditResourceModal({
       }
       parsedYear = n;
     }
+    let parsedPrice: number | null = null;
+    if (canSetPaid && isPaid) {
+      const n = Number(priceZmwInput.trim());
+      if (!Number.isFinite(n) || n < 1 || n > 5000) {
+        setLocalError('Enter a paid material unlock price between ZMW 1 and ZMW 5,000.');
+        return;
+      }
+      parsedPrice = Math.round(n * 100) / 100;
+    }
     setLocalError(null);
     await onSave({
       title: cleanTitle,
       course_code: courseCode.trim().toUpperCase(),
       category: category.trim(),
       academic_year: parsedYear,
+      ...(canSetPaid
+        ? {
+            is_paid: isPaid,
+            price_zmw: isPaid ? parsedPrice : 0,
+          }
+        : {}),
     });
   };
 
@@ -180,6 +207,38 @@ export function EditResourceModal({
               ))}
             </select>
           </div>
+
+          {canSetPaid && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-3.5 py-3 space-y-2.5">
+              <label className="flex items-center gap-2.5 text-xs font-medium text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={isPaid}
+                  onChange={(e) => setIsPaid(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F]"
+                />
+                <span>Mark as Paid Material (requires separate unlock)</span>
+              </label>
+              {isPaid && (
+                <div className="max-w-xs">
+                  <label htmlFor="edit-res-price" className="block text-xs font-medium text-slate-700 mb-1">
+                    Material Unlock Price (ZMW)
+                  </label>
+                  <input
+                    id="edit-res-price"
+                    type="number"
+                    min={1}
+                    max={5000}
+                    step="0.5"
+                    value={priceZmwInput}
+                    onChange={(e) => setPriceZmwInput(e.target.value)}
+                    placeholder="e.g. 25"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono text-slate-900 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
+                  />
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="pt-2 flex flex-wrap items-center justify-end gap-2 border-t border-slate-100">
             <button

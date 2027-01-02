@@ -371,6 +371,7 @@ export function GeneralPaymentRequestForm({
       }
 
       const payload = resolvedCheckout.ok ? resolvedCheckout.payload : null;
+      const chosenCatalogItem = currentTargetOptions.find((item) => item.id === effectiveTargetUuid);
       const effectivePlan =
         payload?.item_type === 'short_course' && payload.short_course_id
           ? `short_course:${payload.short_course_id}`
@@ -395,15 +396,19 @@ export function GeneralPaymentRequestForm({
         plan: effectivePlan,
         resourceType:
           payload?.item_type === 'paper'
-            ? checkoutContext?.resource_type ?? resourceTypeHint ?? 'paper'
+            ? checkoutContext?.resource_type ?? resourceTypeHint ?? 'file'
             : checkoutContext?.resource_type ?? resourceTypeHint,
         resourceId: payload?.paper_id ?? checkoutContext?.resource_id ?? resourceIdHint ?? undefined,
         courseId: payload ? payload.course_id : targetShortCourseId,
         shortCourseId: payload ? payload.short_course_id : null,
         paperId: payload ? payload.paper_id : null,
         enrollmentId: resolvedEnrollmentId,
-        lecturerId: checkoutContext?.lecturer_id ?? lecturerIdHint,
-        targetTitle: checkoutContext?.title ?? effectivePurpose,
+        lecturerId:
+          checkoutContext?.lecturer_id ??
+          lecturerIdHint ??
+          chosenCatalogItem?.uploaderId ??
+          undefined,
+        targetTitle: checkoutContext?.title ?? chosenCatalogItem?.title ?? effectivePurpose,
         payerPhone: payerPhone.trim() || undefined,
       });
       setSubmittedRequest(request);
@@ -706,7 +711,9 @@ export function GeneralPaymentRequestForm({
             <option value="">
               {currentTargetOptions.length > 0
                 ? '— Choose an item (binds target UUID) —'
-                : '— No catalog rows loaded; enter UUID below —'}
+                : selectedItemType === 'paper'
+                  ? '— No paid study materials listed yet —'
+                  : '— No catalog rows loaded; enter UUID below —'}
             </option>
             {currentTargetOptions.map((item) => (
               <option key={item.id} value={item.id}>

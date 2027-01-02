@@ -15,10 +15,12 @@ import {
 } from 'lucide-react';
 import {
   fetchInstitutionsAndPrograms,
+  fetchOrCreateProfile,
   resendEmailVerification,
   sendPasswordRecoveryEmail,
   signInWithIdentifier,
   signUpWithAccount,
+  supabase,
 } from '../lib/supabase';
 import { normalizeEmail } from '../utils/credentialNormalization';
 import {
@@ -37,7 +39,12 @@ import { dispatchOpenLegalDocument, type LegalDocId } from '../utils/legalDocs';
 import { sanitizeHttpErrorMessage } from '../utils/resilientFetch';
 import { BrandLogo } from './BrandLogo';
 import { CourseProfileSelector } from './CourseProfileSelector';
+import {
+  EMAIL_RESEND_COOLDOWN_SECONDS,
+  EmailVerificationScreen,
+} from './EmailVerificationScreen';
 import { LegalFooterBar } from './LegalFooterBar';
+import { TurnstileWidget, isTurnstileConfigured } from './TurnstileWidget';
 
 interface AuthViewProps {
   onAuthenticated: (profile: Profile) => void;
@@ -87,10 +94,22 @@ export function AuthView({
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [pendingVerifyEmail, setPendingVerifyEmail] = useState<string | null>(null);
+  const [confirmationScreenEmail, setConfirmationScreenEmail] = useState<string | null>(null);
+  const [confirmationScreenNotice, setConfirmationScreenNotice] = useState<string | null>(null);
   const [resendingVerify, setResendingVerify] = useState(false);
+  const [resendCooldownLeft, setResendCooldownLeft] = useState(0);
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(initialError);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
   const [imageFailed, setImageFailed] = useState(false);
+
+  const turnstileRequired = isTurnstileConfigured();
+
+  const resetTurnstile = () => {
+    setTurnstileToken('');
+    setTurnstileResetKey((prev) => prev + 1);
+  };
 
   const openLegal = (docId: LegalDocId) => {
     if (onOpenLegal) {
@@ -117,6 +136,60 @@ export function AuthView({
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (resendCooldownLeft <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCooldownLeft((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldownLeft]);
+
+  if (confirmationScreenEmail) {
+    return (
+      <EmailVerificationScreen
+        email={confirmationScreenEmail}
+        initialNotice={confirmationScreenNotice}
+        onOpenLegal={openLegal}
+        onCheckVerified={async () => {
+          const { data } = await supabase.auth.refreshSession();
+          if (data.session?.user?.email_confirmed_at) return true;
+          const userRes = await supabase.auth.getUser();
+          return Boolean(userRes.data.user?.email_confirmed_at);
+        }}
+        onVerified={async () => {
+          const {
+            data: { session },
+          } = await supabase.auth.getSession();
+          if (session?.user) {
+            const fallbackName = session.user.email?.split('@')[0] ?? 'scholar';
+            const loadedProfile = await fetchOrCreateProfile(session.user.id, fallbackName, {
+              email: session.user.email ?? null,
+              userMetadata: session.user.user_metadata,
+            });
+            setConfirmationScreenEmail(null);
+            setConfirmationScreenNotice(null);
+            setPendingVerifyEmail(null);
+            onAuthenticated(loadedProfile);
+          } else {
+            setIdentifier(confirmationScreenEmail);
+            setConfirmationScreenEmail(null);
+            setConfirmationScreenNotice(null);
+            setMode('signin');
+            resetTurnstile();
+            setNoticeMessage('Email verified! Sign in with your password to continue.');
+          }
+        }}
+        onBackToSignIn={async () => {
+          setIdentifier(confirmationScreenEmail);
+          setConfirmationScreenEmail(null);
+          setConfirmationScreenNotice(null);
+          setMode('signin');
+          resetTurnstile();
+        }}
+      />
+    );
+  }
 
     if (isSignInMode(mode)) {
       return (
@@ -212,10 +285,18 @@ export function AuthView({
                   </button>
                 </label>
 
+                <TurnstileWidget
+                  action="signin"
+                  variant="glass"
+                  theme="light"
+                  resetKey={turnstileResetKey}
+                  onToken={setTurnstileToken}
+                />
+
                 <button
                   type="submit"
-                  disabled={submitting}
-                  className="mt-1 inline-flex h-12 w-full items-center justify-center gap-2 rounded-full bg-[#3385FF] px-5 text-base font-bold tracking-wider text-white shadow-[0_8px_22px_rgba(0,45,105,0.28)] transition hover:bg-[#2274F0] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-[#006C78] disabled:cursor-wait disabled:opacity-75"
+                  disabled={submitting || (turnstileRequired && !turnstileToken)}
+                  className="mt-1 inline-flex h-12 w-full items-center justify-center gap-2 rounded-full bg-[#3385FF] px-5 text-base font-bold tracking-wider text-white shadow-[0_8px_22px_rgba(0,45,105,0.28)] transition hover:bg-[#2274F0] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-[#006C78] disabled:cursor-not-allowed disabled:opacity-65"
                 >
                   {submitting ? (
                     <>
@@ -247,16 +328,30 @@ export function AuthView({
                   Create Account
                 </button>
                 {pendingVerifyEmail && (
-                  <button
-                    type="button"
-                    disabled={resendingVerify}
-                    onClick={handleResendVerification}
-                    className="mt-1 text-xs font-semibold text-amber-100 underline underline-offset-4 hover:text-white disabled:opacity-70"
-                  >
-                    {resendingVerify
-                      ? 'Resending verification link…'
-                      : `Resend verification email to ${maskEmail(pendingVerifyEmail)}`}
-                  </button>
+                  <div className="mt-1 flex flex-col items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={resendingVerify || resendCooldownLeft > 0}
+                      onClick={handleResendVerification}
+                      className="text-xs font-semibold text-amber-100 underline underline-offset-4 hover:text-white disabled:opacity-70"
+                    >
+                      {resendingVerify
+                        ? 'Resending verification link…'
+                        : resendCooldownLeft > 0
+                          ? `Resend available in ${resendCooldownLeft}s`
+                          : `Resend verification email to ${maskEmail(pendingVerifyEmail)}`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmationScreenEmail(pendingVerifyEmail);
+                        setConfirmationScreenNotice(null);
+                      }}
+                      className="text-[11px] font-medium text-white/90 underline-offset-4 hover:underline"
+                    >
+                      Have a 6-digit verification code?
+                    </button>
+                  </div>
                 )}
                 {onOpenAdminPortal && (
                   <button
@@ -278,12 +373,14 @@ export function AuthView({
     setMode(nextMode);
     setErrorMessage(null);
     setNoticeMessage(null);
+    resetTurnstile();
     if (nextMode !== 'signin') {
       setPendingVerifyEmail(null);
     }
   }
 
   async function handleResendVerification() {
+    if (resendingVerify || resendCooldownLeft > 0) return;
     const target = normalizeEmail(
       pendingVerifyEmail || (identifier.includes('@') ? identifier : signupEmail)
     );
@@ -292,6 +389,7 @@ export function AuthView({
     setErrorMessage(null);
     try {
       const sentTo = await resendEmailVerification(target);
+      setResendCooldownLeft(EMAIL_RESEND_COOLDOWN_SECONDS);
       setNoticeMessage(
         `Verification link re-sent to ${maskEmail(sentTo)}. Check your inbox and spam folder.`
       );
@@ -336,9 +434,16 @@ export function AuthView({
         setErrorMessage('Enter your registered email address or username.');
         return;
       }
+      if (turnstileRequired && !turnstileToken) {
+        setErrorMessage('Please complete the security verification check first.');
+        return;
+      }
       setSubmitting(true);
       try {
-        const res = await sendPasswordRecoveryEmail(recoveryIdentifier);
+        const res = await sendPasswordRecoveryEmail(
+          recoveryIdentifier,
+          turnstileToken || undefined
+        );
         setNoticeMessage(
           `Password reset link sent to ${maskEmail(res.email)}. Check your inbox (and spam folder) and click the link to set a new password.`
         );
@@ -347,6 +452,7 @@ export function AuthView({
           err instanceof Error ? err.message : 'Unable to send password reset email.'
         );
       } finally {
+        resetTurnstile();
         setSubmitting(false);
       }
       return;
@@ -369,6 +475,10 @@ export function AuthView({
         setErrorMessage(
           'Please agree to the Terms & Conditions and Privacy Policy and confirm your age before creating an account.'
         );
+        return;
+      }
+      if (turnstileRequired && !turnstileToken) {
+        setErrorMessage('Please complete the security verification check first.');
         return;
       }
 
@@ -394,15 +504,16 @@ export function AuthView({
           enrolledCourses: role === 'student' ? enrolledCourses : [],
           teachableCourses: role === 'lecturer' ? teachableCourses : [],
           marketingOptIn,
+          captchaToken: turnstileToken || undefined,
         });
 
         if (result.status === 'confirmation_required') {
           setPassword('');
           setIdentifier(result.email);
           setPendingVerifyEmail(result.email);
-          setMode('signin');
-          setNoticeMessage(
-            `Check your inbox at ${result.email} and click the verification link before signing in.`
+          setConfirmationScreenEmail(result.email);
+          setConfirmationScreenNotice(
+            `Account created! Check your inbox at ${maskEmail(result.email)} and confirm your email to activate your workspace.`
           );
         } else {
           setPendingVerifyEmail(null);
@@ -416,6 +527,7 @@ export function AuthView({
           )
         );
       } finally {
+        resetTurnstile();
         setSubmitting(false);
       }
       return;
@@ -430,10 +542,18 @@ export function AuthView({
       setErrorMessage(validationError);
       return;
     }
+    if (turnstileRequired && !turnstileToken) {
+      setErrorMessage('Please complete the security verification check first.');
+      return;
+    }
 
     setSubmitting(true);
     try {
-      const result = await signInWithIdentifier({ identifier: normalizedIdentifier, password });
+      const result = await signInWithIdentifier({
+        identifier: normalizedIdentifier,
+        password,
+        captchaToken: turnstileToken || undefined,
+      });
       if (result.kind === 'admin') {
         setPassword('');
         if (onAdminAuthenticated) {
@@ -455,6 +575,7 @@ export function AuthView({
       }
       setErrorMessage(msg);
     } finally {
+      resetTurnstile();
       setSubmitting(false);
     }
   }
@@ -942,9 +1063,21 @@ export function AuthView({
                 </div>
               )}
 
+              <TurnstileWidget
+                action={mode === 'signup' ? 'signup' : mode === 'forgot' ? 'password_reset' : 'signin'}
+                variant="light"
+                theme="light"
+                resetKey={turnstileResetKey}
+                onToken={setTurnstileToken}
+              />
+
               <button
                 type="submit"
-                disabled={submitting || (mode === 'signup' && !agreedToTerms)}
+                disabled={
+                  submitting ||
+                  (mode === 'signup' && !agreedToTerms) ||
+                  (turnstileRequired && !turnstileToken)
+                }
                 className="mt-2 w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#1E3A5F] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#162C49] disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F] focus-visible:ring-offset-2 whitespace-nowrap"
               >
                 {submitting ? (
@@ -973,16 +1106,30 @@ export function AuthView({
               </button>
 
               {pendingVerifyEmail && mode === 'signin' && (
-                <button
-                  type="button"
-                  disabled={resendingVerify}
-                  onClick={handleResendVerification}
-                  className="w-full rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-60"
-                >
-                  {resendingVerify
-                    ? 'Resending verification email…'
-                    : `Didn’t receive it? Resend verification link to ${maskEmail(pendingVerifyEmail)}`}
-                </button>
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    disabled={resendingVerify || resendCooldownLeft > 0}
+                    onClick={handleResendVerification}
+                    className="w-full rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-60"
+                  >
+                    {resendingVerify
+                      ? 'Resending verification email…'
+                      : resendCooldownLeft > 0
+                        ? `Resend available in ${resendCooldownLeft}s`
+                        : `Didn’t receive it? Resend verification link to ${maskEmail(pendingVerifyEmail)}`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmationScreenEmail(pendingVerifyEmail);
+                      setConfirmationScreenNotice(null);
+                    }}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    Enter 6-digit verification code
+                  </button>
+                </div>
               )}
 
               {mode === 'forgot' && (

@@ -451,6 +451,7 @@ export async function signUpWithAccount(params: {
   enrolledCourses?: ProfileCourseEntry[];
   teachableCourses?: ProfileCourseEntry[];
   marketingOptIn?: boolean;
+  captchaToken?: string;
 }): Promise<SignUpAccountResult> {
   const cleanUsername = normalizeUsername(params.username);
   const cleanEmail = normalizeEmail(params.email);
@@ -479,7 +480,8 @@ export async function signUpWithAccount(params: {
     email: cleanEmail,
     password: params.password,
     options: {
-      emailRedirectTo: getAuthRedirectUrl('/'),
+      emailRedirectTo: getAuthRedirectUrl('/auth/callback'),
+      ...(params.captchaToken ? { captchaToken: params.captchaToken } : {}),
       data: {
         role: params.role,
         username: cleanUsername,
@@ -511,30 +513,14 @@ export async function signUpWithAccount(params: {
   setStoredMarketingOptIn(user.id, marketingOptIn);
   setStoredMarketingOptIn(cleanEmail, marketingOptIn);
 
-  let hasSession = Boolean(data.session);
-  if (!hasSession) {
-    const signInAttempt = await supabase.auth.signInWithPassword({
+  // When "Confirm email" is enabled in Supabase Auth, signUp returns no active session.
+  // Do NOT call signInWithPassword here (single-use Turnstile tokens cannot be reused).
+  if (!data.session) {
+    return {
+      status: 'confirmation_required',
+      userId: user.id,
       email: cleanEmail,
-      password: params.password,
-    });
-    if (!signInAttempt.error && signInAttempt.data.session) {
-      hasSession = true;
-    } else if (
-      signInAttempt.error &&
-      signInAttempt.error.message.toLowerCase().includes('email not confirmed')
-    ) {
-      return {
-        status: 'confirmation_required',
-        userId: user.id,
-        email: cleanEmail,
-      };
-    } else {
-      return {
-        status: 'confirmation_required',
-        userId: user.id,
-        email: cleanEmail,
-      };
-    }
+    };
   }
 
   const verificationStatus = params.role === 'lecturer' ? 'pending' : 'approved';
@@ -631,6 +617,7 @@ export type SignInIdentifierResult =
 export async function signInWithIdentifier(params: {
   identifier: string;
   password: string;
+  captchaToken?: string;
 }): Promise<SignInIdentifierResult> {
   const cleanIdentifier = params.identifier.trim();
   if (!cleanIdentifier) {
@@ -667,6 +654,7 @@ export async function signInWithIdentifier(params: {
   const { data, error } = await supabase.auth.signInWithPassword({
     email: emailToUse,
     password: params.password,
+    ...(params.captchaToken ? { options: { captchaToken: params.captchaToken } } : {}),
   });
 
   if (error) {
@@ -698,7 +686,7 @@ export async function resendEmailVerification(email: string): Promise<string> {
     type: 'signup',
     email: cleanEmail,
     options: {
-      emailRedirectTo: getAuthRedirectUrl('/'),
+      emailRedirectTo: getAuthRedirectUrl('/auth/callback'),
     },
   });
   if (error) {
@@ -707,7 +695,29 @@ export async function resendEmailVerification(email: string): Promise<string> {
   return cleanEmail;
 }
 
-export async function sendPasswordRecoveryEmail(identifier: string): Promise<{ email: string }> {
+export async function verifyEmailSignupOtp(email: string, token: string): Promise<void> {
+  const cleanEmail = normalizeEmail(email);
+  const cleanToken = String(token ?? '').replace(/\s+/g, '');
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Enter a valid email address.');
+  }
+  if (!/^\d{6,8}$/.test(cleanToken)) {
+    throw new Error('Enter the 6-digit verification code from your email.');
+  }
+  const { error } = await supabase.auth.verifyOtp({
+    email: cleanEmail,
+    token: cleanToken,
+    type: 'signup',
+  });
+  if (error) {
+    throw new Error(mapAuthErrorToUserMessage(error.message, 'signin'));
+  }
+}
+
+export async function sendPasswordRecoveryEmail(
+  identifier: string,
+  captchaToken?: string
+): Promise<{ email: string }> {
   const cleanIdentifier = identifier.trim();
   if (!cleanIdentifier) {
     throw new Error('Enter your registered email address or username.');
@@ -737,6 +747,7 @@ export async function sendPasswordRecoveryEmail(identifier: string): Promise<{ e
 
   const { error } = await supabase.auth.resetPasswordForEmail(targetEmail, {
     redirectTo: getAuthRedirectUrl('/reset-password'),
+    ...(captchaToken ? { captchaToken } : {}),
   });
 
   if (error) {
@@ -1425,10 +1436,10 @@ const RESOURCE_SELECT_MINIMAL =
   'id, hub_type, category, institution_id, program_id, course_code, academic_year, title, media_url, duration_seconds, external_url, attachments_json, approval_status, created_at';
 
 const RESOURCE_SELECT_LEGACY =
-  'id, hub_type, category, institution_id, program_id, course_code, academic_year, title, media_url, thumbnail_url, duration_seconds, extracted_text, created_at, attachments_json, external_url, uploaded_by, is_demo, origin_scope, approval_status, contributor_id, video_url, playlist_items_json, institution_tag, external_pdf_url';
+  'id, hub_type, category, institution_id, program_id, course_code, academic_year, title, media_url, thumbnail_url, duration_seconds, extracted_text, created_at, attachments_json, external_url, uploaded_by, is_demo, origin_scope, approval_status, contributor_id, video_url, playlist_items_json, institution_tag, external_pdf_url, is_paid, price_zmw';
 
 const RESOURCE_SELECT_FULL =
-  'id, hub_type, category, institution_id, program_id, course_code, academic_year, title, media_url, thumbnail_url, duration_seconds, extracted_text, created_at, attachments_json, external_url, uploaded_by, is_demo, origin_scope, approval_status, contributor_id, video_url, playlist_items_json, institution_tag, external_pdf_url, submitted_by_user_id, submitted_by_role, reward_granted, file_sha256, upload_mode, bundle_id, file_count, reward_days_granted';
+  'id, hub_type, category, institution_id, program_id, course_code, academic_year, title, media_url, thumbnail_url, duration_seconds, extracted_text, created_at, attachments_json, external_url, uploaded_by, is_demo, origin_scope, approval_status, contributor_id, video_url, playlist_items_json, institution_tag, external_pdf_url, submitted_by_user_id, submitted_by_role, reward_granted, file_sha256, upload_mode, bundle_id, file_count, reward_days_granted, is_paid, price_zmw';
 
 const RESOURCE_SELECT_DASHBOARD_LEGACY =
   'id, hub_type, category, institution_id, program_id, course_code, academic_year, title, media_url, video_url, external_url, attachments_json, duration_seconds, origin_scope, approval_status, created_at';
@@ -2774,6 +2785,7 @@ export interface TypedCheckoutTargetItem {
   title: string;
   subtitle: string | null;
   priceZmw: number;
+  uploaderId?: string | null;
 }
 
 export interface TypedCheckoutCatalog {
@@ -2783,7 +2795,7 @@ export interface TypedCheckoutCatalog {
 }
 
 export async function fetchTypedCheckoutTargets(): Promise<TypedCheckoutCatalog> {
-  const [lecturerCoursesRes, shortCoursesRes, resourcesRes] = await Promise.all([
+  const [lecturerCoursesRes, shortCoursesRes, paidResourcesPrimaryRes] = await Promise.all([
     supabase
       .from('lecturer_courses')
       .select('id, course_code, course_title')
@@ -2797,10 +2809,40 @@ export async function fetchTypedCheckoutTargets(): Promise<TypedCheckoutCatalog>
       .limit(100),
     supabase
       .from('resources')
-      .select('id, title, course_code, category')
+      .select(
+        'id, title, course_code, category, is_paid, price_zmw, uploaded_by, contributor_id, submitted_by_user_id'
+      )
+      .eq('is_paid', true)
+      .gt('price_zmw', 0)
+      .neq('approval_status', 'rejected')
       .order('created_at', { ascending: false })
       .limit(120),
   ]);
+
+  let resourcesData = paidResourcesPrimaryRes.data as Array<{
+    id?: string;
+    title?: string | null;
+    course_code?: string | null;
+    category?: string | null;
+    is_paid?: boolean | null;
+    price_zmw?: number | null;
+    uploaded_by?: string | null;
+    contributor_id?: string | null;
+    submitted_by_user_id?: string | null;
+  }> | null;
+  let resourcesError = paidResourcesPrimaryRes.error;
+
+  if (resourcesError && isMissingResourceTrackingColumnError(resourcesError)) {
+    const legacyPaidRes = await supabase
+      .from('resources')
+      .select('id, title, course_code, category, is_paid, price_zmw, uploaded_by, contributor_id')
+      .eq('is_paid', true)
+      .neq('approval_status', 'rejected')
+      .order('created_at', { ascending: false })
+      .limit(120);
+    resourcesData = legacyPaidRes.data as typeof resourcesData;
+    resourcesError = legacyPaidRes.error;
+  }
 
   const coursesMap = new Map<string, TypedCheckoutTargetItem>();
   if (!lecturerCoursesRes.error && Array.isArray(lecturerCoursesRes.data)) {
@@ -2841,21 +2883,19 @@ export async function fetchTypedCheckoutTargets(): Promise<TypedCheckoutCatalog>
   }
 
   const papers: TypedCheckoutTargetItem[] = [];
-  if (!resourcesRes.error && Array.isArray(resourcesRes.data)) {
-    const rawPapers = resourcesRes.data as Array<{
-      id?: string;
-      title?: string | null;
-      course_code?: string | null;
-      category?: string | null;
-    }>;
-    for (const row of rawPapers) {
-      if (row.id && isStrictUuid(row.id)) {
+  if (!resourcesError && Array.isArray(resourcesData)) {
+    for (const row of resourcesData) {
+      if (row.id && isStrictUuid(row.id) && row.is_paid === true) {
+        const listedPrice = Number(row.price_zmw ?? 0);
+        if (!Number.isFinite(listedPrice) || listedPrice <= 0) continue;
         papers.push({
           id: row.id,
-          title: (row.title || 'Past Paper / Material').trim(),
+          title: (row.title || 'Paid Study Material').trim(),
           subtitle:
             [row.course_code, row.category].filter(Boolean).join(' · ') || null,
-          priceZmw: 15,
+          priceZmw: Math.round(listedPrice * 100) / 100,
+          uploaderId:
+            row.submitted_by_user_id ?? row.contributor_id ?? row.uploaded_by ?? null,
         });
       }
     }
@@ -2876,12 +2916,20 @@ export async function checkActiveEntitlementLedger(
   const cleanKey = String(itemKey ?? '').trim();
   if (!cleanUserId || !cleanKey) return { active: false, expiresAt: null };
 
+  const colonIdx = cleanKey.indexOf(':');
+  const keyType = (colonIdx > 0 ? cleanKey.slice(0, colonIdx) : cleanKey).toLowerCase();
+  const keyTarget = colonIdx > 0 ? cleanKey.slice(colonIdx + 1).trim() : '';
+  const isMaterialKey = (keyType === 'paper' || keyType === 'paid_material') && Boolean(keyTarget);
+  const candidateKeys = isMaterialKey
+    ? [`paper:${keyTarget}`, `paid_material:${keyTarget}`]
+    : [cleanKey];
+
   const nowMs = Date.now();
   const { data: ledgerRows, error: ledgerErr } = await supabase
     .from('entitlement_ledger')
     .select('id, status, expires_at')
     .eq('user_id', cleanUserId)
-    .eq('item_key', cleanKey)
+    .in('item_key', candidateKeys)
     .eq('status', 'active')
     .limit(5);
 
@@ -2895,13 +2943,12 @@ export async function checkActiveEntitlementLedger(
         return { active: true, expiresAt: String(row.expires_at) };
       }
     }
-    return { active: false, expiresAt: null };
+    if (!isMaterialKey) {
+      return { active: false, expiresAt: null };
+    }
   }
 
   // Fallback when entitlement_ledger migration has not been applied yet: inspect user_entitlements / profiles
-  const colonIdx = cleanKey.indexOf(':');
-  const keyType = colonIdx > 0 ? cleanKey.slice(0, colonIdx) : cleanKey;
-  const keyTarget = colonIdx > 0 ? cleanKey.slice(colonIdx + 1) : '';
   const entType =
     keyType === 'paper' ? 'paid_material' : keyType;
   const entResource =
@@ -3965,13 +4012,24 @@ export async function createReminderQueueItem(params: {
 }): Promise<ReminderQueueItem> {
   const cleanBody = params.messageBody.trim();
   let cleanEmail = params.recipientEmail ? normalizeEmail(params.recipientEmail) : null;
+  let authUser: { email?: string | null; email_confirmed_at?: string | null } | null = null;
+  try {
+    authUser = (await supabase.auth.getUser()).data.user;
+  } catch {
+    authUser = null;
+  }
+  if (
+    (params.channel === 'email' || params.channel === 'both') &&
+    authUser &&
+    authUser.email &&
+    !authUser.email_confirmed_at
+  ) {
+    throw new Error(
+      'Please verify your email address before scheduling email study reminders.'
+    );
+  }
   if (!cleanEmail) {
-    try {
-      const authUser = (await supabase.auth.getUser()).data.user;
-      cleanEmail = normalizeEmail(authUser?.email);
-    } catch {
-      // ignore
-    }
+    cleanEmail = normalizeEmail(authUser?.email);
   }
   if (!cleanEmail) {
     // Deterministic safe fallback for in-app-only alerts and phone-only accounts
@@ -4642,6 +4700,7 @@ export interface AdminPaymentRecord {
   course_id?: string | null;
   enrollment_id?: string | null;
   lecturer_id?: string | null;
+  paper_id?: string | null;
   resource_type?: string | null;
   resource_id?: string | null;
   target_title?: string | null;
@@ -4893,6 +4952,8 @@ export async function updateResourceByAdmin(
     academic_year?: number | null;
     origin_scope?: OriginScope;
     approval_status?: ApprovalStatus;
+    is_paid?: boolean;
+    price_zmw?: number | null;
   }
 ): Promise<Resource> {
   const res = await fetch(`/api/admin/resources/${encodeURIComponent(resourceId)}`, {
@@ -5008,6 +5069,8 @@ export async function updateOwnStudyResource(
     course_code?: string;
     category?: string;
     academic_year?: number | null;
+    is_paid?: boolean;
+    price_zmw?: number | null;
   },
   options?: { adminToken?: string | null }
 ): Promise<Resource> {

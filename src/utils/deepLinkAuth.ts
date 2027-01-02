@@ -43,7 +43,9 @@ const VALID_SECTIONS = new Set<ParsedDeepLinkSection>([
 
 export interface ParsedAuthAndDeepLink {
   isPasswordRecovery: boolean;
+  isAuthCallback: boolean;
   pkceCode: string | null;
+  tokenHash: string | null;
   authType: string | null;
   authError: string | null;
   hasAuthHashToken: boolean;
@@ -69,6 +71,8 @@ export function parseAuthAndDeepLinkUrl(href: string): ParsedAuthAndDeepLink {
 
   const authType = (hashParams.get('type') || searchParams.get('type') || '').trim().toLowerCase() || null;
   const pkceCode = searchParams.get('code')?.trim() || null;
+  const tokenHash = searchParams.get('token_hash')?.trim() || null;
+  const isAuthCallback = pathname === '/auth/callback' || pathname === '/auth/callback/';
   const hasAuthHashToken = hashParams.has('access_token') || hashParams.has('refresh_token');
   const rawErrorDesc =
     hashParams.get('error_description') ||
@@ -123,12 +127,14 @@ export function parseAuthAndDeepLinkUrl(href: string): ParsedAuthAndDeepLink {
     cleanSearch.delete(key);
   }
   const cleanQuery = cleanSearch.toString();
-  const baseCleanPath = isPasswordRecovery ? '/' : pathname || '/';
+  const baseCleanPath = isPasswordRecovery || isAuthCallback ? '/' : pathname || '/';
   const cleanPath = cleanQuery ? `${baseCleanPath}?${cleanQuery}` : baseCleanPath;
 
   return {
     isPasswordRecovery,
+    isAuthCallback,
     pkceCode,
+    tokenHash,
     authType,
     authError,
     hasAuthHashToken,

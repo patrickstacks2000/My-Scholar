@@ -403,12 +403,20 @@ export async function checkActiveEntitlementLedgerServer(
   const cleanKey = String(itemKey ?? '').trim();
   if (!cleanUserId || !cleanKey) return { active: false, expiresAt: null };
 
+  const colonIdx = cleanKey.indexOf(':');
+  const keyType = (colonIdx > 0 ? cleanKey.slice(0, colonIdx) : cleanKey).toLowerCase();
+  const keyTarget = colonIdx > 0 ? cleanKey.slice(colonIdx + 1).trim() : '';
+  const isMaterialKey = (keyType === 'paper' || keyType === 'paid_material') && Boolean(keyTarget);
+  const candidateKeys = isMaterialKey
+    ? [`paper:${keyTarget}`, `paid_material:${keyTarget}`]
+    : [cleanKey];
+
   const nowMs = Date.now();
   const { data: ledgerRows, error: ledgerErr } = await supabaseAdmin
     .from('entitlement_ledger')
     .select('id, status, expires_at')
     .eq('user_id', cleanUserId)
-    .eq('item_key', cleanKey)
+    .in('item_key', candidateKeys)
     .eq('status', 'active')
     .limit(5);
 
@@ -422,13 +430,12 @@ export async function checkActiveEntitlementLedgerServer(
         return { active: true, expiresAt: String(row.expires_at) };
       }
     }
-    return { active: false, expiresAt: null };
+    if (!isMaterialKey) {
+      return { active: false, expiresAt: null };
+    }
   }
 
-  // Fallback when entitlement_ledger table is not yet created
-  const colonIdx = cleanKey.indexOf(':');
-  const keyType = colonIdx > 0 ? cleanKey.slice(0, colonIdx) : cleanKey;
-  const keyTarget = colonIdx > 0 ? cleanKey.slice(colonIdx + 1) : '';
+  // Fallback when entitlement_ledger table is not yet created or material was unlocked via paid_material_unlocks
   const entType = (keyType === 'paper' ? 'paid_material' : keyType) as EntitlementType;
   const entResource = keyType === 'subscription' ? 'monthly' : keyTarget;
 
@@ -455,6 +462,24 @@ export async function checkActiveEntitlementLedgerServer(
       expiresAt: single.row.expires_at ? String(single.row.expires_at) : null,
     };
   }
+
+  if (isMaterialKey && paidMaterialUnlocksTableAvailable !== false) {
+    const { data: unlockRow, error: unlockErr } = await supabaseAdmin
+      .from('paid_material_unlocks')
+      .select('id, verified')
+      .eq('user_id', cleanUserId)
+      .eq('resource_id', keyTarget)
+      .eq('verified', true)
+      .limit(1)
+      .maybeSingle();
+    if (unlockErr && isMissingTableError(unlockErr)) {
+      paidMaterialUnlocksTableAvailable = false;
+    } else if (!unlockErr && unlockRow) {
+      paidMaterialUnlocksTableAvailable = true;
+      return { active: true, expiresAt: null };
+    }
+  }
+
   return { active: false, expiresAt: null };
 }
 
@@ -828,8 +853,10 @@ export async function revokeEntitlementsForPayment(
           .eq('user_id', userId)
           .eq('course_id', courseId);
       }
-    } else if (planStr.startsWith('paid_material:')) {
-      const resourceId = planStr.slice('paid_material:'.length).trim();
+    } else if (planStr.startsWith('paid_material:') || planStr.startsWith('paper:')) {
+      const resourceId = planStr.startsWith('paid_material:')
+        ? planStr.slice('paid_material:'.length).trim()
+        : planStr.slice('paper:'.length).trim();
       if (resourceId) {
         const modernRev = await supabaseAdmin
           .from('user_entitlements')

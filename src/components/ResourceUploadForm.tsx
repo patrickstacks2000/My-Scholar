@@ -456,21 +456,32 @@ export function ResourceUploadForm({
         fallbackBundleId: string | null,
         fallbackCount: number,
         fallbackRewardDays = 2
-      ): Resource => ({
-        ...row,
-        institution_tag: effectiveInstitutionTag,
-        origin_scope: row.origin_scope ?? originScope,
-        approval_status: row.approval_status ?? approvalStatus,
-        source_type: row.source_type ?? fallbackSourceType,
-        file_size_bytes: row.file_size_bytes ?? fallbackSizeBytes,
-        submitted_by_user_id: row.submitted_by_user_id ?? profile.id,
-        submitted_by_role: row.submitted_by_role ?? profile.role,
-        reward_granted: row.reward_granted ?? false,
-        reward_days: row.reward_days ?? fallbackRewardDays,
-        upload_mode: row.upload_mode ?? fallbackMode,
-        bundle_id: row.bundle_id !== undefined ? row.bundle_id : fallbackBundleId,
-        file_count: row.file_count ?? fallbackCount,
-      });
+      ): Resource => {
+        const expectedPaid = isDirectPublisher && isPaidMaterial;
+        const expectedPrice = expectedPaid && parsedPaidPrice ? parsedPaidPrice : 0;
+        return {
+          ...row,
+          institution_tag: effectiveInstitutionTag,
+          origin_scope: row.origin_scope ?? originScope,
+          approval_status: row.approval_status ?? approvalStatus,
+          source_type: row.source_type ?? fallbackSourceType,
+          file_size_bytes: row.file_size_bytes ?? fallbackSizeBytes,
+          submitted_by_user_id: row.submitted_by_user_id ?? profile.id,
+          submitted_by_role: row.submitted_by_role ?? profile.role,
+          reward_granted: row.reward_granted ?? false,
+          reward_days: row.reward_days ?? fallbackRewardDays,
+          upload_mode: row.upload_mode ?? fallbackMode,
+          bundle_id: row.bundle_id !== undefined ? row.bundle_id : fallbackBundleId,
+          file_count: row.file_count ?? fallbackCount,
+          is_paid: row.is_paid ?? expectedPaid,
+          price_zmw:
+            typeof row.price_zmw === 'number' && row.price_zmw > 0
+              ? row.price_zmw
+              : expectedPaid
+                ? expectedPrice
+                : 0,
+        };
+      };
 
       let createdList: Resource[] = [];
 
@@ -800,6 +811,10 @@ export function ResourceUploadForm({
 
       const primaryCreated = createdList[0];
       const potentialDays = isSeparateMultiFile ? createdList.length * 2 : 2;
+      const paidTag =
+        isDirectPublisher && isPaidMaterial && parsedPaidPrice
+          ? ` (Paid · ZMW ${parsedPaidPrice.toFixed(2)})`
+          : '';
       setSuccessMessage(
         isStudentContributor
           ? isSeparateMultiFile
@@ -808,10 +823,10 @@ export function ResourceUploadForm({
               ? `"${primaryCreated.title}" bundle (${primaryCreated.file_count ?? selectedFiles.length} files) has been submitted for Admin review! Once approved, +2 free days will be added to your account.`
               : `"${primaryCreated.title}" has been submitted for Admin review! Once approved, +2 free days will be added to your account.`
           : isSeparateMultiFile
-            ? `Published ${createdList.length} separate study materials to the File Hub.`
+            ? `Published ${createdList.length} separate study materials${paidTag} to the File Hub.`
             : isBundledMultiFile
-              ? `"${primaryCreated.title}" bundle (${primaryCreated.file_count ?? selectedFiles.length} files) has been published to the File Hub.`
-              : `"${primaryCreated.title}" has been published to the ${hubType === 'file' ? 'File Hub' : 'Video Hub'}.`
+              ? `"${primaryCreated.title}" bundle (${primaryCreated.file_count ?? selectedFiles.length} files)${paidTag} has been published to the File Hub.`
+              : `"${primaryCreated.title}"${paidTag} has been published to the ${hubType === 'file' ? 'File Hub' : 'Video Hub'}.`
       );
       setTitle('');
       setCourseCode('');
@@ -828,6 +843,11 @@ export function ResourceUploadForm({
       setIsPaidMaterial(false);
       setPriceZmwInput('');
       setConfirmedRights(false);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('myscholar:resources-updated', { detail: { hubType } })
+        );
+      }
       if (onSuccessBatch) {
         onSuccessBatch(createdList);
       }

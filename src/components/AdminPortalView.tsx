@@ -154,6 +154,8 @@ export function AdminPortalView({
   const [editResYear, setEditResYear] = useState('');
   const [editResOriginScope, setEditResOriginScope] = useState<OriginScope>('local');
   const [editResApprovalStatus, setEditResApprovalStatus] = useState<ApprovalStatus>('approved');
+  const [editResIsPaid, setEditResIsPaid] = useState(false);
+  const [editResPriceZmw, setEditResPriceZmw] = useState('');
 
   const [editingCourse, setEditingCourse] = useState<ShortCourse | null>(null);
   const [editCourseTitle, setEditCourseTitle] = useState('');
@@ -608,6 +610,12 @@ export function AdminPortalView({
         ? resource.approval_status
         : 'approved'
     );
+    setEditResIsPaid(Boolean(resource.is_paid));
+    setEditResPriceZmw(
+      resource.is_paid && Number(resource.price_zmw ?? 0) > 0
+        ? String(Number(resource.price_zmw))
+        : ''
+    );
   };
 
   const handleSaveResourceEdit = async (e: React.FormEvent) => {
@@ -615,6 +623,15 @@ export function AdminPortalView({
     if (!editingResource) return;
     const tok = await getTokenForRequest();
     if (!tok) return;
+    let parsedPrice: number = 0;
+    if (editResIsPaid) {
+      const p = Number(editResPriceZmw.trim());
+      if (!Number.isFinite(p) || p < 1 || p > 5000) {
+        setErrorMessage('Enter a paid material unlock price between ZMW 1 and ZMW 5,000.');
+        return;
+      }
+      parsedPrice = Math.round(p * 100) / 100;
+    }
     setActingId(editingResource.id);
     setErrorMessage(null);
     setNoticeMessage(null);
@@ -627,6 +644,8 @@ export function AdminPortalView({
         academic_year: parsedYear && Number.isFinite(parsedYear) ? parsedYear : null,
         origin_scope: editResOriginScope,
         approval_status: editResApprovalStatus,
+        is_paid: editResIsPaid,
+        price_zmw: editResIsPaid ? parsedPrice : 0,
       });
       setEditingResource(null);
       await loadOverview();
@@ -2187,6 +2206,11 @@ export function AdminPortalView({
                                           <span>Lecturer Post</span>
                                         </span>
                                       )}
+                                      {res.is_paid && (
+                                        <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-semibold text-indigo-900 tabular-nums">
+                                          <span>Paid · ZMW {Number(res.price_zmw ?? 0).toFixed(2)}</span>
+                                        </span>
+                                      )}
                                       <span
                                         className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
                                           isInternational
@@ -2793,6 +2817,34 @@ export function AdminPortalView({
                     <option value="rejected">Rejected</option>
                   </select>
                 </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-3.5 py-3 space-y-2.5">
+                <label className="flex items-center gap-2.5 text-xs font-medium text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editResIsPaid}
+                    onChange={(e) => setEditResIsPaid(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-[#1E3A5F] focus:ring-[#1E3A5F]"
+                  />
+                  <span>Mark as Paid Material (separately unlocked)</span>
+                </label>
+                {editResIsPaid && (
+                  <div className="max-w-xs">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Material Unlock Price (ZMW)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={5000}
+                      step="0.5"
+                      value={editResPriceZmw}
+                      onChange={(e) => setEditResPriceZmw(e.target.value)}
+                      placeholder="e.g. 25"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono text-slate-900"
+                    />
+                  </div>
+                )}
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
