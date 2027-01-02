@@ -1,22 +1,29 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Archive,
   BookOpen,
   Check,
   CheckCircle2,
   ClipboardList,
+  Clock,
   Compass,
-  Copy,
-  Download,
   ExternalLink,
   FilePlus2,
+  FileSpreadsheet,
   FileText,
   GraduationCap,
+  Heading2,
+  Heading3,
+  List,
+  ListOrdered,
   Loader2,
   MessageSquare,
   Plus,
+  Quote,
   Send,
   Sparkles,
+  Table2,
   Trash2,
   UserCheck,
   Users,
@@ -24,7 +31,13 @@ import {
 import type { Profile } from '../utils/academic';
 import { useLocale } from '../contexts/LocaleContext';
 import {
-  buildProjectMarkdownExport,
+  computeResearchTextStats,
+  exportResearchProjectAsDocx,
+  exportResearchProjectAsPdf,
+  exportResearchProjectAsXlsx,
+  exportResearchProjectMixedBundle,
+} from '../utils/researchExport';
+import {
   defaultServiceForDocType,
   EMPTY_DESIGN_NOTES,
   filterApprovedGuides,
@@ -125,7 +138,6 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
-  const [copiedMd, setCopiedMd] = useState(false);
 
   // Project creation form
   const [showNewProject, setShowNewProject] = useState(false);
@@ -137,9 +149,12 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
   const [draftTitle, setDraftTitle] = useState('');
   const [draftSectionKey, setDraftSectionKey] = useState('');
   const [draftContent, setDraftContent] = useState('');
+  const [autosaveStatus, setAutosaveStatus] = useState<'idle' | 'unsaved' | 'saving' | 'saved' | 'error'>('idle');
   const [questionEdit, setQuestionEdit] = useState('');
   const [showAddSection, setShowAddSection] = useState(false);
   const [newSectionTitle, setNewSectionTitle] = useState('');
+  const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastSavedSnapshotRef = useRef<string>('');
 
   // Methodology designer fields
   const [methodology, setMethodology] = useState<ResearchMethodology>('mixed_methods');
@@ -317,12 +332,48 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
       setDraftTitle(activeDraft.title);
       setDraftSectionKey(activeDraft.section_key);
       setDraftContent(activeDraft.content_md);
+      lastSavedSnapshotRef.current = `${activeDraft.section_key}::${activeDraft.title}::${activeDraft.content_md}`;
+      setAutosaveStatus('saved');
     } else {
       setDraftTitle('');
       setDraftSectionKey('');
       setDraftContent('');
+      lastSavedSnapshotRef.current = '';
+      setAutosaveStatus('idle');
     }
   }, [activeDraft]);
+
+  // Debounced autosave for active draft edits
+  useEffect(() => {
+    if (!activeProject || !activeDraft || !draftTitle.trim()) return;
+    const currentSnapshot = `${draftSectionKey || activeDraft.section_key}::${draftTitle}::${draftContent}`;
+    if (currentSnapshot === lastSavedSnapshotRef.current) return;
+
+    setAutosaveStatus('unsaved');
+    const timer = window.setTimeout(() => {
+      setAutosaveStatus('saving');
+      void upsertResearchDraft({
+        projectId: activeProject.id,
+        authorId: profile.id,
+        sectionKey: draftSectionKey || activeDraft.section_key,
+        title: draftTitle,
+        contentMd: draftContent,
+        generatedBy: activeDraft.generated_by || 'user',
+      })
+        .then((saved) => {
+          lastSavedSnapshotRef.current = `${saved.section_key}::${saved.title}::${saved.content_md}`;
+          setDrafts((prev) =>
+            prev.map((d) => (d.section_key === saved.section_key ? saved : d))
+          );
+          setAutosaveStatus('saved');
+        })
+        .catch(() => {
+          setAutosaveStatus('error');
+        });
+    }, 1800);
+
+    return () => window.clearTimeout(timer);
+  }, [activeProject, activeDraft, draftSectionKey, draftTitle, draftContent, profile.id]);
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -401,9 +452,10 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
       const key = normalizeSlugKey(newSectionTitle);
       const saved = await upsertResearchDraft({
         projectId: activeProject.id,
+        authorId: profile.id,
         sectionKey: key,
         title: newSectionTitle.trim(),
-        contentMd: `## ${newSectionTitle.trim()}\n\n`,
+        contentMd: `${newSectionTitle.trim()}\n\nWrite your main findings, arguments, and supporting evidence here.\n`,
         generatedBy: 'user',
       });
       setDrafts((prev) => {
@@ -429,14 +481,17 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
       return;
     }
     setBusyAction('save-draft');
+    setAutosaveStatus('saving');
     try {
       const saved = await upsertResearchDraft({
         projectId: activeProject.id,
+        authorId: profile.id,
         sectionKey: draftSectionKey || draftTitle,
         title: draftTitle,
         contentMd: draftContent,
         generatedBy: activeDraft?.generated_by || 'user',
       });
+      lastSavedSnapshotRef.current = `${saved.section_key}::${saved.title}::${saved.content_md}`;
       setDrafts((prev) => {
         const exists = prev.some((d) => d.section_key === saved.section_key);
         return exists
@@ -444,40 +499,61 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
           : [...prev, saved];
       });
       setActiveDraftKey(saved.section_key);
+      setAutosaveStatus('saved');
       showSuccess(`Saved "${saved.title}" (v${saved.version}).`);
     } catch (err) {
+      setAutosaveStatus('error');
       showError(err, 'Could not save draft.');
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleCopyMarkdown = async () => {
-    if (!activeProject) return;
-    const md = buildProjectMarkdownExport(activeProject, drafts);
-    try {
-      await navigator.clipboard.writeText(md);
-      setCopiedMd(true);
-      setTimeout(() => setCopiedMd(false), 2000);
-      showSuccess('Full project Markdown copied to clipboard.');
-    } catch {
-      showError(new Error('Clipboard access blocked. Use Export .md instead.'), 'Copy failed.');
+  const insertDraftSnippet = (snippet: string) => {
+    const el = editorTextareaRef.current;
+    if (!el) {
+      setDraftContent((prev) => (prev ? `${prev}\n${snippet}` : snippet));
+      return;
     }
+    const start = el.selectionStart ?? draftContent.length;
+    const end = el.selectionEnd ?? draftContent.length;
+    const next = draftContent.slice(0, start) + snippet + draftContent.slice(end);
+    setDraftContent(next);
+    window.requestAnimationFrame(() => {
+      el.focus();
+      const cursor = start + snippet.length;
+      el.setSelectionRange(cursor, cursor);
+    });
   };
 
-  const handleExportMarkdown = () => {
+  const handleExportProject = async (format: 'docx' | 'pdf' | 'xlsx' | 'bundle') => {
     if (!activeProject) return;
-    const md = buildProjectMarkdownExport(activeProject, drafts);
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${normalizeSlugKey(activeProject.title)}.md`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    showSuccess('Exported project Markdown file.');
+    if (drafts.length === 0) {
+      setErrorMsg('Add at least one draft section before exporting your research project.');
+      return;
+    }
+    setBusyAction(`export-${format}`);
+    setErrorMsg(null);
+    try {
+      let filename = '';
+      if (format === 'docx') {
+        filename = await exportResearchProjectAsDocx(activeProject, drafts);
+        showSuccess(`Exported Word document (${filename}).`);
+      } else if (format === 'pdf') {
+        filename = exportResearchProjectAsPdf(activeProject, drafts);
+        showSuccess(`Exported PDF manuscript (${filename}).`);
+      } else if (format === 'xlsx') {
+        filename = exportResearchProjectAsXlsx(activeProject, drafts);
+        showSuccess(`Exported Excel workbook (${filename}).`);
+      } else {
+        filename = await exportResearchProjectMixedBundle(activeProject, drafts);
+        showSuccess(`Exported Word + PDF + Excel bundle (${filename}).`);
+      }
+    } catch (err) {
+      showError(err, 'Export failed. Please try again.');
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleInstantiateTemplate = async (template: ResearchTemplate) => {
@@ -490,7 +566,8 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
       const result = await instantiateTemplateIntoProject(
         activeProject.id,
         template.sections,
-        drafts
+        drafts,
+        profile.id
       );
       if (result.created.length > 0) {
         setDrafts((prev) => [...prev, ...result.created]);
@@ -542,7 +619,11 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
       });
       setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
 
-      const { draft, reply } = await generateMethodologyDraftsWithKuzipa(updated, designNotes);
+      const { draft, reply } = await generateMethodologyDraftsWithKuzipa(
+        updated,
+        designNotes,
+        profile.id
+      );
       setDrafts((prev) => {
         const exists = prev.some((d) => d.section_key === draft.section_key);
         return exists
@@ -989,22 +1070,46 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
                       </div>
                     )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => void handleCopyMarkdown()}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      disabled={busyAction === 'export-docx'}
+                      onClick={() => void handleExportProject('docx')}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50/70 px-3 text-xs font-semibold text-[#1E3A5F] hover:bg-blue-100 disabled:opacity-50"
+                      title="Export as Word (.docx)"
                     >
-                      {copiedMd ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                      <span>{t('research.action.copy_md')}</span>
+                      {busyAction === 'export-docx' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileText className="h-3.5 w-3.5" />}
+                      <span>Word (.docx)</span>
                     </button>
                     <button
                       type="button"
-                      onClick={handleExportMarkdown}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      disabled={busyAction === 'export-pdf'}
+                      onClick={() => void handleExportProject('pdf')}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/70 px-3 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50"
+                      title="Export as PDF (.pdf)"
                     >
-                      <Download className="h-3.5 w-3.5" />
-                      <span>{t('research.action.export_md')}</span>
+                      {busyAction === 'export-pdf' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileText className="h-3.5 w-3.5" />}
+                      <span>PDF (.pdf)</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction === 'export-xlsx'}
+                      onClick={() => void handleExportProject('xlsx')}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                      title="Export tables and overview as Excel (.xlsx)"
+                    >
+                      {busyAction === 'export-xlsx' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileSpreadsheet className="h-3.5 w-3.5" />}
+                      <span>Excel (.xlsx)</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction === 'export-bundle'}
+                      onClick={() => void handleExportProject('bundle')}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 text-xs font-semibold text-white hover:bg-[#162C49] disabled:opacity-50"
+                      title="Export Word + PDF + Excel together (.zip)"
+                    >
+                      {busyAction === 'export-bundle' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
+                      <span>Mixed Pack (.zip)</span>
                     </button>
                     {activeProject.student_id === profile.id && (
                       <button
@@ -1040,17 +1145,22 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
                 </div>
               </div>
 
-              {/* Section List + Markdown Editor */}
+              {/* Upgraded Structured Section Workspace */}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                 <div className="lg:col-span-4 rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-semibold text-slate-900">
-                      Section Drafts ({drafts.length})
-                    </h3>
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">
+                        Manuscript Sections ({drafts.length})
+                      </h3>
+                      <p className="text-[11px] text-slate-500 tabular-nums">
+                        {drafts.reduce((sum, d) => sum + computeResearchTextStats(d.content_md).words, 0).toLocaleString()} total words
+                      </p>
+                    </div>
                     <button
                       type="button"
                       onClick={() => setShowAddSection((v) => !v)}
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#1E3A5F] hover:underline"
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#1E3A5F]/20 bg-[#1E3A5F]/5 px-2.5 py-1.5 text-xs font-semibold text-[#1E3A5F] hover:bg-[#1E3A5F]/10"
                     >
                       <Plus className="h-3.5 w-3.5" />
                       Add
@@ -1063,7 +1173,7 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
                         type="text"
                         value={newSectionTitle}
                         onChange={(e) => setNewSectionTitle(e.target.value)}
-                        placeholder="e.g. Chapter 1: Intro"
+                        placeholder="e.g. Chapter 1: Introduction"
                         className="flex-1 min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]"
                       />
                       <button
@@ -1077,9 +1187,10 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
                   )}
 
                   {drafts.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-4 text-center space-y-2">
+                    <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-5 text-center space-y-2">
+                      <FilePlus2 className="h-6 w-6 mx-auto text-slate-400" />
                       <p className="text-xs text-slate-600">
-                        No sections yet. Load a template or add a custom chapter.
+                        No sections yet. Load a dissertation/thesis template or add a custom chapter.
                       </p>
                       <button
                         type="button"
@@ -1090,25 +1201,59 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
                       </button>
                     </div>
                   ) : (
-                    <ul className="space-y-1.5">
-                      {drafts.map((draft) => {
+                    <ul className="space-y-2 max-h-[560px] overflow-y-auto pr-0.5">
+                      {drafts.map((draft, idx) => {
                         const selected = draft.section_key === activeDraftKey;
+                        const stats = computeResearchTextStats(draft.content_md);
+                        const sourceLabel =
+                          draft.generated_by === 'kuzipa'
+                            ? 'Kuzipa AI'
+                            : draft.generated_by === 'template'
+                            ? 'Template'
+                            : draft.generated_by === 'lecturer'
+                            ? 'Guide'
+                            : 'Author';
                         return (
                           <li key={draft.id}>
                             <button
                               type="button"
                               onClick={() => setActiveDraftKey(draft.section_key)}
-                              className={`w-full text-left rounded-lg border px-3 py-2.5 transition-colors ${
+                              className={`w-full text-left rounded-xl border px-3.5 py-3 transition-all ${
                                 selected
-                                  ? 'border-[#1E3A5F] bg-[#1E3A5F]/5 text-slate-900'
-                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                                  ? 'border-[#1E3A5F] bg-[#1E3A5F]/5 ring-1 ring-[#1E3A5F]/20 text-slate-900'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
                               }`}
                             >
-                              <p className="text-sm font-medium truncate">{draft.title}</p>
-                              <p className="mt-0.5 text-[11px] text-slate-500 flex items-center justify-between gap-2">
-                                <span>v{draft.version}</span>
-                                <span>{draft.generated_by || 'user'}</span>
-                              </p>
+                              <div className="flex items-start justify-between gap-2">
+                                <p className="text-sm font-semibold leading-snug line-clamp-2">
+                                  <span className="text-slate-400 font-mono text-xs mr-1.5">
+                                    {String(idx + 1).padStart(2, '0')}
+                                  </span>
+                                  {draft.title}
+                                </p>
+                                <span
+                                  className={`mt-1 h-2 w-2 rounded-full shrink-0 ${
+                                    stats.words >= 80
+                                      ? 'bg-emerald-500'
+                                      : stats.words > 0
+                                      ? 'bg-amber-400'
+                                      : 'bg-slate-300'
+                                  }`}
+                                  title={
+                                    stats.words >= 80
+                                      ? 'Substantial draft'
+                                      : stats.words > 0
+                                      ? 'In progress'
+                                      : 'Empty section'
+                                  }
+                                />
+                              </div>
+                              <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-slate-500 tabular-nums">
+                                <span>{stats.words} words · ~{stats.readingMinutes || 1}m read</span>
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-slate-600">
+                                  {sourceLabel} · v{draft.version}
+                                </span>
+                              </div>
                             </button>
                           </li>
                         );
@@ -1117,55 +1262,187 @@ export function ResearchHubView({ profile }: ResearchHubViewProps) {
                   )}
                 </div>
 
-                <div className="lg:col-span-8 rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+                <div className="lg:col-span-8 rounded-xl border border-slate-200 bg-white p-5 space-y-4">
                   {activeDraft || draftTitle ? (
-                    <>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        <label className="sm:col-span-2 block space-y-1">
-                          <span className="text-xs font-semibold text-slate-600">Section Title</span>
-                          <input
-                            type="text"
-                            value={draftTitle}
-                            onChange={(e) => setDraftTitle(e.target.value)}
-                            className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]"
+                    (() => {
+                      const activeStats = computeResearchTextStats(draftContent);
+                      const statusBadge =
+                        autosaveStatus === 'saving'
+                          ? { text: 'Saving…', cls: 'text-[#1E3A5F] bg-blue-50 border-blue-200' }
+                          : autosaveStatus === 'unsaved'
+                          ? { text: 'Unsaved changes', cls: 'text-amber-800 bg-amber-50 border-amber-200' }
+                          : autosaveStatus === 'error'
+                          ? { text: 'Autosave failed', cls: 'text-red-700 bg-red-50 border-red-200' }
+                          : { text: 'All changes saved', cls: 'text-emerald-800 bg-emerald-50 border-emerald-200' };
+                      return (
+                        <>
+                          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 border-b border-slate-100 pb-3.5">
+                            <label className="flex-1 block space-y-1">
+                              <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                                Section Heading
+                              </span>
+                              <input
+                                type="text"
+                                value={draftTitle}
+                                onChange={(e) => setDraftTitle(e.target.value)}
+                                className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-slate-50 px-3 text-base font-semibold text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]"
+                              />
+                            </label>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span
+                                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-[11px] font-semibold whitespace-nowrap ${statusBadge.cls}`}
+                              >
+                                {autosaveStatus === 'saving' ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : autosaveStatus === 'saved' ? (
+                                  <Check className="h-3 w-3" />
+                                ) : (
+                                  <Clock className="h-3 w-3" />
+                                )}
+                                <span>{statusBadge.text}</span>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleSaveDraft()}
+                                disabled={busyAction === 'save-draft'}
+                                className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 text-sm font-semibold text-white hover:bg-[#162C49] disabled:opacity-60 whitespace-nowrap"
+                              >
+                                {busyAction === 'save-draft' && (
+                                  <Loader2 className="h-4 w-4 animate-spin" />
+                                )}
+                                <span>{t('research.action.save_draft')}</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Methodology & Citation Callout */}
+                          <div className="rounded-xl border border-[#1E3A5F]/15 bg-[#F4F7FB] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-700">
+                            <div className="space-y-0.5 min-w-0">
+                              <p className="font-semibold text-[#1E3A5F]">
+                                Active Design: {(activeProject.methodology || 'unassigned').replace(/_/g, ' ')} · {activeProject.doc_type}
+                              </p>
+                              <p className="text-slate-600 truncate">
+                                {activeProject.research_question || 'Tip: Add a core research question above so every chapter stays tightly aligned.'}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setSubTab('methodology')}
+                              className="shrink-0 rounded-lg border border-[#1E3A5F]/20 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#1E3A5F] hover:bg-slate-50 whitespace-nowrap"
+                            >
+                              Methodology Designer
+                            </button>
+                          </div>
+
+                          {/* Structured Formatting Toolbar */}
+                          <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-1.5">
+                            <button
+                              type="button"
+                              onClick={() => insertDraftSnippet('\n## Heading\n')}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-700 hover:bg-white hover:text-[#1E3A5F]"
+                              title="Insert heading"
+                            >
+                              <Heading2 className="h-3.5 w-3.5" />
+                              <span className="hidden sm:inline">Heading</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => insertDraftSnippet('\n### Subheading\n')}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-700 hover:bg-white hover:text-[#1E3A5F]"
+                              title="Insert subheading"
+                            >
+                              <Heading3 className="h-3.5 w-3.5" />
+                              <span className="hidden sm:inline">Subhead</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => insertDraftSnippet('\n- Key point\n')}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-700 hover:bg-white hover:text-[#1E3A5F]"
+                              title="Insert bullet list item"
+                            >
+                              <List className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => insertDraftSnippet('\n1. First item\n')}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-700 hover:bg-white hover:text-[#1E3A5F]"
+                              title="Insert numbered item"
+                            >
+                              <ListOrdered className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => insertDraftSnippet('\n> Quoted finding or literature excerpt.\n')}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-700 hover:bg-white hover:text-[#1E3A5F]"
+                              title="Insert block quote"
+                            >
+                              <Quote className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                insertDraftSnippet(
+                                  '\n| Variable | Indicator | Source |\n| --- | --- | --- |\n| Example | Score | Survey |\n'
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-700 hover:bg-white hover:text-[#1E3A5F]"
+                              title="Insert structured data table (exports cleanly to Excel)"
+                            >
+                              <Table2 className="h-3.5 w-3.5" />
+                              <span className="hidden sm:inline">Table</span>
+                            </button>
+                            <span className="mx-1 h-4 w-px bg-slate-300" aria-hidden="true" />
+                            <button
+                              type="button"
+                              onClick={() => insertDraftSnippet(' (Author, Year, p. X)')}
+                              className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:border-[#1E3A5F] hover:text-[#1E3A5F]"
+                              title="Insert APA in-text citation placeholder"
+                            >
+                              + APA Cite
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => insertDraftSnippet(' (Author Year: p. X)')}
+                              className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:border-[#1E3A5F] hover:text-[#1E3A5F]"
+                              title="Insert Harvard in-text citation placeholder"
+                            >
+                              + Harvard Cite
+                            </button>
+                          </div>
+
+                          <textarea
+                            ref={editorTextareaRef}
+                            rows={16}
+                            value={draftContent}
+                            onChange={(e) => setDraftContent(e.target.value)}
+                            placeholder="Write your research chapter clearly here. Use the toolbar above for headings, lists, structured data tables (for Excel export), and citations…"
+                            aria-label="Draft section content"
+                            className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3.5 text-[15px] leading-7 text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/20"
                           />
-                        </label>
-                        <div className="flex items-end justify-end">
-                          <button
-                            type="button"
-                            onClick={() => void handleSaveDraft()}
-                            disabled={busyAction === 'save-draft'}
-                            className="w-full sm:w-auto inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg bg-[#1E3A5F] px-4 text-sm font-semibold text-white hover:bg-[#162C49] disabled:opacity-60"
-                          >
-                            {busyAction === 'save-draft' && (
-                              <Loader2 className="h-4 w-4 animate-spin" />
-                            )}
-                            <span>{t('research.action.save_draft')}</span>
-                          </button>
-                        </div>
-                      </div>
-                      <label className="block space-y-1">
-                        <span className="text-xs font-semibold text-slate-600">
-                          Markdown Content
-                        </span>
-                        <textarea
-                          rows={14}
-                          value={draftContent}
-                          onChange={(e) => setDraftContent(e.target.value)}
-                          placeholder="Write your section draft in Markdown…"
-                          className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3.5 py-3 text-sm font-mono leading-relaxed text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]"
-                        />
-                      </label>
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-                        <span>
-                          {draftContent.trim() ? draftContent.trim().split(/\s+/).length : 0} words
-                        </span>
-                        {activeDraft && <span>Current version: v{activeDraft.version}</span>}
-                      </div>
-                    </>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500 tabular-nums">
+                            <div className="flex flex-wrap items-center gap-3">
+                              <span className="font-medium text-slate-700">
+                                {activeStats.words.toLocaleString()} words
+                              </span>
+                              <span>{activeStats.characters.toLocaleString()} chars</span>
+                              <span>~{activeStats.readingMinutes} min read</span>
+                            </div>
+                            <div className="flex items-center gap-3">
+                              {activeDraft && <span>Version v{activeDraft.version}</span>}
+                              <span>Exports: Word · PDF · Excel · ZIP</span>
+                            </div>
+                          </div>
+                        </>
+                      );
+                    })()
                   ) : (
-                    <div className="py-12 text-center text-sm text-slate-500">
-                      Select a section draft on the left or create a new section to start writing.
+                    <div className="py-16 text-center space-y-2 text-sm text-slate-500">
+                      <FileText className="h-8 w-8 mx-auto text-slate-300" />
+                      <p className="font-medium text-slate-700">No section selected</p>
+                      <p className="text-xs">
+                        Select a section card on the left, add a custom chapter, or apply a research template.
+                      </p>
                     </div>
                   )}
                 </div>

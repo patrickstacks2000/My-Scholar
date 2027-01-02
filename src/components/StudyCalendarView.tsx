@@ -30,8 +30,10 @@ import type { Profile } from '../utils/academic';
 import { normalizeEmail } from '../utils/credentialNormalization';
 import {
   buildDefaultExamAlertScheduleIso,
+  buildWeeklyReminderSchedules,
   computeExamCountdown,
   formatWeekRangeLabel,
+  getIsoWeekNumber,
   getWeekStartIso,
   shiftWeekIso,
   summarizeWeeklyTopics,
@@ -109,7 +111,16 @@ export function StudyCalendarView({
   const [reminderChannel, setReminderChannel] = useState<ReminderChannel>(channelPreference);
   const [reminderScheduledFor, setReminderScheduledFor] = useState('');
   const [reminderMessage, setReminderMessage] = useState('');
+  const [repeatWeeks, setRepeatWeeks] = useState('4');
   const [savingReminder, setSavingReminder] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const loadAll = async (targetWeek: string) => {
     setLoading(true);
@@ -259,7 +270,7 @@ export function StudyCalendarView({
       return;
     }
 
-    const countdown = computeExamCountdown(exam.exam_date);
+    const countdown = computeExamCountdown(exam.exam_date, nowMs);
     const messageBody = `My Scholar Exam Alert: ${exam.course_code} (${exam.exam_title}) on ${new Date(
       exam.exam_date
     ).toLocaleString()}${exam.venue_or_notes ? ` · ${exam.venue_or_notes}` : ''} (${countdown.label}).`;
@@ -269,7 +280,7 @@ export function StudyCalendarView({
         userId: profile.id,
         reminderType: 'exam_countdown',
         channel: channelPreference,
-        scheduledForIso: buildDefaultExamAlertScheduleIso(exam.exam_date),
+        scheduledForIso: buildDefaultExamAlertScheduleIso(exam.exam_date, nowMs),
         messageBody,
         recipientEmail: reminderEmail || null,
         recipientName: profile.full_name || profile.username,
@@ -277,10 +288,61 @@ export function StudyCalendarView({
       setReminders((prev) =>
         [...prev, queued].sort((a, b) => a.scheduled_for.localeCompare(b.scheduled_for))
       );
-      setStatusNotice(`Email reminder scheduled for ${exam.course_code}.`);
+      setStatusNotice(`Reminder scheduled for ${exam.course_code}.`);
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to schedule exam reminder.'
+      );
+    }
+  };
+
+  const handleScheduleWeeklyTopicReminder = async (topic: WeeklyStudyTopic) => {
+    setErrorMessage(null);
+    setStatusNotice(null);
+    if ((channelPreference === 'email' || channelPreference === 'both') && !reminderEmail) {
+      setErrorMessage(
+        'Add a valid email address in your Profile Settings before scheduling email reminders.'
+      );
+      return;
+    }
+
+    const weekNum = getIsoWeekNumber(topic.week_start_date);
+    const baseDate = new Date(`${topic.week_start_date}T08:00:00.000Z`);
+    const firstMs =
+      Number.isFinite(baseDate.getTime()) && baseDate.getTime() > Date.now() + 5 * 60 * 1000
+        ? baseDate.getTime()
+        : Date.now() + 60 * 60 * 1000;
+    const schedules = buildWeeklyReminderSchedules({
+      firstScheduledIso: new Date(firstMs).toISOString(),
+      repeatWeeks: Math.max(1, Math.min(12, Number(repeatWeeks) || 4)),
+    });
+
+    try {
+      const createdList: ReminderQueueItem[] = [];
+      for (const s of schedules) {
+        const queued = await createReminderQueueItem({
+          userId: profile.id,
+          reminderType: 'weekly_topic',
+          channel: channelPreference,
+          scheduledForIso: s.scheduledForIso,
+          messageBody: `Week ${s.weekNumber} Topic Review (${topic.course_code}): ${topic.topic_title} · Target ${topic.target_sessions} sessions (starting from Week ${weekNum}).`,
+          recipientEmail:
+            channelPreference === 'email' || channelPreference === 'both'
+              ? reminderEmail || null
+              : null,
+          recipientName: profile.full_name || profile.username,
+        });
+        createdList.push(queued);
+      }
+      setReminders((prev) =>
+        [...prev, ...createdList].sort((a, b) => a.scheduled_for.localeCompare(b.scheduled_for))
+      );
+      setStatusNotice(
+        `Scheduled ${createdList.length} weekly ${createdList.length === 1 ? 'reminder' : 'reminders'} for "${topic.topic_title}".`
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to schedule weekly topic reminders.'
       );
     }
   };
@@ -388,24 +450,45 @@ export function StudyCalendarView({
 
     setSavingReminder(true);
     try {
-      const created = await createReminderQueueItem({
-        userId: profile.id,
-        reminderType,
-        channel: reminderChannel,
-        scheduledForIso: new Date(reminderScheduledFor).toISOString(),
-        messageBody: reminderMessage,
-        recipientEmail:
-          reminderChannel === 'email' || reminderChannel === 'both'
-            ? reminderEmail || null
-            : null,
-        recipientName: profile.full_name || profile.username,
+      const firstIso = new Date(reminderScheduledFor).toISOString();
+      const weeksCount =
+        reminderType === 'weekly_topic'
+          ? Math.max(1, Math.min(12, Number(repeatWeeks) || 1))
+          : 1;
+      const schedules = buildWeeklyReminderSchedules({
+        firstScheduledIso: firstIso,
+        repeatWeeks: weeksCount,
       });
+      const createdRows: ReminderQueueItem[] = [];
+      for (const s of schedules) {
+        const body =
+          reminderType === 'weekly_topic'
+            ? `Week ${s.weekNumber}: ${reminderMessage.trim()}`
+            : reminderMessage.trim();
+        const created = await createReminderQueueItem({
+          userId: profile.id,
+          reminderType,
+          channel: reminderChannel,
+          scheduledForIso: s.scheduledForIso,
+          messageBody: body,
+          recipientEmail:
+            reminderChannel === 'email' || reminderChannel === 'both'
+              ? reminderEmail || null
+              : null,
+          recipientName: profile.full_name || profile.username,
+        });
+        createdRows.push(created);
+      }
       setReminders((prev) =>
-        [...prev, created].sort((a, b) => a.scheduled_for.localeCompare(b.scheduled_for))
+        [...prev, ...createdRows].sort((a, b) => a.scheduled_for.localeCompare(b.scheduled_for))
       );
       setReminderScheduledFor('');
       setReminderMessage('');
-      setStatusNotice('Study reminder scheduled.');
+      setStatusNotice(
+        createdRows.length > 1
+          ? `Scheduled ${createdRows.length} recurring weekly reminders.`
+          : 'Study reminder scheduled.'
+      );
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to schedule study reminder.'
@@ -634,7 +717,7 @@ export function StudyCalendarView({
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {countdowns.map((exam) => {
-                  const status = computeExamCountdown(exam.exam_date);
+                  const status = computeExamCountdown(exam.exam_date, nowMs);
                   return (
                     <article
                       key={exam.id}
@@ -898,12 +981,20 @@ export function StudyCalendarView({
                           </p>
                         </div>
                         <p className="mt-1 text-xs text-slate-600 tabular-nums">
-                          {topic.completed_sessions} / {topic.target_sessions} sessions completed
+                          Week {getIsoWeekNumber(topic.week_start_date)} ({topic.week_start_date}) · {topic.completed_sessions} / {topic.target_sessions} sessions completed
                         </p>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleScheduleWeeklyTopicReminder(topic)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#1E3A5F]/30 bg-[#1E3A5F]/5 px-2.5 py-1.5 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F]/10 whitespace-nowrap"
+                      >
+                        <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Remind Weekly</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => handleIncrementTopicSession(topic)}
@@ -1042,6 +1133,25 @@ export function StudyCalendarView({
                   onChange={(e) => setReminderScheduledFor(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                 />
+                {reminderType === 'weekly_topic' && (
+                  <div className="mt-2 flex items-center gap-2">
+                    <label htmlFor="reminder-repeat-weeks" className="text-[11px] font-medium text-slate-600 whitespace-nowrap">
+                      Repeat for
+                    </label>
+                    <select
+                      id="reminder-repeat-weeks"
+                      value={repeatWeeks}
+                      onChange={(e) => setRepeatWeeks(e.target.value)}
+                      className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
+                    >
+                      {[1, 2, 3, 4, 6, 8, 12].map((w) => (
+                        <option key={w} value={String(w)}>
+                          {w} {w === 1 ? 'week' : 'weeks'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div className="sm:col-span-2 lg:col-span-2">

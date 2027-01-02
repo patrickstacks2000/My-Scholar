@@ -3923,11 +3923,16 @@ export async function createReminderQueueItem(params: {
     .insert({
       user_id: params.userId,
       dedupe_key: dedupeKey,
+      recipient_email: cleanEmail,
+      reminder_type: params.reminderType,
+      channel: params.channel,
       subject,
       html_body: htmlBody,
       text_body: cleanBody,
       scheduled_for: params.scheduledForIso,
       status: 'pending',
+      attempts: 0,
+      sent_at: null,
     })
     .select(CORE_EMAIL_REMINDERS_SELECT)
     .single();
@@ -5515,14 +5520,23 @@ export async function createStudyGroup(params: {
   userId: string;
   name: string;
   courseCode?: string | null;
+  subject?: string | null;
   description: string;
   meetingLinkOrNote?: string | null;
 }): Promise<StudyGroup> {
+  const normalizedCourseCode = (
+    params.courseCode?.trim() ||
+    params.subject?.trim() ||
+    'GENERAL'
+  )
+    .toUpperCase()
+    .slice(0, 40);
+
   const { data: groupData, error: groupError } = await supabase
     .from('study_groups')
     .insert({
       name: params.name.trim(),
-      course_code: params.courseCode ? params.courseCode.trim().toUpperCase() : null,
+      course_code: normalizedCourseCode,
       description: params.description.trim(),
       meeting_link_or_note: params.meetingLinkOrNote?.trim() || null,
       created_by: params.userId,

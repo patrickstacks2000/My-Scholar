@@ -140,7 +140,7 @@ const EN_DICT: TranslationDictionary = {
   'research.action.new_project': 'New Project',
   'research.action.save_draft': 'Save Draft',
   'research.action.copy_md': 'Copy Markdown',
-  'research.action.export_md': 'Export .md',
+  'research.action.export_md': 'Export Pack',
   'research.action.generate_kuzipa': 'Generate Starter Drafts with Kuzipa',
   'research.action.assign_guide': 'Assign to Project',
   'research.action.send_message': 'Send Feedback',

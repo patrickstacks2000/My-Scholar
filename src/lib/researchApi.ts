@@ -238,8 +238,21 @@ export async function fetchResearchDrafts(projectId: string): Promise<ResearchDr
   return (data ?? []) as ResearchDraft[];
 }
 
+async function resolveDraftAuthorId(explicitAuthorId?: string | null): Promise<string> {
+  if (explicitAuthorId && isValidUuid(explicitAuthorId)) {
+    return explicitAuthorId;
+  }
+  const { data } = await supabase.auth.getUser();
+  const uid = data?.user?.id;
+  if (uid && isValidUuid(uid)) {
+    return uid;
+  }
+  throw new Error('Sign in with a valid account before saving research drafts.');
+}
+
 export async function upsertResearchDraft(params: {
   projectId: string;
+  authorId?: string | null;
   sectionKey: string;
   title: string;
   contentMd: string;
@@ -284,10 +297,12 @@ export async function upsertResearchDraft(params: {
     return data as ResearchDraft;
   }
 
+  const authorId = await resolveDraftAuthorId(params.authorId);
   const { data, error } = await supabase
     .from('research_drafts')
     .insert({
       project_id: params.projectId,
+      author_id: authorId,
       section_key: sectionKey,
       title: params.title.trim(),
       content_md: params.contentMd,
@@ -308,7 +323,8 @@ export async function upsertResearchDraft(params: {
 export async function instantiateTemplateIntoProject(
   projectId: string,
   sections: ResearchTemplateSection[],
-  existingDrafts: ResearchDraft[]
+  existingDrafts: ResearchDraft[],
+  authorId?: string | null
 ): Promise<{ created: ResearchDraft[]; skippedCount: number }> {
   if (!isValidUuid(projectId)) {
     throw new Error('Invalid project identifier.');
@@ -321,9 +337,11 @@ export async function instantiateTemplateIntoProject(
     return { created: [], skippedCount };
   }
 
+  const resolvedAuthorId = await resolveDraftAuthorId(authorId);
   const nowIso = new Date().toISOString();
   const rows = missing.map((s) => ({
     project_id: projectId,
+    author_id: resolvedAuthorId,
     section_key: normalizeSlugKey(s.section_key),
     title: s.title.trim(),
     content_md: s.starter_md || `## ${s.title.trim()}\n\n`,
@@ -618,7 +636,8 @@ export async function sendGuideMessage(params: {
 
 export async function generateMethodologyDraftsWithKuzipa(
   project: ResearchProject,
-  designNotes: ResearchDesignNotes
+  designNotes: ResearchDesignNotes,
+  authorId?: string | null
 ): Promise<{ draft: ResearchDraft; reply: string }> {
   const prompt = buildKuzipaMethodologyPrompt(project, designNotes);
   const response = await askKuzipa({
@@ -635,6 +654,7 @@ export async function generateMethodologyDraftsWithKuzipa(
 
   const draft = await upsertResearchDraft({
     projectId: project.id,
+    authorId: authorId || project.student_id,
     sectionKey: 'methodology_starter',
     title: 'Methodology Starter Draft (Kuzipa AI)',
     contentMd: reply,

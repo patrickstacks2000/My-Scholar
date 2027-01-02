@@ -10,6 +10,7 @@ import {
   GraduationCap,
   Image as ImageIcon,
   Loader2,
+  Lock,
   MessageSquare,
   Paperclip,
   Plus,
@@ -24,6 +25,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import { usePermissionPrompt } from './PermissionRequestModal';
 import {
   createSocialComment,
   createSocialPost,
@@ -150,6 +152,7 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
   const [commentBodies, setCommentBodies] = useState<Record<string, string>>({});
   const [submittingCommentId, setSubmittingCommentId] = useState<string | null>(null);
   const [reportedPostIds, setReportedPostIds] = useState<Record<string, boolean>>({});
+  const { ensurePermission, permissionModal } = usePermissionPrompt();
 
   const isVerifiedLecturerOrAdmin =
     profile.role === 'admin' ||
@@ -768,7 +771,8 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
       const created = await createStudyGroup({
         userId: profile.id,
         name: groupName,
-        courseCode: groupCourse || null,
+        courseCode: groupCourse.trim() || 'GENERAL',
+        subject: groupName.trim() || 'GENERAL',
         description: groupDesc,
         meetingLinkOrNote: groupMeeting || null,
       });
@@ -1219,15 +1223,10 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                                 </p>
                               </div>
                             </div>
-                            <a
-                              href={post.attachment_url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49] whitespace-nowrap shrink-0"
-                            >
-                              <span>View / Download</span>
-                              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                            </a>
+                            <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 whitespace-nowrap shrink-0">
+                              <Lock className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
+                              <span>View Only</span>
+                            </span>
                           </div>
                         )}
                       </div>
@@ -2267,7 +2266,12 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => fileInputRef.current?.click()}
+                    onClick={() => {
+                      void (async () => {
+                        const granted = await ensurePermission('files');
+                        if (granted) fileInputRef.current?.click();
+                      })();
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
                     <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2471,6 +2475,7 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
           </div>
         </div>
       )}
+      {permissionModal}
     </div>
   );
 }

@@ -9,6 +9,7 @@ import {
   registerPushSubscription,
   unsubscribeBrowserFromPush,
 } from '../lib/pushNotifications';
+import { usePermissionPrompt } from './PermissionRequestModal';
 
 interface NotificationPreferencesState {
   peer_requests_push: boolean;
@@ -39,6 +40,7 @@ export function NotificationSettingsCard() {
   const [savingEmailPref, setSavingEmailPref] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const { ensurePermission, permissionModal } = usePermissionPrompt();
 
   const loadPreferences = useCallback(async () => {
     setLoading(true);
@@ -159,6 +161,12 @@ export function NotificationSettingsCard() {
         setPermission(getNotificationPermissionState());
         setStatusMsg('Push alerts muted on this device.');
       } else {
+        const granted = await ensurePermission('notifications');
+        if (!granted) {
+          setPermission(getNotificationPermissionState());
+          setErrorMsg('Notification permission was not granted. You can allow it in browser or device settings and tap Retry.');
+          return;
+        }
         const res = await registerPushSubscription({ accessToken: token });
         setPermission(res.permission);
         if (res.ok) setStatusMsg(res.message);
@@ -258,12 +266,21 @@ export function NotificationSettingsCard() {
       {permission === 'denied' && (
         <div
           role="status"
-          className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
         >
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-          <span>
-            Notifications are currently blocked in your browser or device settings. Open site or app settings to allow them — in-app alerts still appear in the bell.
-          </span>
+          <div className="flex items-start gap-2 min-w-0 flex-1">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+            <span>
+              Notifications are currently blocked in your browser or device settings. Open site or app settings to allow them — in-app alerts still appear in the bell.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleEnableOrMutePush()}
+            className="shrink-0 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+          >
+            Retry
+          </button>
         </div>
       )}
 
@@ -327,6 +344,7 @@ export function NotificationSettingsCard() {
           ))}
         </div>
       )}
+      {permissionModal}
     </section>
   );
 }

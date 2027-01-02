@@ -30,6 +30,18 @@ test('computeExamCountdown flags urgent exams (< 7 days) and past dates', () => 
   const past = computeExamCountdown('2026-11-20T08:00:00.000Z', nowMs);
   assert.equal(past.isPast, true);
   assert.equal(past.isUrgent, false);
+
+  const threeMins = computeExamCountdown('2026-11-24T08:03:15.000Z', nowMs);
+  assert.equal(threeMins.hoursLeft, 0);
+  assert.equal(threeMins.minutesLeft, 3);
+  assert.equal(threeMins.secondsLeft, 15);
+  assert.equal(threeMins.label, '3m 15s remaining');
+
+  const subMin = computeExamCountdown('2026-11-24T08:00:42.000Z', nowMs);
+  assert.equal(subMin.label, '42s remaining');
+
+  const twoHours = computeExamCountdown('2026-11-24T10:15:00.000Z', nowMs);
+  assert.equal(twoHours.label, '2h 15m remaining');
 });
 
 test('week navigation helpers return Monday ISO and shift by 7 days', () => {

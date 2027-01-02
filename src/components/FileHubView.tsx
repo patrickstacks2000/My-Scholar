@@ -1290,19 +1290,19 @@ export function FileHubView({ profile, adminToken }: FileHubViewProps) {
                       )}
 
                       {primaryAttachment && !file.is_paid && (
-                        <a
-                          href={primaryAttachment.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                        <button
+                          type="button"
+                          disabled={checkingAccessId === file.id}
+                          onClick={() => openViewer(file)}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A5F] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap"
                         >
-                          {showBundleDrawer || !isLocalUpload ? (
-                            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                          {checkingAccessId === file.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                           ) : (
-                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                            <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
                           )}
-                          <span>{showBundleDrawer || !isLocalUpload ? 'Open Link' : 'Open / Download'}</span>
-                        </a>
+                          <span>{showBundleDrawer ? 'Open Bundle' : 'View Protected'}</span>
+                        </button>
                       )}
                       {(primaryAttachment || showBundleDrawer || file.is_paid) && (
                         <button
@@ -1679,35 +1679,37 @@ export function FileHubView({ profile, adminToken }: FileHubViewProps) {
                         );
                       }
                       if (kind === 'pdf') {
+                        const protectedSrc = activeAttachment.url.includes('#')
+                          ? `${activeAttachment.url}&toolbar=0&navpanes=0`
+                          : `${activeAttachment.url}#toolbar=0&navpanes=0`;
                         return (
-                          <div className="flex-1 flex flex-col gap-2">
+                          <div className="flex-1 flex flex-col gap-2" onContextMenu={(e) => e.preventDefault()}>
                             <iframe
                               title={activeAttachment.name}
-                              src={activeAttachment.url}
+                              src={protectedSrc}
+                              sandbox="allow-scripts allow-same-origin"
                               className="w-full flex-1 min-h-[420px] rounded-lg border border-slate-200 bg-slate-50"
                             />
-                            <p className="text-xs text-slate-500">
-                              If the document does not preview inline, click{' '}
-                              <span className="font-medium text-slate-700">Open Link</span> above.
+                            <p className="inline-flex items-center gap-1.5 text-xs text-slate-500">
+                              <Lock className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                              <span>Protected in-app reader — downloads are disabled to protect academic resources.</span>
                             </p>
                           </div>
                         );
                       }
                       return (
-                        <div className="flex-1 rounded-lg border border-slate-200 bg-slate-50 p-6 flex flex-col items-center justify-center text-center">
+                        <div
+                          className="flex-1 rounded-lg border border-slate-200 bg-slate-50 p-6 flex flex-col items-center justify-center text-center"
+                          onContextMenu={(e) => e.preventDefault()}
+                        >
                           {renderAttachmentIcon(activeAttachment)}
                           <p className="mt-3 text-sm font-semibold text-slate-900">
                             {activeAttachment.name}
                           </p>
-                          <a
-                            href={activeAttachment.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#1E3A5F] px-4 py-2 text-xs font-medium text-white hover:bg-[#162C49]"
-                          >
-                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Open / Download</span>
-                          </a>
+                          <div className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-600">
+                            <Lock className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
+                            <span>Protected view only — direct file downloads are disabled in MyScholar.</span>
+                          </div>
                         </div>
                       );
                     })()}

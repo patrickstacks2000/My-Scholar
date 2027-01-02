@@ -407,30 +407,21 @@ export function CoursePlayerView({
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     {!canAccessDownloads ? (
-                      <button
-                        type="button"
-                        disabled
-                        title="Enroll in this course to download the full workbook"
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-500 cursor-not-allowed whitespace-nowrap"
+                      <span
+                        title="Enroll in this course to unlock all lessons"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-600 whitespace-nowrap"
                       >
                         <Lock className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Enroll to Download</span>
-                      </button>
+                        <span>Enroll for Full Access</span>
+                      </span>
                     ) : (
-                      <>
-                        {canExportUnitPdf && (
-                          <button type="button" disabled={downloadingPdf} onClick={() => void downloadWorkbook()} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap">
-                            <Download className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
-                            <span>{downloadingPdf ? 'Preparing PDF…' : 'Unit PDF Workbook'}</span>
-                          </button>
-                        )}
-                        {canExportFullCoursePdf && (
-                          <button type="button" disabled={downloadingPdf} onClick={() => void downloadFullWorkbook()} className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E3A5F]/30 bg-[#1E3A5F]/5 px-3 py-1.5 text-xs font-medium text-[#1E3A5F] hover:bg-[#1E3A5F]/10 disabled:opacity-50 whitespace-nowrap">
-                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>{downloadingPdf ? 'Preparing PDF…' : 'Full Course PDF'}</span>
-                          </button>
-                        )}
-                      </>
+                      <span
+                        title="Course materials are view-only inside MyScholar"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-600 whitespace-nowrap"
+                      >
+                        <Lock className="h-3.5 w-3.5 text-[#1E3A5F]" aria-hidden="true" />
+                        <span>Protected In-App Reader</span>
+                      </span>
                     )}
                   </div>
                 </div>

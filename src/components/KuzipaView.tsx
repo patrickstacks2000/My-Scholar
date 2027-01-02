@@ -43,6 +43,7 @@ import {
   type Profile,
   type Resource,
 } from '../utils/academic';
+import { usePermissionPrompt } from './PermissionRequestModal';
 import { KUZIPA_AI_MICRO_NOTICE } from '../utils/legalDocs';
 import {
   classifyAssignmentFile,
@@ -263,6 +264,7 @@ export function KuzipaView({ profile, entitlements }: KuzipaViewProps) {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const { ensurePermission, permissionModal } = usePermissionPrompt();
   const threadEndRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const sendingRef = useRef<boolean>(false);
@@ -310,7 +312,7 @@ export function KuzipaView({ profile, entitlements }: KuzipaViewProps) {
     window.speechSynthesis.speak(utterance);
   };
 
-  const handleToggleMicrophone = () => {
+  const handleToggleMicrophone = async () => {
     setVoiceNotice(null);
     const RecognitionCtor = getSpeechRecognitionCtor();
     if (!RecognitionCtor) {
@@ -323,6 +325,12 @@ export function KuzipaView({ profile, entitlements }: KuzipaViewProps) {
     if (isListening && recognitionRef.current) {
       recognitionRef.current.stop();
       setIsListening(false);
+      return;
+    }
+
+    const granted = await ensurePermission('microphone');
+    if (!granted) {
+      setVoiceNotice('Microphone permission is required for voice input. Allow access to try again, or type your prompt.');
       return;
     }
 
@@ -1381,7 +1389,12 @@ export function KuzipaView({ profile, entitlements }: KuzipaViewProps) {
                 <button
                   type="button"
                   disabled={processingAttachment || sending}
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => {
+                    void (async () => {
+                      const granted = await ensurePermission('files');
+                      if (granted) fileInputRef.current?.click();
+                    })();
+                  }}
                   aria-label="Attach assignment file or photo"
                   className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white h-10 w-10 sm:w-auto sm:px-3 text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A5F]"
                 >
@@ -1393,7 +1406,7 @@ export function KuzipaView({ profile, entitlements }: KuzipaViewProps) {
 
             <button
               type="button"
-              onClick={handleToggleMicrophone}
+              onClick={() => void handleToggleMicrophone()}
               disabled={sending}
               aria-label={isListening ? 'Stop listening' : 'Speak to Kuzipa'}
               title={
@@ -1564,6 +1577,7 @@ export function KuzipaView({ profile, entitlements }: KuzipaViewProps) {
           </div>
         </div>
       )}
+      {permissionModal}
     </div>
   );
 }

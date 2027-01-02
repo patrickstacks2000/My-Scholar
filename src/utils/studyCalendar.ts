@@ -43,7 +43,10 @@ export interface ReminderQueueItem {
 export interface ExamCountdownStatus {
   daysLeft: number;
   hoursLeft: number;
+  minutesLeft: number;
+  secondsLeft: number;
   totalHoursRemaining: number;
+  totalSecondsRemaining: number;
   isUrgent: boolean;
   isPast: boolean;
   label: string;
@@ -58,7 +61,10 @@ export function computeExamCountdown(
     return {
       daysLeft: 0,
       hoursLeft: 0,
+      minutesLeft: 0,
+      secondsLeft: 0,
       totalHoursRemaining: 0,
+      totalSecondsRemaining: 0,
       isUrgent: false,
       isPast: false,
       label: 'Invalid date',
@@ -70,27 +76,43 @@ export function computeExamCountdown(
     return {
       daysLeft: 0,
       hoursLeft: 0,
+      minutesLeft: 0,
+      secondsLeft: 0,
       totalHoursRemaining: 0,
+      totalSecondsRemaining: 0,
       isUrgent: false,
       isPast: true,
       label: 'Exam date passed',
     };
   }
 
-  const totalHoursRemaining = Math.floor(diffMs / (1000 * 60 * 60));
+  const totalSecondsRemaining = Math.max(0, Math.floor(diffMs / 1000));
+  const totalMinutesRemaining = Math.floor(totalSecondsRemaining / 60);
+  const totalHoursRemaining = Math.floor(totalMinutesRemaining / 60);
   const daysLeft = Math.floor(totalHoursRemaining / 24);
   const hoursLeft = totalHoursRemaining % 24;
+  const minutesLeft = totalMinutesRemaining % 60;
+  const secondsLeft = totalSecondsRemaining % 60;
   const isUrgent = daysLeft < 7;
 
-  const label =
-    daysLeft > 0
-      ? `${daysLeft}d ${hoursLeft}h remaining`
-      : `${Math.max(1, hoursLeft)}h remaining`;
+  let label: string;
+  if (daysLeft > 0) {
+    label = `${daysLeft}d ${hoursLeft}h remaining`;
+  } else if (hoursLeft > 0) {
+    label = `${hoursLeft}h ${minutesLeft}m remaining`;
+  } else if (minutesLeft > 0) {
+    label = `${minutesLeft}m ${secondsLeft}s remaining`;
+  } else {
+    label = `${Math.max(1, secondsLeft)}s remaining`;
+  }
 
   return {
     daysLeft,
     hoursLeft,
+    minutesLeft,
+    secondsLeft,
     totalHoursRemaining,
+    totalSecondsRemaining,
     isUrgent,
     isPast: false,
     label,
@@ -114,6 +136,37 @@ export function shiftWeekIso(weekStartIso: string, deltaWeeks: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
+export function getIsoWeekNumber(weekStartIso: string): number {
+  const [y, m, d] = weekStartIso.split('-').map(Number);
+  if (!y || !m || !d) return 1;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dayNum = dt.getUTCDay() || 7;
+  dt.setUTCDate(dt.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(dt.getUTCFullYear(), 0, 1));
+  return Math.ceil(((dt.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
+}
+
+export function buildWeeklyReminderSchedules(params: {
+  firstScheduledIso: string;
+  repeatWeeks: number;
+}): Array<{ weekIndex: number; scheduledForIso: string; weekStartIso: string; weekNumber: number }> {
+  const safeWeeks = Math.max(1, Math.min(12, Math.round(params.repeatWeeks || 1)));
+  const baseMs = new Date(params.firstScheduledIso).getTime();
+  if (!Number.isFinite(baseMs)) return [];
+  const results: Array<{ weekIndex: number; scheduledForIso: string; weekStartIso: string; weekNumber: number }> = [];
+  for (let i = 0; i < safeWeeks; i += 1) {
+    const dt = new Date(baseMs + i * 7 * 24 * 60 * 60 * 1000);
+    const weekStartIso = getWeekStartIso(dt);
+    results.push({
+      weekIndex: i + 1,
+      scheduledForIso: dt.toISOString(),
+      weekStartIso,
+      weekNumber: getIsoWeekNumber(weekStartIso),
+    });
+  }
+  return results;
+}
+
 export function formatWeekRangeLabel(weekStartIso: string): string {
   const [y, m, d] = weekStartIso.split('-').map(Number);
   if (!y || !m || !d) return weekStartIso;
@@ -124,7 +177,7 @@ export function formatWeekRangeLabel(weekStartIso: string): string {
     day: 'numeric',
     timeZone: 'UTC',
   });
-  return `${fmt.format(start)} – ${fmt.format(end)}, ${end.getUTCFullYear()}`;
+  return `Week ${getIsoWeekNumber(weekStartIso)} · ${fmt.format(start)} – ${fmt.format(end)}, ${end.getUTCFullYear()}`;
 }
 
 export interface WeeklyProgressSummary {
