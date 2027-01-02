@@ -2,8 +2,8 @@ import express, { type Request, type Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   createScopedSupabaseClient,
+  supabaseAdmin,
   SUPABASE_URL,
-  SUPABASE_PUBLISHABLE_KEY,
   SUPABASE_SERVICE_ROLE_KEY,
 } from '../lib/supabaseAdmin.ts';
 import {
@@ -19,29 +19,9 @@ import {
   sendMessageInThread,
 } from '../lib/dmHelpers.ts';
 import { enforceAiRateLimit, extractClientIp } from '../../src/utils/serverRateLimit.ts';
+import { resolveDmCaller } from '../lib/dmCaller.ts';
 
 const router = express.Router();
-
-async function getAuthUserId(req: Request): Promise<string | null> {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) return null;
-
-  try {
-    const res = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-      headers: {
-        apikey: SUPABASE_PUBLISHABLE_KEY,
-        Authorization: `Bearer ${token}`,
-      },
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { id?: string };
-    return data?.id || null;
-  } catch {
-    return null;
-  }
-}
 
 export interface SanitizedPeerProfile {
   id: string;
@@ -120,18 +100,21 @@ async function areUsersPeers(
 // 1. GET /api/dm/threads - List user's DM threads with unread counts
 router.get('/api/dm/threads', async (req: Request, res: Response): Promise<void> => {
   const authPresent = Boolean(req.headers.authorization?.startsWith('Bearer '));
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   if (!isUuid(userId)) {
     res.json({ threads: [] });
     return;
   }
 
-  const db = createScopedSupabaseClient(req.headers.authorization);
+  const db = caller.isAdmin
+    ? supabaseAdmin
+    : createScopedSupabaseClient(req.headers.authorization);
 
   try {
     const { threads, variant, error } = await fetchUserDmThreads(db, userId);
@@ -220,6 +203,7 @@ router.get('/api/dm/threads', async (req: Request, res: Response): Promise<void>
         role: 'student',
       };
       const lastMsg = msgStats.lastMessageByThread.get(t.id);
+      const peerIsAdmin = String(peer.role ?? '').trim().toLowerCase() === 'admin';
       return {
         id: t.id,
         user_a: t.user_a,
@@ -228,7 +212,7 @@ router.get('/api/dm/threads', async (req: Request, res: Response): Promise<void>
         last_message_text: t.last_message_text ?? lastMsg?.body ?? null,
         last_message_at: t.last_message_at ?? lastMsg?.createdAt ?? null,
         unread_count: msgStats.unreadByThread.get(t.id) || 0,
-        is_peer: acceptedPeerIds.has(peerId),
+        is_peer: caller.isAdmin || peerIsAdmin || acceptedPeerIds.has(peerId),
         is_blocked: blockedUsers.has(peerId),
         updated_at: t.updated_at,
       };
@@ -248,11 +232,12 @@ router.get('/api/dm/threads', async (req: Request, res: Response): Promise<void>
 
 // 2. POST /api/dm/threads - Thread opener with ordered (user_a, user_b) and block guard
 router.post('/api/dm/threads', async (req: Request, res: Response): Promise<void> => {
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   const { targetUserId } = req.body as { targetUserId?: string };
   if (!targetUserId || targetUserId === userId) {
@@ -260,31 +245,44 @@ router.post('/api/dm/threads', async (req: Request, res: Response): Promise<void
     return;
   }
 
-  const db = createScopedSupabaseClient(req.headers.authorization);
+  const db = caller.isAdmin
+    ? supabaseAdmin
+    : createScopedSupabaseClient(req.headers.authorization);
 
   try {
-    const { data: blockRows } = await db
-      .from('dm_blocks')
-      .select('blocker_id')
-      .or(
-        `and(blocker_id.eq.${userId},blocked_id.eq.${targetUserId}),and(blocker_id.eq.${targetUserId},blocked_id.eq.${userId})`
-      )
-      .limit(1);
+    if (!caller.isAdmin) {
+      const { data: blockRows } = await db
+        .from('dm_blocks')
+        .select('blocker_id')
+        .or(
+          `and(blocker_id.eq.${userId},blocked_id.eq.${targetUserId}),and(blocker_id.eq.${targetUserId},blocked_id.eq.${userId})`
+        )
+        .limit(1);
 
-    if (blockRows && blockRows.length > 0) {
-      res.status(403).json({
-        error: 'Cannot start or send messages: this user is blocked or has blocked communications.',
-      });
-      return;
-    }
+      if (blockRows && blockRows.length > 0) {
+        res.status(403).json({
+          error: 'Cannot start or send messages: this user is blocked or has blocked communications.',
+        });
+        return;
+      }
 
-    const peerCheck = await areUsersPeers(db, userId, targetUserId);
-    if (!peerCheck) {
-      res.status(403).json({
-        error: 'Send a peer request and wait for acceptance before sending direct messages.',
-        code: 'NOT_PEERS',
-      });
-      return;
+      const { data: targetProf } = await supabaseAdmin
+        .from('profiles')
+        .select('id, role')
+        .eq('id', targetUserId)
+        .maybeSingle();
+      const targetIsAdmin =
+        String((targetProf as { role?: string | null } | null)?.role ?? '').trim().toLowerCase() ===
+        'admin';
+
+      const peerCheck = targetIsAdmin || (await areUsersPeers(db, userId, targetUserId));
+      if (!peerCheck) {
+        res.status(403).json({
+          error: 'Send a peer request and wait for acceptance before sending direct messages.',
+          code: 'NOT_PEERS',
+        });
+        return;
+      }
     }
 
     const { thread, error: threadError } = await createOrGetThreadBetweenUsers(
@@ -320,14 +318,17 @@ router.post('/api/dm/threads', async (req: Request, res: Response): Promise<void
 
 // 3. GET /api/dm/threads/:id/messages - Get messages for thread
 router.get('/api/dm/threads/:id/messages', async (req: Request, res: Response): Promise<void> => {
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   const threadId = req.params.id;
-  const db = createScopedSupabaseClient(req.headers.authorization);
+  const db = caller.isAdmin
+    ? supabaseAdmin
+    : createScopedSupabaseClient(req.headers.authorization);
 
   try {
     const { thread, error: threadError } = await fetchThreadById(db, threadId);
@@ -356,11 +357,12 @@ router.get('/api/dm/threads/:id/messages', async (req: Request, res: Response): 
 
 // 4. POST /api/dm/threads/:id/messages - Send message with 429 rate limit & 1-2000 chars guard
 router.post('/api/dm/threads/:id/messages', async (req: Request, res: Response): Promise<void> => {
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   const threadId = req.params.id;
   const bodyText = typeof req.body.body === 'string' ? req.body.body.trim() : '';
@@ -389,7 +391,9 @@ router.post('/api/dm/threads/:id/messages', async (req: Request, res: Response):
     return;
   }
 
-  const db = createScopedSupabaseClient(req.headers.authorization);
+  const db = caller.isAdmin
+    ? supabaseAdmin
+    : createScopedSupabaseClient(req.headers.authorization);
 
   try {
     const { thread, error: threadError } = await fetchThreadById(db, threadId);
@@ -405,25 +409,36 @@ router.post('/api/dm/threads/:id/messages', async (req: Request, res: Response):
 
     const recipientId = otherThreadParticipant(thread, userId);
 
-    const { data: blockRows } = await db
-      .from('dm_blocks')
-      .select('blocker_id')
-      .or(
-        `and(blocker_id.eq.${userId},blocked_id.eq.${recipientId}),and(blocker_id.eq.${recipientId},blocked_id.eq.${userId})`
-      )
-      .limit(1);
+    if (!caller.isAdmin) {
+      const { data: blockRows } = await db
+        .from('dm_blocks')
+        .select('blocker_id')
+        .or(
+          `and(blocker_id.eq.${userId},blocked_id.eq.${recipientId}),and(blocker_id.eq.${recipientId},blocked_id.eq.${userId})`
+        )
+        .limit(1);
 
-    if (blockRows && blockRows.length > 0) {
-      res.status(403).json({ error: 'Cannot send message: this conversation is blocked.' });
-      return;
-    }
+      if (blockRows && blockRows.length > 0) {
+        res.status(403).json({ error: 'Cannot send message: this conversation is blocked.' });
+        return;
+      }
 
-    if (!(await areUsersPeers(db, userId, recipientId))) {
-      res.status(403).json({
-        error: 'Send a peer request and wait for acceptance before sending direct messages.',
-        code: 'NOT_PEERS',
-      });
-      return;
+      const { data: recipientProf } = await supabaseAdmin
+        .from('profiles')
+        .select('id, role')
+        .eq('id', recipientId)
+        .maybeSingle();
+      const recipientIsAdmin =
+        String((recipientProf as { role?: string | null } | null)?.role ?? '').trim().toLowerCase() ===
+        'admin';
+
+      if (!recipientIsAdmin && !(await areUsersPeers(db, userId, recipientId))) {
+        res.status(403).json({
+          error: 'Send a peer request and wait for acceptance before sending direct messages.',
+          code: 'NOT_PEERS',
+        });
+        return;
+      }
     }
 
     const { message, error: insertError } = await sendMessageInThread(
@@ -454,14 +469,17 @@ router.post('/api/dm/threads/:id/messages', async (req: Request, res: Response):
 
 // 5. POST /api/dm/threads/:id/read - Mark thread as read
 router.post('/api/dm/threads/:id/read', async (req: Request, res: Response): Promise<void> => {
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   const threadId = req.params.id;
-  const db = createScopedSupabaseClient(req.headers.authorization);
+  const db = caller.isAdmin
+    ? supabaseAdmin
+    : createScopedSupabaseClient(req.headers.authorization);
 
   try {
     const { thread, error: threadError } = await fetchThreadById(db, threadId);
@@ -489,11 +507,12 @@ router.post('/api/dm/threads/:id/read', async (req: Request, res: Response): Pro
 
 // 6. Block & Report User endpoints
 router.post('/api/dm/blocks', async (req: Request, res: Response): Promise<void> => {
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   const { targetUserId, reason } = req.body as { targetUserId?: string; reason?: string };
   if (!targetUserId || targetUserId === userId) {
@@ -501,7 +520,9 @@ router.post('/api/dm/blocks', async (req: Request, res: Response): Promise<void>
     return;
   }
 
-  const db = createScopedSupabaseClient(req.headers.authorization);
+  const db = caller.isAdmin
+    ? supabaseAdmin
+    : createScopedSupabaseClient(req.headers.authorization);
 
   try {
     const withReason = await db.from('dm_blocks').upsert(
@@ -538,14 +559,17 @@ router.post('/api/dm/blocks', async (req: Request, res: Response): Promise<void>
 });
 
 router.delete('/api/dm/blocks/:targetUserId', async (req: Request, res: Response): Promise<void> => {
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   const targetUserId = req.params.targetUserId;
-  const db = createScopedSupabaseClient(req.headers.authorization);
+  const db = caller.isAdmin
+    ? supabaseAdmin
+    : createScopedSupabaseClient(req.headers.authorization);
 
   try {
     const { error } = await db

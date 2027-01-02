@@ -778,7 +778,16 @@ export default function App() {
 
   // Poll DM unread count cleanly for global sidebar badge when signed in
   useEffect(() => {
-    if (!sessionAccessToken || !profile || !isQueryableUserUuid(profile.id) || unverifiedEmail) {
+    const dmToken =
+      profile?.id === ADMIN_SESSION_PROFILE_ID
+        ? adminToken || sessionAccessToken
+        : sessionAccessToken || adminToken;
+    const canPollDms =
+      Boolean(dmToken) &&
+      Boolean(profile) &&
+      (isQueryableUserUuid(profile?.id) || profile?.id === ADMIN_SESSION_PROFILE_ID) &&
+      !unverifiedEmail;
+    if (!canPollDms) {
       setDmUnreadCount(0);
       return;
     }
@@ -787,7 +796,7 @@ export default function App() {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       try {
         const res = await fetch('/api/social/dm/threads', {
-          headers: { Authorization: `Bearer ${sessionAccessToken}` },
+          headers: { Authorization: `Bearer ${dmToken}` },
         });
         if (!res.ok || !active) return;
         const payload = (await res.json()) as { totalUnread?: number };
@@ -808,7 +817,7 @@ export default function App() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [sessionAccessToken, profile?.id, unverifiedEmail]);
+  }, [sessionAccessToken, adminToken, profile?.id, unverifiedEmail]);
 
   // Trigger idempotent welcome onboarding email once per user (enforced server-side via email_deliveries)
   useEffect(() => {

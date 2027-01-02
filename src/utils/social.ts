@@ -182,10 +182,13 @@ export const FRIEND_REQUEST_DM_REQUIRED_MESSAGE =
 export function canMessageDirectoryPeer(
   relationshipStatus: PeerRelationshipStatus,
   isBlocked = false,
-  isAdmin = false
+  isAdmin = false,
+  peerRole?: string | null
 ): boolean {
   if (isAdmin) return true;
-  return !isBlocked && relationshipStatus === 'accepted';
+  if (isBlocked) return false;
+  if (String(peerRole ?? '').trim().toLowerCase() === 'admin') return true;
+  return relationshipStatus === 'accepted';
 }
 
 export function isDmPeerAllowed(input: {
@@ -193,9 +196,11 @@ export function isDmPeerAllowed(input: {
   threadIsPeer?: boolean;
   isBlocked?: boolean;
   isAdmin?: boolean;
+  peerRole?: string | null;
 }): boolean {
   if (input.isAdmin) return true;
   if (input.isBlocked) return false;
+  if (String(input.peerRole ?? '').trim().toLowerCase() === 'admin') return true;
   if (input.peerStatus !== undefined && input.peerStatus !== null) {
     return input.peerStatus === 'accepted';
   }

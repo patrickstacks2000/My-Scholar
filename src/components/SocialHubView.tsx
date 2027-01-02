@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Ban,
@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { usePermissionPrompt } from './PermissionRequestModal';
 import {
+  ADMIN_SESSION_PROFILE_ID,
   createSocialComment,
   createSocialPost,
   createStudyGroup,
@@ -36,6 +37,8 @@ import {
   fetchSocialComments,
   fetchSocialPosts,
   fetchStudyGroups,
+  getEffectiveAdminSessionToken,
+  getSupabaseUserAccessToken,
   isQueryableUserUuid,
   joinStudyGroup,
   leaveStudyGroup,
@@ -77,9 +80,14 @@ interface SocialHubViewProps {
 type SocialSubTab = 'feed' | 'groups' | 'directory' | 'inbox' | 'study_rooms';
 type PostTypeFilter = 'all' | PostType;
 
-async function getSocialHubAccessToken(): Promise<string | null> {
-  const { data: { session } } = await supabase.auth.getSession();
-  return session?.access_token ?? null;
+async function getSocialHubAccessToken(preferAdminPortal = false): Promise<string | null> {
+  if (preferAdminPortal) {
+    const adminTok = getEffectiveAdminSessionToken();
+    if (adminTok) return adminTok;
+  }
+  const userTok = await getSupabaseUserAccessToken();
+  if (userTok) return userTok;
+  return getEffectiveAdminSessionToken();
 }
 
 export function SocialHubView({ profile }: SocialHubViewProps) {
@@ -161,9 +169,14 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
       profile.lecturer_verified === true &&
       profile.verification_status === 'approved');
 
+  const getInboxAccessToken = useCallback(
+    () => getSocialHubAccessToken(profile.id === ADMIN_SESSION_PROFILE_ID),
+    [profile.id]
+  );
+
   const syncDmUnreadBadge = async () => {
     try {
-      const token = await getSocialHubAccessToken();
+      const token = await getInboxAccessToken();
       if (!token) return;
       const res = await fetch('/api/social/dm/threads', {
         headers: { Authorization: `Bearer ${token}` },
@@ -611,7 +624,7 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
     setErrorMessage(null);
     setNoticeMessage(null);
     try {
-      const token = await getSocialHubAccessToken();
+      const token = await getInboxAccessToken();
       if (!token) throw new Error('Sign in again to update safety controls.');
       const res = await fetch('/api/social/dm/block', {
         method: 'POST',
@@ -643,7 +656,7 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
     setSubmittingUserReport(true);
     setErrorMessage(null);
     try {
-      const token = await getSocialHubAccessToken();
+      const token = await getInboxAccessToken();
       if (!token) throw new Error('Sign in again to submit a safety report.');
       const res = await fetch('/api/social/dm/report', {
         method: 'POST',
@@ -1982,7 +1995,7 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
                 const conn = connectionByPeerId.get(user.id);
                 const isBlocked = Boolean(blockedUserIds[user.id]);
                 const isAdminCaller = profile.role === 'admin';
-                const canMessage = canMessageDirectoryPeer(relStatus, isBlocked, isAdminCaller);
+                const canMessage = canMessageDirectoryPeer(relStatus, isBlocked, isAdminCaller, user.role);
 
                 return (
                   <div
@@ -2168,7 +2181,7 @@ export function SocialHubView({ profile }: SocialHubViewProps) {
         <SocialHubInbox
           currentUserId={profile.id}
           isAdmin={profile.role === 'admin'}
-          getAccessToken={getSocialHubAccessToken}
+          getAccessToken={getInboxAccessToken}
           initialRecipientId={targetPeerIdForDm ?? undefined}
           peerStatusByUserId={peerStatusByUserId}
           recipientProfilesById={recipientProfilesById}

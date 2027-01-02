@@ -149,5 +149,37 @@ test('DM gating requires accepted peer status without lecturer bypass and transl
     FRIEND_REQUEST_DM_REQUIRED_MESSAGE
   );
   assert.equal(formatDmSendError(new Error('Rate limit hit')), 'Rate limit hit');
+
+  // Admin can message any registered user whether peers or not
+  assert.equal(canMessageDirectoryPeer('none', false, true), true);
+  assert.equal(canMessageDirectoryPeer('none', true, true), true);
+  assert.equal(
+    isDmPeerAllowed({ peerStatus: 'none', threadIsPeer: false, isBlocked: false, isAdmin: true }),
+    true
+  );
+
+  // Regular users can reply/message when the other participant is an Admin (unless blocked)
+  assert.equal(canMessageDirectoryPeer('none', false, false, 'admin'), true);
+  assert.equal(canMessageDirectoryPeer('none', true, false, 'admin'), false);
+  assert.equal(
+    isDmPeerAllowed({
+      peerStatus: 'none',
+      threadIsPeer: false,
+      isBlocked: false,
+      isAdmin: false,
+      peerRole: 'admin',
+    }),
+    true
+  );
+  assert.equal(
+    isDmPeerAllowed({
+      peerStatus: 'none',
+      threadIsPeer: false,
+      isBlocked: true,
+      isAdmin: false,
+      peerRole: 'admin',
+    }),
+    false
+  );
 });
 

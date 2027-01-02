@@ -138,6 +138,8 @@ export function SocialHubInbox({
   const keyboardOffset = useIosKeyboardOffset();
   const [threads, setThreads] = useState<DmThread[]>([]);
   const [serverCallerIsAdmin, setServerCallerIsAdmin] = useState(false);
+  const [serverCallerUserId, setServerCallerUserId] = useState<string | null>(null);
+  const [newChatSearch, setNewChatSearch] = useState('');
   const [totalUnread, setTotalUnread] = useState(0);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [pendingRecipientId, setPendingRecipientId] = useState<string | null>(null);
@@ -167,8 +169,9 @@ export function SocialHubInbox({
   unreadByThreadRef.current = new Map(threads.map((thread) => [thread.id, thread.unreadCount]));
   totalUnreadRef.current = totalUnread;
 
-  // Admin UX flag (actual bypass is strictly verified server-side from public.profiles)
+  // Admin UX flag (actual bypass is strictly verified server-side; threads remain strictly participant-scoped)
   const effectiveIsAdmin = isAdmin || serverCallerIsAdmin;
+  const effectiveUserId = serverCallerUserId || currentUserId;
 
   const selectedThread = useMemo(
     () => threads.find((thread) => thread.id === selectedThreadId) ?? null,
@@ -178,6 +181,9 @@ export function SocialHubInbox({
   const activePeerStatus: PeerRelationshipStatus | undefined = activePeerId
     ? peerStatusByUserId?.[activePeerId]
     : undefined;
+  const activePeerRole =
+    selectedThread?.peer.role ??
+    (activePeerId ? recipientProfilesById?.[activePeerId]?.role : undefined);
   const isPeerAllowedForDm = Boolean(
     activePeerId &&
       isDmPeerAllowed({
@@ -185,22 +191,19 @@ export function SocialHubInbox({
         threadIsPeer: selectedThread?.isPeer,
         isBlocked: selectedThread?.isBlocked,
         isAdmin: effectiveIsAdmin,
+        peerRole: activePeerRole,
       })
   );
   const canSendDm = Boolean(
     activePeerId && (effectiveIsAdmin || (!selectedThread?.isBlocked && isPeerAllowedForDm))
   );
 
-  const isSyntheticAdminOnly = currentUserId === ADMIN_SESSION_PROFILE_ID;
-
   const apiRequest = useCallback(
     async <T,>(url: string, init: RequestInit = {}): Promise<T> => {
-      if (isSyntheticAdminOnly) {
-        throw new Error(
-          'Sign in with a personal MyScholar account to use Direct Inbox. For privacy, Admin Portal sessions do not access other users’ private messages.'
-        );
-      }
-      const token = (await getSupabaseUserAccessToken()) ?? (await getAccessToken());
+      const token =
+        currentUserId === ADMIN_SESSION_PROFILE_ID
+          ? (await getAccessToken()) ?? (await getSupabaseUserAccessToken())
+          : (await getSupabaseUserAccessToken()) ?? (await getAccessToken());
       if (!token) throw new Error('Your session has expired. Sign in again to use Direct Inbox.');
       const response = await fetch(url, {
         ...init,
@@ -212,31 +215,26 @@ export function SocialHubInbox({
       });
       return parseResponse<T>(response);
     },
-    [getAccessToken, isSyntheticAdminOnly]
+    [currentUserId, getAccessToken]
   );
 
   const loadThreads = useCallback(
     async (selectId?: string) => {
-      if (isSyntheticAdminOnly) {
-        setLoadingThreads(false);
-        setThreads([]);
-        setTotalUnread(0);
-        setErrorMessage(
-          'Direct Inbox requires a personal MyScholar account. For privacy, Admin Portal sessions cannot view or send inside other users’ private Direct Messages.'
-        );
-        return;
-      }
       setLoadingThreads(true);
       try {
         const data = await apiRequest<{
           totalUnread: number;
           threads: DmThread[];
           callerIsAdmin?: boolean;
+          callerUserId?: string;
         }>('/api/social/dm/threads');
         const rows = Array.isArray(data.threads) ? data.threads : [];
         const unread = Number(data.totalUnread) || 0;
         if (typeof data.callerIsAdmin === 'boolean') {
           setServerCallerIsAdmin(data.callerIsAdmin);
+        }
+        if (typeof data.callerUserId === 'string' && data.callerUserId.trim()) {
+          setServerCallerUserId(data.callerUserId.trim());
         }
         setThreads(rows);
         setTotalUnread(unread);
@@ -388,7 +386,7 @@ export function SocialHubInbox({
       } catch (serverErr) {
         // Fallback: direct authenticated upload to Supabase Storage bucket if server lacks service role
         const cleanName = file.name.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 120);
-        const path = `${currentUserId}/${Date.now()}-${cleanName}`;
+        const path = `${effectiveUserId}/${Date.now()}-${cleanName}`;
         for (const bucket of ['social-hub-files', 'dm-attachments']) {
           const { error: upErr } = await supabase.storage.from(bucket).upload(path, file, {
             contentType: file.type || 'application/octet-stream',
@@ -589,9 +587,7 @@ export function SocialHubInbox({
           </h2>
           <p className="mt-0.5 text-xs text-slate-500">
             {effectiveIsAdmin
-              ? isSyntheticAdminOnly
-                ? 'Privacy boundary: Admin Portal sessions cannot read other users’ private Direct Messages.'
-                : 'Your personal Direct Inbox. For privacy, private DMs between other users remain hidden.'
+              ? 'Message any registered student or lecturer directly. Private chats between other users remain hidden.'
               : 'Private messages and files with accepted My Scholar peers.'}
           </p>
         </div>
@@ -653,8 +649,49 @@ export function SocialHubInbox({
             mobileShowChat && (selectedThread || pendingRecipientId) ? 'hidden md:block' : 'block'
           }`}
         >
-          <div className="border-b border-slate-100 px-4 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500">
-            Conversations ({threads.length})
+          <div className="border-b border-slate-100 px-4 py-3 space-y-2">
+            <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+              Conversations ({threads.length})
+            </div>
+            {effectiveIsAdmin && recipientProfilesById && Object.keys(recipientProfilesById).length > 0 && (
+              <div className="space-y-1.5">
+                <select
+                  aria-label="Start conversation with a member"
+                  value=""
+                  onChange={(event) => {
+                    const targetId = event.target.value;
+                    if (!targetId) return;
+                    const existing = threads.find((t) => t.peer.id === targetId);
+                    if (existing) {
+                      chooseThread(existing);
+                    } else {
+                      setSelectedThreadId(null);
+                      setPendingRecipientId(targetId);
+                      setMobileShowChat(true);
+                      setErrorMessage(null);
+                    }
+                    setNewChatSearch('');
+                  }}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-[#1E3A5F] focus:outline-none"
+                >
+                  <option value="">Message any registered user…</option>
+                  {Object.entries(recipientProfilesById)
+                    .filter(([id]) => id !== effectiveUserId && id !== currentUserId)
+                    .filter(([, p]) =>
+                      !newChatSearch.trim()
+                        ? true
+                        : p.fullName.toLowerCase().includes(newChatSearch.trim().toLowerCase()) ||
+                          p.role.toLowerCase().includes(newChatSearch.trim().toLowerCase())
+                    )
+                    .sort(([, a], [, b]) => a.fullName.localeCompare(b.fullName))
+                    .map(([id, p]) => (
+                      <option key={id} value={id}>
+                        {p.fullName} ({p.role.replace(/_/g, ' ')})
+                      </option>
+                    ))}
+                </select>
+              </div>
+            )}
           </div>
           {loadingThreads && !threads.length ? (
             <div className="flex items-center justify-center gap-2 p-8 text-xs text-slate-500">
@@ -795,7 +832,7 @@ export function SocialHubInbox({
                   </div>
                 )}
                 {messages.map((message) => {
-                  const ownMessage = message.sender_id === currentUserId;
+                  const ownMessage = message.sender_id === effectiveUserId;
                   const attachment = extractAttachment(message);
                   const displayText = attachment ? attachment.text : message.body.trim();
 

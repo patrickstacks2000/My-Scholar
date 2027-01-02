@@ -18,6 +18,7 @@ import {
 } from '../lib/dmHelpers.ts';
 import { enforceAiRateLimit, extractClientIp } from '../../src/utils/serverRateLimit.ts';
 import { dispatchTransactionalNotificationAndPush } from '../lib/notificationsHelper.ts';
+import { resolveDmCaller } from '../lib/dmCaller.ts';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
 
@@ -50,96 +51,7 @@ const ALLOWED_DM_EXTENSIONS = new Set([
   'txt',
 ]);
 
-async function getCallerProfileInfo(
-  userId: string
-): Promise<{ isAdmin: boolean; displayName: string; role: string }> {
-  try {
-    let { data, error } = await supabaseAdmin
-      .from('profiles')
-      .select('role, is_admin, full_name, username')
-      .eq('id', userId)
-      .maybeSingle();
-
-    if (error && (error.code === '42703' || error.code === 'PGRST204')) {
-      const retry = await supabaseAdmin
-        .from('profiles')
-        .select('role, full_name, username')
-        .eq('id', userId)
-        .maybeSingle();
-      data = retry.data as typeof data;
-      error = retry.error;
-    }
-
-    if (error || !data) {
-      return { isAdmin: false, displayName: 'A scholar', role: 'student' };
-    }
-    const row = data as {
-      role?: string | null;
-      is_admin?: boolean | null;
-      full_name?: string | null;
-      username?: string | null;
-    };
-    const role = String(row.role ?? '').trim().toLowerCase();
-    const isAdmin = role === 'admin' || row.is_admin === true;
-    const displayName =
-      String(row.full_name ?? '').trim() || String(row.username ?? '').trim() || 'A scholar';
-    return { isAdmin, displayName, role: role || 'student' };
-  } catch {
-    return { isAdmin: false, displayName: 'A scholar', role: 'student' };
-  }
-}
-
-function isValidHttpUrl(raw: unknown): raw is string {
-  if (typeof raw !== 'string') return false;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
-  } catch {
-    return false;
-  }
-}
-
-function sanitizeFileName(name: string): string {
-  const base = name.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
-  return (base || 'attachment').slice(0, 120);
-}
-
-// Lightweight in-memory throttle for DM push/in-app notifications (1 per thread per 2 min)
-const dmNotifThrottle = new Map<string, number>();
-const DM_NOTIF_THROTTLE_MS = 2 * 60 * 1000;
-
-function shouldSendDmNotification(threadId: string, recipientId: string): boolean {
-  const key = `${threadId}:${recipientId}`;
-  const now = Date.now();
-  const last = dmNotifThrottle.get(key) ?? 0;
-  if (now - last < DM_NOTIF_THROTTLE_MS) {
-    return false;
-  }
-  dmNotifThrottle.set(key, now);
-  if (dmNotifThrottle.size > 2000) {
-    for (const [k, ts] of dmNotifThrottle.entries()) {
-      if (now - ts > DM_NOTIF_THROTTLE_MS * 2) dmNotifThrottle.delete(k);
-    }
-  }
-  return true;
-}
-
-async function getAuthUserId(req: Request): Promise<string | null> {
-  const authorization = req.headers.authorization;
-  if (!authorization?.startsWith('Bearer ')) return null;
-
-  const token = authorization.slice('Bearer '.length).trim();
-  if (!token) return null;
-
-  try {
-    const { data, error } = await supabaseAdmin.auth.getUser(token);
-    return error ? null : data.user?.id ?? null;
-  } catch {
-    return null;
-  }
-}
+// Caller profile and Admin Portal HMAC token resolution delegated to ../lib/dmCaller.ts
 
 function requireUserId(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
@@ -276,20 +188,62 @@ function logSocialDmError(
   });
 }
 
+function isValidHttpUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeFileName(name: string): string {
+  const base = name.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+  return (base || 'attachment').slice(0, 120);
+}
+
+// Lightweight in-memory throttle for DM push/in-app notifications (1 per thread per 2 min)
+const dmNotifThrottle = new Map<string, number>();
+const DM_NOTIF_THROTTLE_MS = 2 * 60 * 1000;
+
+function shouldSendDmNotification(threadId: string, recipientId: string): boolean {
+  const key = `${threadId}:${recipientId}`;
+  const now = Date.now();
+  const last = dmNotifThrottle.get(key) ?? 0;
+  if (now - last < DM_NOTIF_THROTTLE_MS) {
+    return false;
+  }
+  dmNotifThrottle.set(key, now);
+  if (dmNotifThrottle.size > 2000) {
+    for (const [k, ts] of dmNotifThrottle.entries()) {
+      if (now - ts > DM_NOTIF_THROTTLE_MS * 2) dmNotifThrottle.delete(k);
+    }
+  }
+  return true;
+}
+
 router.get('/api/social/dm/threads', async (req: Request, res: Response): Promise<void> => {
   const authPresent = Boolean(req.headers.authorization?.startsWith('Bearer '));
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
 
+  const userId = caller.userId;
   if (!isUuid(userId)) {
-    res.json({ totalUnread: 0, threads: [] });
+    res.json({
+      totalUnread: 0,
+      threads: [],
+      callerIsAdmin: caller.isAdmin,
+      callerUserId: userId,
+    });
     return;
   }
 
-  const caller = await getCallerProfileInfo(userId);
   const db = caller.isAdmin
     ? supabaseAdmin
     : createScopedSupabaseClient(req.headers.authorization);
@@ -303,7 +257,12 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
     if (threadsError) {
       logSocialDmError('GET /api/social/dm/threads', 'dm_threads', threadsError, authPresent);
       if (isMissingRelationOrColumnError(threadsError)) {
-        res.json({ totalUnread: 0, threads: [], callerIsAdmin: caller.isAdmin });
+        res.json({
+          totalUnread: 0,
+          threads: [],
+          callerIsAdmin: caller.isAdmin,
+          callerUserId: userId,
+        });
         return;
       }
       res.status(500).json({
@@ -316,7 +275,12 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
     }
 
     if (!threadList.length) {
-      res.json({ totalUnread: 0, threads: [], callerIsAdmin: caller.isAdmin });
+      res.json({
+        totalUnread: 0,
+        threads: [],
+        callerIsAdmin: caller.isAdmin,
+        callerUserId: userId,
+      });
       return;
     }
 
@@ -380,6 +344,7 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
         (thread.last_message_text
           ? { body: thread.last_message_text, createdAt: thread.last_message_at }
           : null);
+      const peerIsAdmin = String(peer?.role ?? '').trim().toLowerCase() === 'admin';
       return {
         id: thread.id,
         peer: {
@@ -388,7 +353,7 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
           role: peer?.role || 'student',
           avatarUrl: null as string | null,
         },
-        isPeer: caller.isAdmin || acceptedPeerIds.has(peerId),
+        isPeer: caller.isAdmin || peerIsAdmin || acceptedPeerIds.has(peerId),
         isBlocked: blockedByMe.has(peerId) || blockedYou.has(peerId),
         blockedByMe: blockedByMe.has(peerId),
         blockedYou: blockedYou.has(peerId),
@@ -402,6 +367,7 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
       totalUnread: threads.reduce((total, thread) => total + thread.unreadCount, 0),
       threads,
       callerIsAdmin: caller.isAdmin,
+      callerUserId: userId,
     });
   } catch (error) {
     logSocialDmError('GET /api/social/dm/threads', 'exception', error, authPresent);
@@ -417,11 +383,12 @@ router.get('/api/social/dm/threads', async (req: Request, res: Response): Promis
 router.get(
   '/api/social/dm/messages/:threadId',
   async (req: Request, res: Response): Promise<void> => {
-    const userId = await getAuthUserId(req);
-    if (!userId) {
+    const caller = await resolveDmCaller(req);
+    if (!caller) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
+    const userId = caller.userId;
 
     const rawLimit = req.query.limit;
     const limit = rawLimit === undefined ? 40 : Number(rawLimit);
@@ -436,7 +403,10 @@ router.get(
       return;
     }
 
-    const db = createScopedSupabaseClient(req.headers.authorization);
+    // Admin can read non-peer threads they participate in, but strict participant check below blocks spying on others
+    const db = caller.isAdmin
+      ? supabaseAdmin
+      : createScopedSupabaseClient(req.headers.authorization);
 
     try {
       const { thread, error: threadError } = await fetchThreadById(db, req.params.threadId);
@@ -462,11 +432,12 @@ router.get(
 );
 
 router.post('/api/social/dm/upload', async (req: Request, res: Response): Promise<void> => {
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   const rawName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : '';
   const rawType = typeof req.body?.fileType === 'string' ? req.body.fileType.trim().toLowerCase() : '';
@@ -500,9 +471,10 @@ router.post('/api/social/dm/upload', async (req: Request, res: Response): Promis
   const objectPath = `${userId}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeName}`;
   const contentType = rawType || 'application/octet-stream';
 
-  const db = SUPABASE_SERVICE_ROLE_KEY
-    ? supabaseAdmin
-    : createScopedSupabaseClient(req.headers.authorization);
+  const db =
+    SUPABASE_SERVICE_ROLE_KEY || caller.isAdmin
+      ? supabaseAdmin
+      : createScopedSupabaseClient(req.headers.authorization);
 
   const bucketsToTry = ['social-hub-files', 'dm-attachments'];
   let lastError: string | null = null;
@@ -547,11 +519,12 @@ router.post('/api/social/dm/upload', async (req: Request, res: Response): Promis
 });
 
 router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<void> => {
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
   const rawAttachment = req.body?.attachment as Record<string, unknown> | undefined;
@@ -596,8 +569,6 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
     return;
   }
 
-  // Strictly verify caller role server-side from public.profiles (never trust client flags)
-  const caller = await getCallerProfileInfo(userId);
   const db = caller.isAdmin
     ? supabaseAdmin
     : createScopedSupabaseClient(req.headers.authorization);
@@ -606,6 +577,7 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
     if (!(await checkRateLimit(req, res, userId, 'social_dm_send', 30, 60))) return;
 
     let thread;
+    let recipientIsAdmin = false;
     if (typeof threadId === 'string') {
       const { thread: found, error } = await fetchThreadById(db, threadId);
       if (error) throw error;
@@ -621,7 +593,7 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
       }
       const { data: recipient, error: recipientError } = await supabaseAdmin
         .from('profiles')
-        .select('id')
+        .select('id, role')
         .eq('id', recipientId)
         .maybeSingle();
       if (recipientError) throw recipientError;
@@ -629,11 +601,13 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
         res.status(404).json({ error: 'Recipient not found.' });
         return;
       }
+      recipientIsAdmin =
+        String((recipient as { role?: string | null }).role ?? '').trim().toLowerCase() === 'admin';
       if (!caller.isAdmin && (await hasEitherUserBlocked(db, userId, recipientId))) {
         res.status(403).json({ error: 'This conversation is blocked. Unblock the user to send messages.' });
         return;
       }
-      if (!caller.isAdmin && !(await areUsersPeers(db, userId, recipientId))) {
+      if (!caller.isAdmin && !recipientIsAdmin && !(await areUsersPeers(db, userId, recipientId))) {
         res.status(403).json({
           error: 'Direct messages require an accepted peer connection',
           code: 'P0001',
@@ -650,11 +624,21 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
     }
 
     const peerId = otherThreadParticipant(thread, userId);
+    if (!caller.isAdmin && !recipientIsAdmin) {
+      const { data: peerProfile } = await supabaseAdmin
+        .from('profiles')
+        .select('id, role')
+        .eq('id', peerId)
+        .maybeSingle();
+      recipientIsAdmin =
+        String((peerProfile as { role?: string | null } | null)?.role ?? '').trim().toLowerCase() ===
+        'admin';
+    }
     if (!caller.isAdmin && (await hasEitherUserBlocked(db, userId, peerId))) {
       res.status(403).json({ error: 'This conversation is blocked. Unblock the user to send messages.' });
       return;
     }
-    if (!caller.isAdmin && !(await areUsersPeers(db, userId, peerId))) {
+    if (!caller.isAdmin && !recipientIsAdmin && !(await areUsersPeers(db, userId, peerId))) {
       res.status(403).json({
         error: 'Direct messages require an accepted peer connection',
         code: 'P0001',
@@ -732,18 +716,21 @@ router.post('/api/social/dm/send', async (req: Request, res: Response): Promise<
 });
 
 router.post('/api/social/dm/read', async (req: Request, res: Response): Promise<void> => {
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
   const threadId = req.body?.threadId;
   if (!requireUserId(threadId)) {
     res.status(400).json({ error: 'A valid threadId is required.' });
     return;
   }
 
-  const db = createScopedSupabaseClient(req.headers.authorization);
+  const db = caller.isAdmin
+    ? supabaseAdmin
+    : createScopedSupabaseClient(req.headers.authorization);
 
   try {
     const { thread, error: threadError } = await fetchThreadById(db, threadId);
@@ -765,18 +752,21 @@ router.post('/api/social/dm/read', async (req: Request, res: Response): Promise<
 });
 
 router.post('/api/social/dm/block', async (req: Request, res: Response): Promise<void> => {
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
   const { targetUserId, action } = req.body ?? {};
   if (!requireUserId(targetUserId) || targetUserId === userId || !['block', 'unblock'].includes(action)) {
     res.status(400).json({ error: 'A valid targetUserId and block action are required.' });
     return;
   }
 
-  const db = createScopedSupabaseClient(req.headers.authorization);
+  const db = caller.isAdmin
+    ? supabaseAdmin
+    : createScopedSupabaseClient(req.headers.authorization);
 
   try {
     const result =
@@ -801,11 +791,12 @@ router.post('/api/social/dm/block', async (req: Request, res: Response): Promise
 });
 
 router.post('/api/social/dm/report', async (req: Request, res: Response): Promise<void> => {
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   const { threadId, messageId, reportedUserId: bodyReportedUserId } = req.body ?? {};
   const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
@@ -828,7 +819,9 @@ router.post('/api/social/dm/report', async (req: Request, res: Response): Promis
     return;
   }
 
-  const db = createScopedSupabaseClient(req.headers.authorization);
+  const db = caller.isAdmin
+    ? supabaseAdmin
+    : createScopedSupabaseClient(req.headers.authorization);
 
   try {
     if (!(await checkRateLimit(req, res, userId, 'social_dm_report', 5, 3600))) return;
@@ -895,11 +888,12 @@ router.post('/api/social/dm/report', async (req: Request, res: Response): Promis
 // Authenticated public directory fallback (avoids leaking private fields and bypasses
 // broken client-side EXECUTE grants on public.is_admin in profiles RLS policies).
 router.get('/api/social/directory', async (req: Request, res: Response) => {
-  const userId = await getAuthUserId(req);
-  if (!userId) {
+  const caller = await resolveDmCaller(req);
+  if (!caller) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  const userId = caller.userId;
 
   try {
     const db = supabaseAdmin;
